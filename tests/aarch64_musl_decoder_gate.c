@@ -1163,6 +1163,62 @@ int main(void)
             return 1;
     }
 
+    /* Fedora 43 (GCC 15): the field address is computed once before the retry
+     * loop from a caller-saved copy of the argument. */
+    static const uint32_t hoisted[] = {
+        0xaa0003e3, /* mov x3,x0 */
+        0x52800062, /* mov w2,#3 */
+        0xd2800001, /* mov x1,#0 */
+        0x9100a060, /* add x0,x3,#40 */
+        0x14000003, /* b load */
+        0x8801fc02, /* store: stlxr w1,w2,[x0] */
+        0x34000081, /* cbz w1,done */
+        0x885ffc01, /* load: ldaxr w1,[x0] */
+        0x7100083f, /* cmp w1,#2 */
+        0x54ffff80, /* b.eq store */
+        0xd65f03c0, /* done */
+    };
+    uint32_t hoisted_mutated[sizeof(hoisted) / sizeof(hoisted[0])];
+    static const struct { size_t index; uint32_t instruction; } hoisted_bad[] = {
+        { 0, 0xaa0103e3 }, /* argument copied from X1, not X0 */
+        { 1, 0x52800042 }, /* detached value is 2, not 3 */
+        { 2, 0xaa0103e3 }, /* argument copy clobbered before use */
+        { 2, 0x14000001 }, /* branch in the prologue */
+        { 3, 0x9100a020 }, /* address derived from X1 */
+        { 3, 0x9140a060 }, /* shifted field offset */
+        { 4, 0x14000002 }, /* entry skips the exclusive load */
+        { 5, 0x8802fc02 }, /* status destroys the desired value */
+        { 5, 0x8800fc02 }, /* status destroys the field address */
+        { 5, 0x8801fc62 }, /* store uses the thread pointer */
+        { 6, 0x34000021 }, /* success branches back into the loop */
+        { 7, 0x885ffc00 }, /* loaded state destroys the field address */
+        { 7, 0x885ffc02 }, /* loaded state destroys the desired value */
+        { 7, 0x885ffc61 }, /* load uses the thread pointer */
+        { 8, 0x71000c3f }, /* wrong joinable state */
+        { 9, 0x54ffff60 }, /* retry misses the store */
+        { 9, 0x54ffff81 }, /* inverted retry condition */
+    };
+    if (!expect_detach_layout("hoisted atomic address", hoisted,
+            sizeof(hoisted) / sizeof(hoisted[0]), 1, 2) ||
+        !expect_prefixes_rejected("hoisted atomic address", hoisted,
+            sizeof(hoisted) / sizeof(hoisted[0])))
+        return 1;
+    for (size_t i = 0; i < sizeof(hoisted_bad) / sizeof(hoisted_bad[0]); i++) {
+        memcpy(hoisted_mutated, hoisted, sizeof(hoisted));
+        hoisted_mutated[hoisted_bad[i].index] = hoisted_bad[i].instruction;
+        if (!expect_detach_layout("invalid hoisted atomic loop", hoisted_mutated,
+                sizeof(hoisted_mutated) / sizeof(hoisted_mutated[0]), 0, 0)) {
+            fprintf(stderr, "hoisted mutation %zu was accepted\n", i);
+            return 1;
+        }
+    }
+    memcpy(hoisted_mutated, hoisted, sizeof(hoisted));
+    hoisted_mutated[2] = hoisted[3];
+    hoisted_mutated[3] = 0xaa0103e0; /* clobber the address after computing it */
+    if (!expect_detach_layout("clobbered hoisted address", hoisted_mutated,
+            sizeof(hoisted_mutated) / sizeof(hoisted_mutated[0]), 0, 0))
+        return 1;
+
     uint32_t scheduled_result[] = { 0xa903d017, 0xaa0003f9 };
     unsigned int result_reg = 31;
     if (!aarch64_musl_call_result_register((const uint8_t *)scheduled_result,

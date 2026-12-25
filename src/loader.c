@@ -11626,6 +11626,55 @@ static int decode_aarch64_musl_detach_offset(const uint8_t *code, size_t len,
         return 1;
     }
 
+    /* The same retry loop with &thread->detach_state computed once before
+     * entry, possibly from a caller-saved copy of the argument (Fedora 43).
+     * Prove the address calculation in the linear prologue and that the
+     * address and detached value survive every instruction in the loop. */
+    for (size_t b = 0; b + 24 <= len; b += 4) {
+        uint32_t store = read_u32_le(code + b + 4);
+        uint32_t load = read_u32_le(code + b + 12);
+        uint32_t compare = read_u32_le(code + b + 16);
+        unsigned int address = (store >> 5) & 31;
+        unsigned int value = store & 31;
+        unsigned int status = (store >> 16) & 31;
+        unsigned int loaded = load & 31;
+        unsigned int condition;
+        int64_t initial, retry, done;
+
+        if ((store & 0xffe0fc00u) != 0x8800fc00u ||
+            (load & 0xfffffc00u) != 0x885ffc00u ||
+            ((load >> 5) & 31) != address ||
+            address == 31 || value == 31 || status == 31 || loaded == 31 ||
+            address == value || status == address || status == value ||
+            loaded == address || loaded == value ||
+            compare != (UINT32_C(0x7100081f) | (loaded << 5)) ||
+            !aarch64_unconditional_branch(b, read_u32_le(code + b), &initial) ||
+            initial != (int64_t)b + 12 ||
+            !aarch64_cbz_branch(b + 8, read_u32_le(code + b + 8), status, &done) ||
+            done <= (int64_t)b + 20 || (uint64_t)done >= len ||
+            !aarch64_cond_branch(b + 20, read_u32_le(code + b + 20), &condition, &retry) ||
+            condition != 0 || retry != (int64_t)b + 4 ||
+            !aarch64_musl_loop_value(code, b, b + 12, b + 20, value) ||
+            !aarch64_musl_registers_preserved(
+                code, b + 4, b + 24, (1u << address) | (1u << value)))
+            continue;
+        for (size_t i = 0; i < b; i += 4) {
+            uint32_t add = read_u32_le(code + i);
+            size_t offset = (add >> 10) & 0xfff;
+
+            if ((add & 0xffc00000u) != 0x91000000u ||
+                (add & 31) != address || offset >= MUSL_THREAD_PROBE_LIMIT ||
+                !aarch64_musl_arg0_at(code, i, (add >> 5) & 31, 1) ||
+                !aarch64_musl_no_control_flow(code, i + 4, b) ||
+                !aarch64_musl_registers_preserved(
+                    code, i + 4, b, 1u << address))
+                continue;
+            *off_out = offset;
+            *initial_out = 2;
+            return 1;
+        }
+    }
+
     for (size_t i = 0; i + 4 <= len; i += 4) {
         uint32_t mov = read_u32_le(code + i);
         unsigned int value_reg;
