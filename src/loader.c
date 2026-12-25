@@ -2837,6 +2837,7 @@ static int g_glibc_minor = -1;
 static int g_glibc_legacy_rtld_active_offset = -1;
 static int g_glibc_dlfcn_hook_offset = -1;
 static int g_glibc_find_object_offset = -1;
+static int g_glibc_readonly_area_offset = -1;
 static uintptr_t g_glibc_rtld_active_sentinel;
 static size_t g_tls_static_size;
 static size_t g_tls_static_align;
@@ -4105,6 +4106,8 @@ static void glro_dl_debug_printf(const char *fmt, ...) { (void)fmt; }
 
 /* _dl_find_object — forward declaration (impl after struct loaded_obj) */
 static int glro_dl_find_object(void *pc, void *result);
+/* _dl_readonly_area (glibc 2.42+) — forward declaration */
+static int glro_dl_readonly_area(const void *ptr, size_t size);
 
 /* _dl_mcount — no-op profiling hook */
 static void glro_dl_mcount(uintptr_t from, uintptr_t to)
@@ -4977,6 +4980,10 @@ static void fixup_rtld_for_glibc(const struct glibc_ver_offsets *o)
         *(void **)(g_fake_rtld_global_ro +
                    (size_t)g_glibc_find_object_offset) =
             (void *)glro_dl_find_object;
+    if (g_glibc_readonly_area_offset >= 0)
+        *(void **)(g_fake_rtld_global_ro +
+                   (size_t)g_glibc_readonly_area_offset) =
+            (void *)glro_dl_readonly_area;
 
     /* _rtld_global: fields consumed by target pthread_create. */
     if (o->gl_stack_flags >= 0)
@@ -5309,6 +5316,8 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
             layout, glibc_minor);
         int find_object_offset = dlfrz_glibc_find_object_offset(
             layout, glibc_minor);
+        int readonly_area_offset = dlfrz_glibc_readonly_area_offset(
+            layout, glibc_minor);
 
         /* Every admitted 2.34+ direct layout must have the complete static
          * hook.  Refusing a missing profile is safer than silently dropping
@@ -5322,12 +5331,21 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
               sizeof(void *) >
                   glro_size - (size_t)find_object_offset)) ||
             (find_object_offset >= 0 &&
-             find_object_offset != offsets->glro_find_object)) {
+             find_object_offset != offsets->glro_find_object) ||
+            (glibc_minor >= 42 && readonly_area_offset < 0) ||
+            (readonly_area_offset >= 0 &&
+             ((size_t)readonly_area_offset > glro_size ||
+              sizeof(void *) >
+                  glro_size - (size_t)readonly_area_offset ||
+              hook_offset < 0 ||
+              readonly_area_offset != hook_offset - (int)sizeof(void *) ||
+              readonly_area_offset == find_object_offset))) {
             ldr_dbg("[loader] invalid glibc static dlfcn hook profile\n");
             return NULL;
         }
         g_glibc_dlfcn_hook_offset = hook_offset;
         g_glibc_find_object_offset = find_object_offset;
+        g_glibc_readonly_area_offset = readonly_area_offset;
     }
 
     if (glibc_minor >= 0)
@@ -5350,6 +5368,8 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
                    g_glibc_dlfcn_hook_offset);
     ldr_dbg_offset("[loader]   glro_find_object_exact=0x",
                    g_glibc_find_object_offset);
+    ldr_dbg_offset("[loader]   glro_readonly_area=0x",
+                   g_glibc_readonly_area_offset);
     return offsets;
 }
 
@@ -15153,6 +15173,50 @@ static int glro_dl_find_object(void *pc, void *result)
     }
     runtime_loader_lock_release(lock_token);
     return -1;
+}
+
+/* _dl_readonly_area — glibc 2.42+ libc's __readonly_area asks the dynamic
+ * linker whether [ptr, ptr + size) is read-only.  Its result contract is
+ * 0 read-only, 1 writable, 2 not found; on 2 libc consults
+ * /proc/self/maps itself.  Answer 0 only when one non-writable PT_LOAD of a
+ * loaded target object covers the whole range, which is the same p_flags
+ * test the upstream loader applies.  Everything else (writable segments,
+ * whose RELRO pages may have become read-only, heap, stack, anonymous
+ * mappings) is reported as not found so libc's exact procfs check decides. */
+static int glro_dl_readonly_area(const void *ptr, size_t size)
+{
+    enum { RO_RDONLY = 0, RO_NOT_FOUND = 2 };
+    uintptr_t addr = (uintptr_t)ptr;
+    runtime_loader_lock_token lock_token;
+    int result = RO_NOT_FOUND;
+
+    if (size == 0 || addr > UINTPTR_MAX - size)
+        return RO_NOT_FOUND;
+    lock_token = runtime_loader_lock_acquire();
+    for (int i = 0; i < g_nobj && result == RO_NOT_FOUND; i++) {
+        const struct loaded_obj *obj = &g_all_objs[i];
+
+        if (!dl_callback_object_admitted(i) || !obj->phdr)
+            continue;
+        for (uint16_t p = 0; p < obj->phdr_num; p++) {
+            const Elf64_Phdr *ph = &obj->phdr[p];
+            uintptr_t start;
+
+            if (ph->p_type != PT_LOAD || ph->p_memsz == 0 ||
+                ph->p_memsz > SIZE_MAX ||
+                ph->p_vaddr > UINTPTR_MAX - obj->base)
+                continue;
+            start = (uintptr_t)obj->base + (uintptr_t)ph->p_vaddr;
+            if (addr < start || addr - start > ph->p_memsz ||
+                size > ph->p_memsz - (addr - start))
+                continue;
+            if (!(ph->p_flags & PF_W))
+                result = RO_RDONLY;
+            break;
+        }
+    }
+    runtime_loader_lock_release(lock_token);
+    return result;
 }
 
 /* argc/argv/envp saved for init functions of dlopen'd objects */
@@ -49930,6 +49994,7 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
     g_glibc_legacy_rtld_active_offset = -1;
     g_glibc_dlfcn_hook_offset = -1;
     g_glibc_find_object_offset = -1;
+    g_glibc_readonly_area_offset = -1;
     g_glibc_rtld_active_sentinel = 0;
     g_glibc_pthread_size = 0;
     g_glibc_pthread_tid_off = 0;

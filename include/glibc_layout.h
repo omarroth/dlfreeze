@@ -6811,7 +6811,15 @@ dlfrz_glibc_dlfcn_hook_offset(enum dlfrz_glibc_layout_id layout, int minor)
     case DLFRZ_GLIBC_X86_2_37_OR_2_40_LEGACY:
         return ((minor >= 37 && minor <= 39) || minor == 40) ? 928 : -1;
     case DLFRZ_GLIBC_X86_2_40:
-        return minor >= 40 && minor <= 43 ? 896 : -1;
+        /* glibc 2.42 inserted _dl_readonly_area at 896 without changing
+         * the 928-byte extent; the hook moved to the following slot.
+         * Verified against Arch 2.43, Debian 2.43, Fedora 2.42 and Ubuntu
+         * 2.42 libc dlopen consumers. */
+        if (minor == 40 || minor == 41)
+            return 896;
+        if (minor == 42 || minor == 43)
+            return 904;
+        return -1;
     case DLFRZ_GLIBC_X86_2_44:
         return minor == 44 ? 904 : -1;
     case DLFRZ_GLIBC_X86_RTLD_952_2888:
@@ -6837,6 +6845,28 @@ dlfrz_glibc_dlfcn_hook_offset(enum dlfrz_glibc_layout_id layout, int minor)
         return -1;
     }
     return -1;
+}
+
+/* glibc 2.42 added GLRO(dl_readonly_area), immediately before the dlfcn
+ * hook.  libc's __readonly_area (the _FORTIFY_SOURCE %n writable-format
+ * check) calls it unconditionally, so every admitted 2.42+ layout must
+ * receive an implementation; a NULL slot faults in fortified printf. */
+static inline int
+dlfrz_glibc_readonly_area_offset(enum dlfrz_glibc_layout_id layout,
+                                 int minor)
+{
+    switch (layout) {
+    case DLFRZ_GLIBC_X86_2_40:
+        return minor == 42 || minor == 43 ? 896 : -1;
+    case DLFRZ_GLIBC_X86_2_44:
+        return minor == 44 ? 896 : -1;
+    case DLFRZ_GLIBC_AARCH64_2_43:
+    case DLFRZ_GLIBC_AARCH64_2_44:
+        return dlfrz_glibc_layout_release_is_supported(layout, minor)
+            ? 368 : -1;
+    default:
+        return -1;
+    }
 }
 
 /* _dl_find_object was added next to the hook after glibc 2.34.  Keep its

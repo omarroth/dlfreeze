@@ -7045,6 +7045,71 @@ C
     rm -f "$src" "$bin" "$out" "$marker" "$pack_log"
 }
 
+# glibc 2.42+ libc asks the dynamic linker whether a fortified %n format
+# lies in read-only memory through GLRO(dl_readonly_area).  The direct loader
+# must answer through that slot: read-only formats proceed and writable ones
+# abort exactly as the native program does.  Compare with the native run so
+# the check is libc-agnostic (older glibc and musl have no such slot).
+test_direct_fortify_readonly_area() {
+    echo "--- direct fortified %n read-only area ---"
+    local src="$BUILD/fortify_readonly.c" bin="$BUILD/fortify_readonly"
+    local out="$BUILD/fortify_readonly.frozen"
+    local pack_log="$BUILD/fortify_readonly.pack.log" freeze_rc=0
+    local mode native_out frozen_out native_rc frozen_rc
+    cat > "$src" <<'C'
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    static const char ro[] = "ro%n\n";
+    char rw[16];
+    int n = 0;
+    (void)argv;
+    strcpy(rw, "rw%n\n");
+    printf(argc > 1 ? rw : ro, &n);
+    printf("n=%d\n", n);
+    return 0;
+}
+C
+    if ! gcc -O2 -D_FORTIFY_SOURCE=2 -o "$bin" "$src"; then
+        fail "direct fortified %n read-only area" "fixture compile failed"
+        rm -f "$src" "$bin" "$out" "$pack_log"
+        return
+    fi
+    freeze_require_direct "direct fortified %n read-only area" "$pack_log" \
+        "$out" "$bin" || freeze_rc=$?
+    if [ "$freeze_rc" -eq 77 ]; then
+        skip "direct fortified %n read-only area" "$DIRECT_FREEZE_REASON"
+        skip "direct fortified %n writable area" "$DIRECT_FREEZE_REASON"
+        rm -f "$src" "$bin" "$out" "$pack_log"
+        return
+    fi
+    if [ "$freeze_rc" -ne 0 ]; then
+        rm -f "$src" "$bin" "$out" "$pack_log"
+        return
+    fi
+    for mode in ro rw; do
+        local label="direct fortified %n read-only area"
+        local -a args=()
+        if [ "$mode" = rw ]; then
+            label="direct fortified %n writable area"
+            args=(rw)
+        fi
+        native_rc=0 frozen_rc=0
+        native_out=$(run_with_timeout "$bin" "${args[@]}" 2>/dev/null) ||
+            native_rc=$?
+        frozen_out=$(run_with_timeout env DLFREEZE_NO_FORK=1 "$out" \
+            "${args[@]}" 2>/dev/null) || frozen_rc=$?
+        if [ "$frozen_rc" -eq "$native_rc" ] &&
+           [ "$frozen_out" = "$native_out" ]; then
+            pass "$label"
+        else
+            fail "$label" \
+                "native exit=$native_rc frozen exit=$frozen_rc frozen output: $frozen_out"
+        fi
+    done
+    rm -f "$src" "$bin" "$out" "$pack_log"
+}
+
 # POSIX record locks are process-associated: exec preserves them, while fork
 # does not transfer ownership to the child.  The default direct path must
 # therefore enter the target in the caller-assigned process.  Also exercise
@@ -33497,6 +33562,7 @@ test_vfs_explicit_directory_kind
 test_vfs_directory_snapshot
 test_vfs_dir_handle_registry
 test_direct_handoff_once
+test_direct_fortify_readonly_area
 test_direct_inherited_posix_lock
 test_supervisor_signal_forwarding
 test_supervisor_inherited_sigchld

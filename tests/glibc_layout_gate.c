@@ -4552,7 +4552,29 @@ static int selftest(void)
         dlfrz_glibc_dlfcn_hook_offset(
             DLFRZ_GLIBC_X86_2_37_OR_2_40_LEGACY, 40) != 928 ||
         dlfrz_glibc_dlfcn_hook_offset(
+            DLFRZ_GLIBC_X86_2_40, 41) != 896 ||
+        dlfrz_glibc_dlfcn_hook_offset(
+            DLFRZ_GLIBC_X86_2_40, 42) != 904 ||
+        dlfrz_glibc_dlfcn_hook_offset(
+            DLFRZ_GLIBC_X86_2_40, 43) != 904 ||
+        dlfrz_glibc_readonly_area_offset(
+            DLFRZ_GLIBC_X86_2_40, 41) != -1 ||
+        dlfrz_glibc_readonly_area_offset(
+            DLFRZ_GLIBC_X86_2_40, 42) != 896 ||
+        dlfrz_glibc_readonly_area_offset(
             DLFRZ_GLIBC_X86_2_40, 43) != 896 ||
+        dlfrz_glibc_readonly_area_offset(
+            DLFRZ_GLIBC_X86_2_44, 44) != 896 ||
+        dlfrz_glibc_readonly_area_offset(
+            DLFRZ_GLIBC_AARCH64_2_43, 43) != 368 ||
+        dlfrz_glibc_readonly_area_offset(
+            DLFRZ_GLIBC_AARCH64_2_44, 44) != 368 ||
+        dlfrz_glibc_readonly_area_offset(
+            DLFRZ_GLIBC_AARCH64_2_44, 43) != -1 ||
+        dlfrz_glibc_readonly_area_offset(
+            DLFRZ_GLIBC_AARCH64_2_41, 41) != -1 ||
+        dlfrz_glibc_readonly_area_offset(
+            DLFRZ_GLIBC_X86_RTLD_952_2888, 41) != -1 ||
         dlfrz_glibc_dlfcn_hook_offset(
             DLFRZ_GLIBC_X86_2_44, 44) != 904 ||
         dlfrz_glibc_dlfcn_hook_offset(
