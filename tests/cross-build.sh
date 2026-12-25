@@ -886,6 +886,31 @@ else
     fi
     DLFREEZE_REQUIRE_DIRECT=0
 fi
+# The probe above is self-referential: an image whose runtime silently
+# stops being admitted would still pass by exercising extraction.  The CI
+# matrix therefore states, per environment, whether direct loading is
+# expected; a mismatch in either direction is a coverage change that must be
+# made explicitly in the workflow rather than discovered later.
+case "${DLFREEZE_EXPECT_DIRECT_RUNTIME:-}" in
+    '') ;;
+    1)
+        if [ "$DLFREEZE_REQUIRE_DIRECT" != 1 ]; then
+            echo "ERROR: this environment is expected to admit direct loading, but its host runtime was not admitted" >&2
+            exit 1
+        fi
+        ;;
+    0)
+        if [ "$DLFREEZE_REQUIRE_DIRECT" = 1 ]; then
+            echo "ERROR: this environment now admits direct loading; mark it direct in the CI matrix" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "ERROR: DLFREEZE_EXPECT_DIRECT_RUNTIME must be 0 or 1" >&2
+        exit 1
+        ;;
+esac
+echo "direct runtime expected by matrix: ${DLFREEZE_EXPECT_DIRECT_RUNTIME:-unspecified}"
 export DLFREEZE_REQUIRE_DIRECT
 DLFREEZE_REQUIRE_DIRECT_FULL_SUITE_ONLY=1
 export DLFREEZE_REQUIRE_DIRECT_FULL_SUITE_ONLY
