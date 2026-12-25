@@ -340,7 +340,9 @@ path_is_elf() {
 # extraction, and 2 for a compiler/packer failure.  CI coverage should depend
 # on the capability being exercised, not on distro names (rolling and
 # prerelease images frequently change their PRETTY_NAME).
+# Probe the named compilers' runtimes (default: every tested libc).
 probe_direct_runtime_admission() {
+    probe_compilers=${1:-gcc musl-gcc}
     probe_dir=/tmp/dlfreeze-direct-admission
     probe_src="$probe_dir/probe.c"
     probe_seen=
@@ -357,7 +359,7 @@ probe_direct_runtime_admission() {
 int main(void) { return 0; }
 EOF
 
-    for probe_cc in gcc musl-gcc; do
+    for probe_cc in $probe_compilers; do
         probe_cc_path=$(test_compiler_available "$probe_cc" || true)
         [ -n "$probe_cc_path" ] || continue
         probe_cc_path=$(readlink -f "$probe_cc_path")
@@ -886,21 +888,29 @@ else
     fi
     DLFREEZE_REQUIRE_DIRECT=0
 fi
-# The probe above is self-referential: an image whose runtime silently
-# stops being admitted would still pass by exercising extraction.  The CI
-# matrix therefore states, per environment, whether direct loading is
-# expected; a mismatch in either direction is a coverage change that must be
-# made explicitly in the workflow rather than discovered later.
+# The aggregate probe above is self-referential, and an installed musl-gcc can
+# satisfy it while the distribution's own libc falls back to extraction.  The
+# CI matrix therefore states whether the native gcc runtime is expected to be
+# admitted; a mismatch in either direction must be changed explicitly there.
+native_direct=0
+if [ -n "${DLFREEZE_EXPECT_DIRECT_RUNTIME:-}" ]; then
+    if probe_direct_runtime_admission gcc; then
+        native_direct=1
+    else
+        probe_rc=$?
+        [ "$probe_rc" -eq 1 ] || exit 1
+    fi
+fi
 case "${DLFREEZE_EXPECT_DIRECT_RUNTIME:-}" in
     '') ;;
     1)
-        if [ "$DLFREEZE_REQUIRE_DIRECT" != 1 ]; then
+        if [ "$native_direct" != 1 ]; then
             echo "ERROR: this environment is expected to admit direct loading, but its host runtime was not admitted" >&2
             exit 1
         fi
         ;;
     0)
-        if [ "$DLFREEZE_REQUIRE_DIRECT" = 1 ]; then
+        if [ "$native_direct" = 1 ]; then
             echo "ERROR: this environment now admits direct loading; mark it direct in the CI matrix" >&2
             exit 1
         fi
