@@ -6,6 +6,7 @@
 #include "gnu_properties.h"
 #include "glibc_layout.h"
 #include "musl_layout.h"
+#include "runtime_probe.h"
 #include "load_segments.h"
 #include "loader_errors.h"
 #include <stdio.h>
@@ -9314,6 +9315,49 @@ static int file_soname_matches(const char *path, const char *expected)
     return matches;
 }
 
+/* The structural checks below recognize a runtime family and release.  The
+ * loader's own validators then decide whether this exact build can start;
+ * a rejection here selects extraction instead of producing an artifact which
+ * can only fail at startup. */
+static int packed_runtime_passes_loader_validation(
+    const struct pack_options *opts,
+    const struct packed_dep_source_plan *source_plan)
+{
+    struct packer_stable_file_image
+        files[1 + DLFRZ_RUNTIME_PROBE_MAX_LIBS] = {{0}};
+    struct dlfrz_runtime_image images[1 + DLFRZ_RUNTIME_PROBE_MAX_LIBS];
+    size_t count = 0;
+    int supported = 0;
+
+    if (packer_read_stable_file(opts->deps->interp_path, &files[0]) < 0)
+        goto out;
+    count = 1;
+    if (opts->deps->runtime_family == DEP_RUNTIME_GNU) {
+        for (int i = 0; i < opts->deps->count; i++) {
+            const char *path = opts->deps->libs[i].path;
+
+            if (source_plan->group_leaders[i] != i ||
+                (!file_soname_matches(path, "libc.so.6") &&
+                 !file_soname_matches(path, "libpthread.so.0")))
+                continue;
+            if (count == sizeof(files) / sizeof(files[0]) ||
+                packer_read_stable_file(path, &files[count]) < 0)
+                goto out;
+            count++;
+        }
+    }
+    for (size_t i = 0; i < count; i++) {
+        images[i].bytes = files[i].bytes;
+        images[i].size = files[i].size;
+    }
+    supported = dlfrz_runtime_probe(images, count);
+
+out:
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
+        packer_stable_file_image_free(&files[i]);
+    return supported;
+}
+
 static int direct_runtime_supported(
     const struct pack_options *opts,
     const struct packed_dep_source_plan *source_plan)
@@ -9334,7 +9378,8 @@ static int direct_runtime_supported(
     if (!interp_path)
         return 0;
     if (opts->deps->runtime_family == DEP_RUNTIME_MUSL)
-        return file_musl_layout(interp_path) != NULL;
+        return file_musl_layout(interp_path) != NULL &&
+               packed_runtime_passes_loader_validation(opts, source_plan);
     if (opts->deps->runtime_family != DEP_RUNTIME_GNU)
         return 0;
     glibc_layout = elf_glibc_layout(interp_path, &interp_minor);
@@ -9363,7 +9408,8 @@ static int direct_runtime_supported(
                                "gnu_get_libc_version") &&
             elf_defines_symbol(opts->deps->libs[i].path,
                                "__libc_early_init"))
-            return 1;
+            return packed_runtime_passes_loader_validation(
+                opts, source_plan);
     }
     return 0;
 }

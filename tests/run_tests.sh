@@ -412,7 +412,8 @@ test_packer_alias_gate() {
 
     if gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude \
             -ffunction-sections -fdata-sections -Wl,--gc-sections \
-            -o "$helper" tests/packer_alias_gate.c src/elf_parser.c &&
+            -o "$helper" tests/packer_alias_gate.c src/elf_parser.c \
+            tests/runtime_probe_stub.c &&
        run_with_timeout_seconds 8 "$helper"; then
         pass "packer stable reads and high-cardinality alias grouping"
     else
@@ -431,7 +432,8 @@ test_packer_elf_alignment_gate() {
 
     if gcc -std=c11 -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude \
             -ffunction-sections -fdata-sections -Wl,--gc-sections \
-            -o "$helper" tests/packer_elf_alignment_gate.c src/elf_parser.c &&
+            -o "$helper" tests/packer_elf_alignment_gate.c src/elf_parser.c \
+            tests/runtime_probe_stub.c &&
        run_with_timeout_seconds 8 "$helper"; then
         pass "packer unaligned ELF tables and failed-mutation transaction"
     else
@@ -475,7 +477,8 @@ test_packer_prelink_relocation_gate() {
 
     if gcc -std=c11 -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude \
             -ffunction-sections -fdata-sections -Wl,--gc-sections \
-            -o "$helper" tests/packer_prelink_relocation_gate.c &&
+            -o "$helper" tests/packer_prelink_relocation_gate.c \
+            tests/runtime_probe_stub.c &&
        run_with_timeout_seconds 8 "$helper"; then
         pass "packer prelink authority, lazy admission, and deferred fixups"
     else
@@ -498,7 +501,8 @@ test_packer_publish_fallback_gate() {
     if TMPDIR="$runtime_root" \
        gcc -std=c11 -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude \
             -ffunction-sections -fdata-sections -Wl,--gc-sections \
-            -o "$helper" tests/packer_publish_gate.c &&
+            -o "$helper" tests/packer_publish_gate.c \
+            tests/runtime_probe_stub.c &&
        TMPDIR="$runtime_root" run_with_timeout_seconds 20 "$helper"; then
         pass "packer old-kernel atomic publication and rollback"
     else
@@ -550,7 +554,8 @@ C
          gcc -std=c11 -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -fPIE -pie \
             -DDLFREEZE_PACKER_TRANSACTION_GATE -Iinclude \
             -o "$helper" tests/packer_transaction_identity_gate.c \
-            src/packer.c src/dep_resolver.c src/elf_parser.c; then
+            src/packer.c src/dep_resolver.c src/elf_parser.c \
+            tests/runtime_probe_stub.c; then
         ok=0
     else
         for stage in 1 2 3 4 0; do
@@ -7108,6 +7113,102 @@ C
         fi
     done
     rm -f "$src" "$bin" "$out" "$pack_log"
+}
+
+# ===================================================================
+# A libc which matches a known release and layout can still fail the loader's
+# code validators.  That must select extraction while packing: the artifact
+# has no way to recover once it was built for direct loading.
+test_runtime_probe_gate() {
+    echo "--- pack-time runtime validation ---"
+    local helper="$BUILD/runtime_probe_gate" src="$BUILD/runtime_probe.c"
+    local compiler bin interp libc symbol label rc
+    local root="$BUILD/runtime-probe" offset address out log
+    local -a images=()
+
+    if ! gcc -Wall -Wextra -Werror -O1 -D_GNU_SOURCE -Iinclude \
+            -fno-stack-protector -ffunction-sections -fdata-sections \
+            -Wl,--gc-sections -o "$helper" tests/runtime_probe_gate.c \
+            src/runtime_probe.c src/lazy_trampoline.S; then
+        fail "pack-time runtime validation" "gate compile failed"
+        return
+    fi
+    rm -rf "$root"
+    mkdir -p "$root"
+    printf '%s\n' '#include <stdio.h>' \
+        'int main(void) { puts("runtime-probe-ran"); return 0; }' > "$src"
+    for compiler in gcc musl-gcc; do
+        label="pack-time runtime validation ($compiler)"
+        bin="$root/program-$compiler"
+        if ! test_compiler_available "$compiler" >/dev/null 2>&1; then
+            skip "$label" "$compiler unavailable"
+            continue
+        fi
+        if ! "$compiler" -o "$bin" "$src"; then
+            fail "$label" "fixture compile failed"
+            continue
+        fi
+        interp=$(LC_ALL=C readelf -lW "$bin" 2>/dev/null |
+            sed -n 's/.*interpreter: \(.*\)]/\1/p')
+        if [ ! -r "$interp" ]; then
+            skip "$label" "program interpreter is unavailable"
+            continue
+        fi
+        if [[ "$interp" == *ld-musl* ]]; then
+            images=("$interp")
+            symbol=pthread_create
+        else
+            libc=$(ldd "$bin" | awk '$1 == "libc.so.6" { print $3 }')
+            images=("$interp" "$libc")
+            symbol=__profile_frequency
+        fi
+        rc=0
+        run_with_timeout_seconds 30 "$helper" "$symbol" "${images[@]}" || rc=$?
+        case "$rc" in
+            0) pass "$label" ;;
+            77)
+                skip "$label" "runtime is not admitted for direct loading"
+                continue
+                ;;
+            *) fail "$label" "a damaged runtime was admitted (exit $rc)" ;;
+        esac
+
+        # Damage a function the fixture never calls, so extraction can still
+        # run the very same libc.
+        [ "${#images[@]}" -eq 2 ] || continue
+        label="unvalidated libc selects extraction"
+        mkdir -p "$root/lib"
+        cp -L "$libc" "$root/lib/libc.so.6"
+        chmod u+w "$root/lib/libc.so.6"
+        address=$(LC_ALL=C readelf --dyn-syms -W "$libc" |
+            awk '$8 ~ /^__profile_frequency@/ { print $2 }')
+        offset=$(LC_ALL=C readelf -lW "$libc" | while read -r type off vaddr _ \
+                filesz _; do
+            [ "$type" = LOAD ] || continue
+            if (( 16#$address >= vaddr && 16#$address < vaddr + filesz )); then
+                echo $(( 16#$address - vaddr + off ))
+            fi
+        done)
+        if [ -z "$offset" ]; then
+            fail "$label" "cannot locate the validated function"
+            continue
+        fi
+        head -c 8 /dev/zero | dd of="$root/lib/libc.so.6" bs=1 \
+            seek="$offset" conv=notrunc status=none
+        bin="$root/damaged" out="$root/damaged.frozen" log="$root/pack.log"
+        if ! gcc -Wl,-rpath,"$(cd "$root/lib" && pwd -P)" -o "$bin" "$src"; then
+            fail "$label" "fixture compile failed"
+        elif ! "$DLFREEZE" -d -o "$out" "$bin" >"$log" 2>&1; then
+            fail "$label" "pack failed: $(tail -n 1 "$log")"
+        elif ! grep -Fq 'direct-load is unavailable for runtime' "$log"; then
+            fail "$label" "the damaged libc was packed for direct loading"
+        elif [ "$(run_with_timeout "$out" 2>&1)" != runtime-probe-ran ]; then
+            fail "$label" "the extraction-mode artifact did not run"
+        else
+            pass "$label"
+        fi
+    done
+    rm -rf "$root" "$src" "$helper"
 }
 
 # POSIX record locks are process-associated: exec preserves them, while fork
@@ -15314,7 +15415,8 @@ C
             "$root/main.c" -ldlfreeze_snapshot ||
        ! gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude \
             -o "$gate" tests/resolver_snapshot_gate.c \
-            src/packer.c src/dep_resolver.c src/elf_parser.c; then
+            src/packer.c src/dep_resolver.c src/elf_parser.c \
+            tests/runtime_probe_stub.c; then
         fail "resolver-to-packer source snapshot" "fixture compile failed"
     elif "$gate" "$main" "$bootstrap" "$lib" "$replacement" "$out" \
             >"$log" 2>&1 &&
@@ -33563,6 +33665,7 @@ test_vfs_directory_snapshot
 test_vfs_dir_handle_registry
 test_direct_handoff_once
 test_direct_fortify_readonly_area
+test_runtime_probe_gate
 test_direct_inherited_posix_lock
 test_supervisor_signal_forwarding
 test_supervisor_inherited_sigchld

@@ -64,8 +64,8 @@ BUILD_STAMP_KEY := $(shell printf '%s' $(call sh_quote,$(BUILD_STAMP)) | sha256s
 BUILD_STAMP_FILE := $(BUILD)/.build-stamp-$(BUILD_STAMP_KEY)
 
 # ── sources for the main dlfreeze tool ──────────────────────────────
-TOOL_SRCS = $(SRC)/main.c $(SRC)/elf_parser.c $(SRC)/dep_resolver.c $(SRC)/packer.c
-TOOL_OBJS = $(patsubst $(SRC)/%.c,$(BUILD)/%.o,$(TOOL_SRCS))
+TOOL_SRCS = $(SRC)/main.c $(SRC)/elf_parser.c $(SRC)/dep_resolver.c $(SRC)/packer.c $(SRC)/runtime_probe.c
+TOOL_OBJS = $(patsubst $(SRC)/%.c,$(BUILD)/%.o,$(TOOL_SRCS)) $(BUILD)/lazy_trampoline.o
 
 # ── final artefacts ─────────────────────────────────────────────────
 DLFREEZE  = $(BUILD)/dlfreeze
@@ -119,7 +119,7 @@ $(DLFREEZE): $(TOOL_OBJS)
 		echo "dlfreeze: static linker cannot place the ET_EXEC image at 0x40000000" >&2; \
 		exit 1; \
 	fi
-	$(TOOL_CC) $(CFLAGS) $(ERROR_CFLAGS) -static $(STATIC_IMAGE_BASE_LDFLAG) -o $@ $^ $(LDFLAGS)
+	$(TOOL_CC) $(CFLAGS) $(ERROR_CFLAGS) -static -Wl,--gc-sections $(STATIC_IMAGE_BASE_LDFLAG) -o $@ $(TOOL_OBJS) $(LDFLAGS)
 
 # ── bootstrap (statically linked, includes in-process loader) ──────
 # After replacing the thread pointer the loader calls only its raw syscall
@@ -142,6 +142,16 @@ BOOTSTRAP_X86_CFLAGS := $(if $(filter x86_64,$(STATIC_CC_ARCH)),$(strip \
 BOOTSTRAP_AARCH64_CFLAGS := $(if $(filter aarch64,$(STATIC_CC_ARCH)),$(call supported_cc_option,$(BOOTSTRAP_CC),-mbranch-protection=none),)
 BOOTSTRAP_ARCH_CFLAGS := $(strip $(BOOTSTRAP_X86_CFLAGS) $(BOOTSTRAP_AARCH64_CFLAGS))
 INC      = include
+
+# The packer admits a C runtime with the loader's own validators.  Compile
+# that copy with the loader's code-generation rules; the link discards every
+# section the probe does not reach.
+$(BUILD)/runtime_probe.o: $(SRC)/runtime_probe.c $(BUILD_STAMP_FILE)
+	$(TOOL_CC) $(CFLAGS) $(ERROR_CFLAGS) $(BOOTSTRAP_ARCH_CFLAGS) \
+	    -fno-stack-protector -ffunction-sections -fdata-sections -c -o $@ $<
+
+$(BUILD)/lazy_trampoline.o: $(SRC)/lazy_trampoline.S $(BUILD_STAMP_FILE)
+	$(TOOL_CC) -c -o $@ $<
 
 $(BOOTSTRAP): $(SRC)/bootstrap.c $(SRC)/loader.c $(SRC)/lazy_trampoline.S $(INC)/common.h $(INC)/dynamic_semantics.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/loader.h $(BUILD_STAMP_FILE)
 	@if [ -z "$(STATIC_IMAGE_BASE_LDFLAG)" ]; then \
@@ -271,4 +281,5 @@ clean:
 $(BUILD)/main.o:         $(SRC)/main.c $(INC)/elf_parser.h $(INC)/dep_resolver.h $(INC)/packer.h
 $(BUILD)/elf_parser.o:   $(SRC)/elf_parser.c $(INC)/elf_parser.h $(INC)/load_segments.h
 $(BUILD)/dep_resolver.o: $(SRC)/dep_resolver.c $(INC)/dep_resolver.h $(INC)/elf_parser.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h
-$(BUILD)/packer.o:       $(SRC)/packer.c $(INC)/packer.h $(INC)/common.h $(INC)/dynamic_semantics.h $(INC)/elf_sections.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/dep_resolver.h
+$(BUILD)/packer.o:       $(SRC)/packer.c $(INC)/packer.h $(INC)/common.h $(INC)/dynamic_semantics.h $(INC)/elf_sections.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/dep_resolver.h $(INC)/runtime_probe.h
+$(BUILD)/runtime_probe.o: $(SRC)/loader.c $(INC)/runtime_probe.h $(INC)/common.h $(INC)/dynamic_semantics.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/loader.h
