@@ -8585,6 +8585,25 @@ static int x86_64_forward_unconditional_branch(
  * the initial TCB.  Prove that small CFG explicitly; accepting either arm
  * in isolation would let unrelated basic blocks manufacture a field match.
  * Return -1 for an ambiguous contract, 0 for no match, and 1 for one match. */
+/* Length of an exact MOVB $0,1(guard) at `position`, or zero. */
+static size_t x86_64_musl_guard_byte_clear(
+    const uint8_t *code, size_t len, size_t position,
+    unsigned int guard_reg)
+{
+    size_t rex = guard_reg >= 8 ? 1 : 0;
+    const uint8_t *insn;
+
+    if (position > len || len - position < rex + 4 ||
+        (guard_reg & 7) == 4) /* RSP and R12 need a SIB byte */
+        return 0;
+    insn = code + position;
+    if ((rex && insn[0] != 0x41) || insn[rex] != 0xc6 ||
+        insn[rex + 1] != (0x40 | (guard_reg & 7)) ||
+        insn[rex + 2] != 1 || insn[rex + 3] != 0)
+        return 0;
+    return rex + 4;
+}
+
 static int x86_64_musl_branched_guard_initialization(
     const struct loaded_obj *obj, const uint8_t *code, size_t len,
     size_t begin, unsigned int guard_reg, size_t *offset_out)
@@ -8657,6 +8676,7 @@ static int x86_64_musl_branched_guard_initialization(
                     unsigned int store_source;
                     size_t candidate_offset = 0;
                     int have_candidate = 0;
+                    size_t ready;
 
                     if ((store_rex & 0xf8) != 0x48 ||
                         code[store + 1] != 0x89 ||
@@ -8677,8 +8697,12 @@ static int x86_64_musl_branched_guard_initialization(
                         !x86_64_musl_gap_safe(
                             code, store_end, join, guard_reg, 0))
                         continue;
+                    /* musl 1.2.3 and later clear the guard's second byte
+                     * where the two entropy paths join. */
+                    ready = join + x86_64_musl_guard_byte_clear(
+                        code, len, join, guard_reg);
                     if (x86_64_musl_guard_copy_chain(
-                            code, len, join, guard_reg,
+                            code, len, ready, guard_reg,
                             &candidate_offset, &have_candidate) < 0)
                         return -1;
                     if (!have_candidate)
@@ -9367,6 +9391,46 @@ static int aarch64_musl_fallback_value_to_tcb(
     return 0;
 }
 
+/* The guard address may stay in a callee-saved register across the entropy
+ * path: at most one forward CBZ to the fallback, then exactly one direct
+ * in-object call.  Every other instruction must be decoded and preserve it. */
+static int aarch64_musl_guard_survives_copy(
+    const struct loaded_obj *obj, const uint8_t *code, size_t len,
+    size_t begin, size_t clear, unsigned int guard_reg)
+{
+    unsigned int branches = 0;
+    unsigned int calls = 0;
+
+    if (guard_reg < 19 || guard_reg > 28)
+        return 0;
+    for (size_t i = begin; i < clear; i += 4) {
+        uint32_t insn = read_u32_le(code + i);
+        uintptr_t target;
+
+        if (aarch64_direct_call_target(code, len, i, &target)) {
+            if (!musl_target_executable_address(obj, target, 1))
+                return 0;
+            calls++;
+            continue;
+        }
+        if ((insn & 0xff000000u) == 0xb4000000u) {
+            int64_t offset = (insn >> 5) & 0x7ffff;
+
+            /* Forward, past the clear, and before the entropy call. */
+            if ((offset & (INT64_C(1) << 18)) || calls ||
+                i + (uint64_t)offset * 4 <= clear)
+                return 0;
+            branches++;
+            continue;
+        }
+        if (!aarch64_musl_no_control_flow(code, i, i + 4) ||
+            !aarch64_musl_registers_preserved(
+                code, i, i + 4, UINT32_C(1) << guard_reg))
+            return 0;
+    }
+    return calls == 1 && branches <= 1;
+}
+
 static int decode_aarch64_musl_init_ssp_canary(
     const struct loaded_obj *obj, uintptr_t address, size_t self_delta,
     size_t *offset_out)
@@ -9457,8 +9521,17 @@ static int decode_aarch64_musl_init_ssp_canary(
                 ((clear >> 10) & 0xfff) != 1)
                 continue;
             guard_reg = (clear >> 5) & 0x1f;
-            if (guard_reg != guard_loads[g].reg ||
-                !aarch64_musl_no_control_flow(code, begin, i) ||
+            if (guard_reg != guard_loads[g].reg)
+                continue;
+            if (aarch64_musl_guard_survives_copy(
+                    obj, code, 160, begin, i, guard_reg)) {
+                if (aarch64_musl_guard_copy_chain(
+                        code, 160, i + 4, i + 4, guard_reg,
+                        self_delta, &matched_offset, &have_match) < 0)
+                    return 0;
+                continue;
+            }
+            if (!aarch64_musl_no_control_flow(code, begin, i) ||
                 !aarch64_musl_registers_preserved(
                     code, begin, i, UINT32_C(1) << guard_reg))
                 continue;
@@ -11788,6 +11861,23 @@ static int aarch64_musl_loop_value(const uint8_t *code,
 /* As on x86-64, old pthread_detach directly stores a detached marker while
  * modern implementations use an exclusive state transition. */
 
+/* The detached exit either falls through to its return or branches to the
+ * epilogue it shares with the joining path (Alpine 3.18). */
+static int aarch64_musl_exit_returns(const uint8_t *code, size_t position,
+                                     size_t len)
+{
+    int64_t target;
+
+    if (position + 4 <= len &&
+        aarch64_unconditional_branch(
+            position, read_u32_le(code + position), &target)) {
+        if (target < 0 || (uint64_t)target >= position)
+            return 0;
+        position = (size_t)target;
+    }
+    return aarch64_musl_fallthrough_returns(code, position, len);
+}
+
 static int decode_aarch64_musl_detach_offset(const uint8_t *code, size_t len,
                                              size_t *off_out,
                                              int *initial_out)
@@ -11965,11 +12055,14 @@ static int decode_aarch64_musl_detach_offset(const uint8_t *code, size_t len,
                     (condition != 0 && condition != 1))
                     continue;
 
-                for (size_t m = i + 4;
-                     m + 4 <= len && m <= j + 24; m += 4) {
+                for (size_t m = i + 4; m + 4 <= len; m += 4) {
                     uint32_t store = read_u32_le(code + m);
                     unsigned int status_reg;
                     unsigned int value_reg;
+
+                    /* Look nearby, or exactly where B.EQ lands. */
+                    if (m > j + 24 && branch_target != (int64_t)m)
+                        continue;
 
                     if ((store & 0xffe0fc00u) != 0x8800fc00u ||
                         ((store >> 5) & 0x1f) != address_reg)
@@ -12008,17 +12101,18 @@ static int decode_aarch64_musl_detach_offset(const uint8_t *code, size_t len,
                         if (m >= branch_pos + 4 && m + 8 <= len &&
                             branch_target == (int64_t)m &&
                             loaded_reg != value_reg &&
-                            aarch64_unconditional_branch(
-                                m - 4, read_u32_le(code + m - 4),
-                                &initial_target) &&
-                            (initial_target < 0 ||
-                             (uint64_t)initial_target >= (uint64_t)len) &&
+                            (read_u32_le(code + m - 4) == 0xd65f03c0u ||
+                             (aarch64_unconditional_branch(
+                                  m - 4, read_u32_le(code + m - 4),
+                                  &initial_target) &&
+                              (initial_target < 0 ||
+                               (uint64_t)initial_target >=
+                                   (uint64_t)len))) &&
                             aarch64_cbnz_branch(
                                 m + 4, read_u32_le(code + m + 4),
                                 status_reg, &cbz_target) &&
                             cbz_target == (int64_t)j &&
-                            aarch64_musl_fallthrough_returns(
-                                code, m + 8, len) &&
+                            aarch64_musl_exit_returns(code, m + 8, len) &&
                             aarch64_musl_no_control_flow(
                                 code, i + 4, j) &&
                             aarch64_musl_registers_preserved(

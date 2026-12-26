@@ -7237,6 +7237,25 @@ test_symbol_name_demand_gate() {
     rm -f "$helper"
 }
 
+test_musl_startup_gate() {
+    echo "--- musl startup decoder shapes ---"
+    local helper="$BUILD/musl_startup_gate"
+
+    if ! gcc -Wall -Wextra -Werror -O1 -D_GNU_SOURCE -Iinclude \
+            -fno-stack-protector -ffunction-sections -fdata-sections \
+            -Wl,--gc-sections -o "$helper" tests/musl_startup_gate.c \
+            src/lazy_trampoline.S -ldl -pthread; then
+        fail "musl startup decoder shapes" "gate compile failed"
+        return
+    fi
+    if run_with_timeout_seconds 60 "$helper"; then
+        pass "musl startup decoder shapes"
+    else
+        fail "musl startup decoder shapes" "a fixture was misclassified"
+    fi
+    rm -f "$helper"
+}
+
 # POSIX record locks are process-associated: exec preserves them, while fork
 # does not transfer ownership to the child.  The default direct path must
 # therefore enter the target in the caller-assigned process.  Also exercise
@@ -33782,6 +33801,7 @@ test_direct_handoff_once
 test_direct_fortify_readonly_area
 test_runtime_probe_gate
 test_symbol_name_demand_gate
+test_musl_startup_gate
 test_direct_inherited_posix_lock
 test_supervisor_signal_forwarding
 test_supervisor_inherited_sigchld

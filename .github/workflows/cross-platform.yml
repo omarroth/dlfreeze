@@ -26,6 +26,7 @@ on:
           - ubuntu-24.04
           - ubuntu-25.10
           - alpine-3.14
+          - alpine-3.18
           - alpine-3.20
           - alpine-edge
           - debian-12
@@ -68,6 +69,7 @@ jobs:
           - { env: ubuntu-24.04,   image: "ubuntu:24.04",            arch: amd64, direct: "1" }
           - { env: ubuntu-25.10,   image: "ubuntu:25.10",            arch: amd64, direct: "1" }
           - { env: alpine-3.14,    image: "alpine:3.14",             arch: amd64, direct: "1" }
+          - { env: alpine-3.18,    image: "alpine:3.18",             arch: amd64, direct: "1" }
           - { env: alpine-3.20,    image: "alpine:3.20",             arch: amd64, direct: "1" }
           - { env: alpine-edge,    image: "alpine:edge",             arch: amd64, direct: "1" }
           - { env: debian-12,      image: "debian:12",               arch: amd64, direct: "1" }
@@ -85,6 +87,7 @@ jobs:
           - { env: ubuntu-24.04,   image: "ubuntu:24.04",            arch: arm64, direct: "1" }
           - { env: ubuntu-25.10,   image: "ubuntu:25.10",            arch: arm64, direct: "1" }
           - { env: alpine-3.14,    image: "alpine:3.14",             arch: arm64, direct: "1" }
+          - { env: alpine-3.18,    image: "alpine:3.18",             arch: arm64, direct: "1" }
           - { env: alpine-3.20,    image: "alpine:3.20",             arch: arm64, direct: "1" }
           - { env: alpine-edge,    image: "alpine:edge",             arch: arm64, direct: "1" }
           - { env: debian-12,      image: "debian:12",               arch: arm64, direct: "1" }
@@ -169,6 +172,7 @@ jobs:
           - { env: ubuntu-24.04,   image: "ubuntu:24.04",            arch: amd64, direct: "1" }
           - { env: ubuntu-25.10,   image: "ubuntu:25.10",            arch: amd64, direct: "1" }
           - { env: alpine-3.14,    image: "alpine:3.14",             arch: amd64, direct: "1" }
+          - { env: alpine-3.18,    image: "alpine:3.18",             arch: amd64, direct: "1" }
           - { env: alpine-3.20,    image: "alpine:3.20",             arch: amd64, direct: "1" }
           - { env: alpine-edge,    image: "alpine:edge",             arch: amd64, direct: "1" }
           - { env: debian-12,      image: "debian:12",               arch: amd64, direct: "1" }
@@ -186,6 +190,7 @@ jobs:
           - { env: ubuntu-24.04,   image: "ubuntu:24.04",            arch: arm64, direct: "1" }
           - { env: ubuntu-25.10,   image: "ubuntu:25.10",            arch: arm64, direct: "1" }
           - { env: alpine-3.14,    image: "alpine:3.14",             arch: arm64, direct: "1" }
+          - { env: alpine-3.18,    image: "alpine:3.18",             arch: arm64, direct: "1" }
           - { env: alpine-3.20,    image: "alpine:3.20",             arch: arm64, direct: "1" }
           - { env: alpine-edge,    image: "alpine:edge",             arch: arm64, direct: "1" }
           - { env: debian-12,      image: "debian:12",               arch: arm64, direct: "1" }
