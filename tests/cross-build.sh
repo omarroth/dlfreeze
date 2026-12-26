@@ -812,6 +812,10 @@ elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
         "$PKG" install -y -q dnf-plugins-core epel-release >"$pkg_log" 2>&1 ||
             true
         "$PKG" config-manager --set-enabled crb >>"$pkg_log" 2>&1 || true
+        # The images' coreutils-single installs shell scripts as /bin/ls,
+        # /bin/true and so on; the tests freeze and inspect real programs.
+        "$PKG" install -y -q --allowerasing coreutils >>"$pkg_log" 2>&1 ||
+            true
     fi
     if ! "$PKG" install -y -q \
         gcc gcc-c++ make bash python3 file binutils diffutils glibc-static \

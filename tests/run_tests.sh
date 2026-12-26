@@ -453,7 +453,8 @@ test_packer_elf_alignment_gate() {
         return
     fi
     printf '%s' 'preexisting-output' >"$output"
-    if run_freeze "$tool" -d -o "$output" -- /bin/true \
+    # Some images ship /bin/true as a script; the tool itself is always an ELF.
+    if run_freeze "$tool" -d -o "$output" -- "$tool" \
             >"$log" 2>&1; then
         fail "packer bootstrap target architecture" \
             "foreign-machine bootstrap was published"
@@ -2128,9 +2129,10 @@ test_glibc_tunable_defaults_direct() {
         skip "$label" "readelf is unavailable"
         return
     fi
+    # /bin/true may be a script, in which case readelf fails.
     interp=$(LC_ALL=C readelf -l /bin/true 2>/dev/null |
         sed -n 's@.*interpreter: \(.*\)]@\1@p' |
-        awk 'NR == 1 { print }')
+        awk 'NR == 1 { print }') || interp=""
     if [ -z "$interp" ] || [ ! -x "$interp" ]; then
         skip "$label" "target interpreter path is unavailable"
         return
@@ -14854,13 +14856,14 @@ int main(void) { printf("%d\n", abi_fixture_value()); return 0; }
 C
     if ! gcc -shared -fPIC -Wl,-soname,libdlfreeze_abi_fixture.so \
             -o "$lib" "$lib_src" ||
-       ! gcc -Wl,-rpath,"$good" -L"$good" -o "$bin" "$main_src" \
-            -ldlfreeze_abi_fixture; then
+       ! gcc -Wl,--enable-new-dtags -Wl,-rpath,"$good" -L"$good" \
+            -o "$bin" "$main_src" -ldlfreeze_abi_fixture; then
         fail "dependency ABI validation" "fixture compile failed"
         rm -rf "$good" "$bad"
         rm -f "$lib_src" "$main_src" "$bin" "$out" "$log"
         return
     fi
+    # DT_RPATH, the default on RHEL, would outrank LD_LIBRARY_PATH below.
     for mode in machine osabi flags et-exec pie; do
         if [ "$mode" = pie ]; then
             cp "$bin" "$candidate"

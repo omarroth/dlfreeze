@@ -15,7 +15,6 @@
 
 #include "runtime_probe.h"
 
-#include <sys/random.h>
 #include <sys/wait.h>
 
 /* Describe one image as the packer's manifest metadata would. */
@@ -43,7 +42,7 @@ static int probe_image_meta(const struct dlfrz_runtime_image *image,
     for (size_t i = 0; i < ehdr.e_phnum; i++) {
         uint64_t table_size = (uint64_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
         Elf64_Phdr phdr;
-        uint64_t end;
+        uint64_t end = 0;
 
         memcpy(&phdr, image->bytes + ehdr.e_phoff + i * sizeof(phdr),
                sizeof(phdr));
@@ -130,7 +129,8 @@ static int probe_admits_runtime(const struct dlfrz_runtime_image *images,
     g_debug = debug && debug[0] != '0' && debug[0] != '\0';
     g_loader_diagnostics_suppressed = !g_debug;
     if (page_size <= 0 ||
-        getrandom(random, sizeof(random), 0) != (ssize_t)sizeof(random) ||
+        syscall(SYS_getrandom, random, sizeof(random), 0) !=
+            (long)sizeof(random) ||
         vfs_seed_hash_key(random) < 0)
         return 0;
     g_page_size = (uint64_t)page_size;

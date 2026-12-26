@@ -13586,7 +13586,7 @@ static int validate_musl_layout_from_target(const struct loaded_obj *libc_obj)
     }
     {
         void *checked;
-        uintptr_t contract_end;
+        uintptr_t contract_end = 0;
 
         if (!g_musl_libc_addr ||
             !u64_add_checked(g_musl_libc_addr,
@@ -14704,7 +14704,7 @@ static int glibc_dynamic_tls_allocation_valid(size_t modid,
     const struct loaded_obj *obj = runtime_tls_object_for_modid(modid);
     uint64_t expected_tls_base;
     uint64_t tls_end;
-    uint64_t allocation_end;
+    uint64_t allocation_end = 0;
     uint64_t allocation_size;
     uint64_t align;
 
@@ -26443,7 +26443,7 @@ static int glibc_aarch64_getattr_reload_contract(
         uint32_t branch = read_u32_le(code + start + 4);
         unsigned int base = (first >> 5) & 31U;
         size_t stack = ((first >> 10) & UINT32_C(0xfff)) * sizeof(uint64_t);
-        size_t held[32] = {0}; /* zero: not a tracked field */
+        size_t held[32]; /* zero: not a tracked field */
         int usable_size = 0;
         int stack_end = 0;
 
@@ -26455,6 +26455,7 @@ static int glibc_aarch64_getattr_reload_contract(
             3 * sizeof(size_t) > pthread_size - stack ||
             !glibc_aarch64_callee_saved_arg0_at(code, start, base))
             continue;
+        ldr_memset(held, 0, sizeof(held));
         for (size_t p = start + 8; p + 4 <= length && p <= start + 96;
              p += 4) {
             uint32_t insn = read_u32_le(code + p);
@@ -28898,6 +28899,10 @@ static int glibc_aarch64_private_memory_operand(
     unsigned int scale;
     uint64_t offset;
 
+    *base_out = 31;
+    *offset_out = 0;
+    *width_out = 0;
+
     /* LDR/STR unsigned immediate, including byte/halfword/word/xword. */
     if ((instruction & (UINT32_C(1) << 26)) == 0 &&
         (instruction & UINT32_C(0x3b000000)) ==
@@ -30128,7 +30133,7 @@ static void *kernel_vdso_function(const char *name)
         return NULL;
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
         Elf64_Phdr phdr;
-        uint64_t end;
+        uint64_t end = 0;
 
         memcpy(&phdr, image + (size_t)ehdr.e_phoff +
                            (size_t)i * sizeof(phdr), sizeof(phdr));
@@ -30862,8 +30867,8 @@ static int decode_glibc_aarch64_tls_dtor_adjust(
     }
     for (size_t position = 0; position + sizeof(uint32_t) <= length;
          position += sizeof(uint32_t)) {
-        size_t offset;
-        size_t add_position;
+        size_t offset = 0;
+        size_t add_position = 0;
 
         if (!glibc_aarch64_inline_dtor_adjust_at(
                 code, length, position, expected_delta, &offset,
@@ -31024,6 +31029,7 @@ static int initialize_glibc_thread_contract(struct loaded_obj *objs, int nobj)
 
         if (!glibc_thread_contract_object(&objs[i]))
             continue;
+        ldr_memset(&candidate, 0, sizeof(candidate));
         status = glibc_thread_contract_from_object(&objs[i], &candidate);
         if (status < 0)
             return -1;
@@ -39714,7 +39720,7 @@ static int target_tunable_x86_instruction(
     if (opcode == 0x0f) {
         unsigned char secondary;
         size_t modrm_position;
-        size_t end;
+        size_t end = 0;
         size_t immediate = 0;
 
         if (p >= size)
@@ -39788,7 +39794,7 @@ static int target_tunable_x86_instruction(
 
     {
         size_t modrm_position = p;
-        size_t end;
+        size_t end = 0;
         size_t immediate = 0;
 
         switch (opcode) {
@@ -39911,7 +39917,7 @@ static int target_tunable_accessor_control_flow_safe(
     ldr_memset(targets, 0, sizeof(targets));
 
     while (i < size) {
-        size_t end;
+        size_t end = 0;
         size_t target = 0;
         int has_target = 0;
         int writes_callback = 0;
