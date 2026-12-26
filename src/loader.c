@@ -5136,8 +5136,13 @@ static void fixup_rtld_for_glibc(const struct glibc_ver_offsets *o)
             (void *)glro_dl_readonly_area;
 
     /* _rtld_global: fields consumed by target pthread_create. */
+    /* Through 2.42 this word holds PT_GNU_STACK segment flags, where PF_X is
+     * 1; 2.43 replaced it with mprotect bits.  Either way it must describe a
+     * readable, writable, non-executable stack: pthread_create and
+     * posix_spawn map their stacks from it. */
     if (o->gl_stack_flags >= 0)
-        *(int    *)(g_fake_rtld_global + o->gl_stack_flags)    = 3; /* PROT_READ|PROT_WRITE */
+        *(int    *)(g_fake_rtld_global + o->gl_stack_flags) =
+            g_glibc_minor >= 43 ? PROT_READ | PROT_WRITE : PF_R | PF_W;
 
     /* Empty circular lists for stack tracking (glibc ≥ 2.34) */
     if (o->gl_stack_used >= 0)

@@ -7239,6 +7239,81 @@ test_symbol_name_demand_gate() {
     rm -f "$helper"
 }
 
+# glibc maps thread stacks with permissions taken from a private rtld word the
+# loader synthesizes.  A wrong encoding silently makes every one executable.
+test_direct_thread_stack_permissions() {
+    echo "--- direct thread stack permissions ---"
+    local label="direct thread stack permissions"
+    local src="$BUILD/thread_stack_perms.c" bin="$BUILD/thread_stack_perms"
+    local out="$BUILD/thread_stack_perms.frozen"
+    local log="$BUILD/thread_stack_perms.log"
+    local expect="" actual="" rc=0 freeze_rc=0
+
+    cat > "$src" <<'C'
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+static int failed;
+static void *show(void *name)
+{
+    char line[512];
+    FILE *maps = fopen("/proc/self/maps", "r");
+    uintptr_t here = (uintptr_t)&line;
+
+    if (!maps) {
+        failed = 1;
+        return NULL;
+    }
+    while (fgets(line, sizeof(line), maps)) {
+        unsigned long low, high;
+        char perms[8];
+
+        if (sscanf(line, "%lx-%lx %7s", &low, &high, perms) == 3 &&
+            here >= low && here < high)
+            printf("%s %s\n", (const char *)name, perms);
+    }
+    fclose(maps);
+    return NULL;
+}
+int main(void)
+{
+    pthread_t thread;
+
+    show("main");
+    if (pthread_create(&thread, NULL, show, "thread") ||
+        pthread_join(thread, NULL))
+        return 1;
+    return failed;
+}
+C
+    if ! gcc -Wall -Wextra -Werror -O1 -o "$bin" "$src" -pthread; then
+        fail "$label" "fixture compile failed"
+        rm -f "$src" "$bin"
+        return
+    fi
+    capture_output expect "$bin" || rc=$?
+    if [ "$rc" -ne 0 ] || [[ "$expect" != *"thread rw-p"* ]]; then
+        skip "$label" "native thread stacks are not observable as rw-p"
+        rm -f "$src" "$bin"
+        return
+    fi
+    freeze_require_direct "$label" "$log" "$out" -- "$bin" || freeze_rc=$?
+    if [ "$freeze_rc" -eq 77 ]; then
+        skip "$label" "$DIRECT_FREEZE_REASON"
+    elif [ "$freeze_rc" -ne 0 ]; then
+        fail "$label" "dlfreeze failed"
+    else
+        rc=0
+        capture_output actual "$out" || rc=$?
+        if [ "$rc" -eq 0 ] && [ "$actual" = "$expect" ]; then
+            pass "$label"
+        else
+            fail "$label" "exit=$rc expected=$expect actual=$actual"
+        fi
+    fi
+    rm -f "$src" "$bin" "$out" "$log"
+}
+
 test_musl_startup_gate() {
     echo "--- musl startup decoder shapes ---"
     local helper="$BUILD/musl_startup_gate"
@@ -33805,6 +33880,7 @@ test_direct_fortify_readonly_area
 test_runtime_probe_gate
 test_symbol_name_demand_gate
 test_musl_startup_gate
+test_direct_thread_stack_permissions
 test_direct_inherited_posix_lock
 test_supervisor_signal_forwarding
 test_supervisor_inherited_sigchld
