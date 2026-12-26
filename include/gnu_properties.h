@@ -20,6 +20,8 @@
 #define DLFRZ_GNU_PROPERTY_X86_ISA_1_USED UINT32_C(0xc0010002)
 #define DLFRZ_GNU_PROPERTY_X86_FEATURE_1_AND UINT32_C(0xc0000002)
 #define DLFRZ_GNU_PROPERTY_X86_ISA_1_BASELINE UINT32_C(1)
+/* x86-64-baseline, -v2, -v3 and -v4: every level x86_detect_isa_1() knows. */
+#define DLFRZ_GNU_PROPERTY_X86_ISA_1_KNOWN UINT32_C(0xf)
 #define DLFRZ_GNU_PROPERTY_X86_FEATURE_1_IBT UINT32_C(1)
 #define DLFRZ_GNU_PROPERTY_X86_FEATURE_1_SHSTK UINT32_C(2)
 
@@ -42,6 +44,7 @@ struct dlfrz_gnu_property_profile {
     uint8_t feature_1_seen;
     uint64_t stack_size;
     uint8_t stack_size_seen;
+    uint32_t x86_isa_1_needed; /* the CPU must provide all of these levels */
 };
 
 /* INDIRECT_EXTERN_ACCESS is a binding contract, not an ISA requirement.
@@ -229,8 +232,9 @@ static inline int dlfrz_gnu_property_segment_parse(
             profile.feature_1_seen = 1;
         } else if (type == DLFRZ_GNU_PROPERTY_X86_ISA_1_NEEDED) {
             if (!dlfrz_gnu_property_u32(data, data_size, &value) ||
-                (value & ~DLFRZ_GNU_PROPERTY_X86_ISA_1_BASELINE) != 0)
+                (value & ~DLFRZ_GNU_PROPERTY_X86_ISA_1_KNOWN) != 0)
                 return 0;
+            profile.x86_isa_1_needed = value;
         } else if (type == DLFRZ_GNU_PROPERTY_X86_ISA_1_USED ||
                    type == DLFRZ_GNU_PROPERTY_X86_FEATURE_2_USED) {
             if (!dlfrz_gnu_property_u32(data, data_size, &value))

@@ -7972,7 +7972,7 @@ int main(int argc, char **argv)
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_write, 0, 3),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
                  offsetof(struct seccomp_data, args[2])),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 568, 0, 1),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 576, 0, 1),
         BPF_STMT(BPF_RET | BPF_K,
                  SECCOMP_RET_ERRNO | (EIO & SECCOMP_RET_DATA)),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
@@ -29183,6 +29183,95 @@ C
     rm -f "$lib_src" "$main_src" "$lib" "$bin" "$out" "$log"
 }
 
+# glibc 2.35 through 2.40 reads the CPU number for sched_getcpu() from a
+# record inside struct pthread, not through __rseq_offset.  A loader that
+# registers rseq elsewhere leaves that word at zero, and the main thread then
+# reports CPU 0 wherever it runs.
+test_glibc_sched_getcpu_direct() {
+    echo "--- glibc sched_getcpu direct-load ---"
+    if ! compiler_targets_glibc; then
+        skip "glibc-sched-getcpu-direct" "test compiler does not target glibc"
+        return
+    fi
+
+    local src="$BUILD/getcpu_direct.c" bin="$BUILD/getcpu_direct"
+    local out="$bin.frozen" log="$bin.log" freeze_rc=0
+    cat > "$src" <<'C'
+#define _GNU_SOURCE
+#include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+
+static int wrong;
+static int checked;
+
+static void *check(void *arg)
+{
+    cpu_set_t allowed;
+
+    (void)arg;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+        wrong++;
+        return NULL;
+    }
+    for (int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+        cpu_set_t one;
+
+        if (!CPU_ISSET(cpu, &allowed))
+            continue;
+        CPU_ZERO(&one);
+        CPU_SET(cpu, &one);
+        /* A CPU may leave the cpuset while the test runs. */
+        if (sched_setaffinity(0, sizeof(one), &one) != 0)
+            continue;
+        checked++;
+        if (sched_getcpu() != cpu)
+            wrong++;
+    }
+    (void)sched_setaffinity(0, sizeof(allowed), &allowed);
+    return NULL;
+}
+
+int main(void)
+{
+    pthread_t thread;
+
+    check(NULL);
+    if (pthread_create(&thread, NULL, check, NULL) != 0 ||
+        pthread_join(thread, NULL) != 0)
+        return 2;
+    printf("checked=%d wrong=%d\n", checked > 0, wrong);
+    return checked > 0 && wrong == 0 ? 0 : 1;
+}
+C
+    if ! gcc -O2 -pthread -o "$bin" "$src"; then
+        fail "glibc-sched-getcpu-direct" "failed building executable"
+        rm -f "$src" "$bin"
+        return
+    fi
+    freeze_require_direct "glibc-sched-getcpu-direct" "$log" "$out" -- \
+        "$bin" || freeze_rc=$?
+    if [ "$freeze_rc" -ne 0 ]; then
+        [ "$freeze_rc" -ne 77 ] ||
+            skip "glibc-sched-getcpu-direct" "$DIRECT_FREEZE_REASON"
+        rm -f "$src" "$bin" "$out" "$log"
+        return
+    fi
+
+    local expect actual rc_e=0 rc_a=0
+    capture_output expect "$bin" || rc_e=$?
+    capture_output actual "$out" || rc_a=$?
+    if [ "$rc_e" -ne 0 ]; then
+        skip "glibc-sched-getcpu-direct" \
+            "native sched_getcpu check failed here ($expect)"
+    elif [ "$rc_a" -eq 0 ] && [ "$actual" = "$expect" ]; then
+        pass "glibc sched_getcpu direct-load"
+    else
+        fail "glibc sched_getcpu direct-load" "$actual (exit $rc_a)"
+    fi
+    rm -f "$src" "$bin" "$out" "$log"
+}
+
 # ===================================================================
 # Test 13: host Ruby direct-load handles missing user gem directories
 # ===================================================================
@@ -33845,6 +33934,7 @@ test_direct_runtime_noexec_policy
 test_python3_direct
 test_python_repl_pty_direct
 test_glibc_tls_dtor_direct
+test_glibc_sched_getcpu_direct
 test_ruby_direct_host_run
 test_direct_missing_gnu_cache_startup
 test_dlopen_soname_direct

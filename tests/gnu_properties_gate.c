@@ -370,7 +370,16 @@ static int architecture_gate(void)
                      &value, sizeof(value)) ||
         !parse_fixture(&fixture, &profile))
         return 0;
+    /* Higher levels are recorded for the loader's CPU check; a level this
+     * parser does not know is never admitted. */
     value = UINT32_C(2);
+    if (!fixture_init(&fixture) ||
+        !fixture_add(&fixture, DLFRZ_GNU_PROPERTY_X86_ISA_1_NEEDED,
+                     &value, sizeof(value)) ||
+        !parse_fixture(&fixture, &profile) ||
+        profile.x86_isa_1_needed != UINT32_C(2))
+        return 0;
+    value = UINT32_C(0x10);
     if (!fixture_init(&fixture) ||
         !fixture_add(&fixture, DLFRZ_GNU_PROPERTY_X86_ISA_1_NEEDED,
                      &value, sizeof(value)) ||

@@ -90,6 +90,26 @@ static void emit_private_rseq(uint32_t *code)
               (19U << 5);           /* str w0,[x19,#RSEQ_OFF+4] */
 }
 
+/* Fedora 41 and EL 10: memset clears the record and returns it in X0. */
+static void emit_cleared_rseq(uint32_t *code)
+{
+    uint32_t cpu_id = UINT32_C(0xb9000000) |
+        (uint32_t)((RSEQ_OFF + sizeof(int32_t)) / sizeof(uint32_t) << 10) |
+        (20U << 5);
+
+    code[0] = encode_add_imm(4, 20, RSEQ_OFF);
+    code[1] = encode_mov(0, 4);
+    code[2] = UINT32_C(0x94000000); /* bl memset */
+    code[3] = UINT32_C(0x12800004); /* mov w4,#-1 */
+    code[4] = UINT32_C(0xd28024a8); /* mov x8,#SYS_rseq */
+    code[5] = cpu_id | 4U;          /* str w4,[x20,#RSEQ_OFF+4] */
+    code[6] = UINT32_C(0xd4000001); /* svc #0 */
+    code[7] = UINT32_C(0x54000069); /* b.ls +12 */
+    code[8] = UINT32_C(0x12800020); /* mov w0,#-2 */
+    code[9] = cpu_id;               /* str w0,[x20,#RSEQ_OFF+4] */
+    code[10] = UINT32_C(0xd65f03c0);
+}
+
 static void emit_create(uint32_t *code, uintptr_t start)
 {
     uintptr_t helper = (uintptr_t)(image + CLONE_HELPER_OFF);
@@ -303,6 +323,39 @@ static int test_rseq_control_flow(void)
         return 0;
     }
 
+    /* The call-cleared form needs X0 from the call through the trap, both
+     * cpu_id markers at the record's own offset, and one descriptor. */
+    {
+        static const struct {
+            size_t index;
+            uint32_t instruction;
+            const char *what;
+        } broken[] = {
+            { 4, UINT32_C(0xaa0303e0), "syscall number" },
+            { 3, UINT32_C(0xd2800000), "record pointer" },   /* mov x0,#0 */
+            { 3, UINT32_C(0x12800024), "initial marker" },   /* mov w4,#-2 */
+            { 8, UINT32_C(0x12800000), "failure marker" },   /* mov w0,#-1 */
+            { 0, UINT32_C(0x911c82a4), "descriptor" },  /* add x4,x21,.. */
+        };
+
+        reset_fixture();
+        start_a = (uint32_t *)(image + START_A_OFF);
+        emit_cleared_rseq(start_a);
+        if (!rseq_decodes()) {
+            fprintf(stderr, "call-cleared rseq record was rejected\n");
+            return 0;
+        }
+        for (size_t i = 0; i < sizeof(broken) / sizeof(broken[0]); i++) {
+            emit_cleared_rseq(start_a);
+            start_a[broken[i].index] = broken[i].instruction;
+            if (rseq_decodes()) {
+                fprintf(stderr, "call-cleared rseq accepted a bad %s\n",
+                        broken[i].what);
+                return 0;
+            }
+        }
+    }
+
     /* A second valid start identity is also insufficient if create targets
      * disagree; keep this region populated to ensure the failure above did
      * not merely depend on missing code at CREATE_B. */
@@ -362,6 +415,112 @@ static int test_file_backed_consumers(void)
     if (glibc_aarch64_getattr_stack_size_contract(
             &obj, PTHREAD_SIZE, &stack_offset)) {
         fprintf(stderr, "zero-fill getattr code was accepted\n");
+        return 0;
+    }
+    return 1;
+}
+
+/* Armv8.1 atomics return the old value in a register.  A provenance walk
+ * that misses LDADD's plain form would trust a clobbered register. */
+static int test_atomic_register_writes(void)
+{
+    static const struct { uint32_t instruction; uint32_t writes; } cases[] = {
+        { UINT32_C(0x88e07e61), UINT32_C(1) << 0 }, /* casa w0,w1,[x19] */
+        { UINT32_C(0xf8210001), UINT32_C(1) << 1 }, /* ldadd x1,x1,[x0] */
+        { UINT32_C(0xf8760000), UINT32_C(1) << 0 }, /* ldaddl x22,x0,[x0] */
+        { UINT32_C(0xb87f8260), UINT32_C(1) << 0 }, /* swpl wzr,w0,[x19] */
+        { UINT32_C(0xf9000020), 0 },                /* str x0,[x1] */
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        uint32_t writes = UINT32_MAX;
+
+        if (!aarch64_musl_gpr_writes(cases[i].instruction, &writes) ||
+            writes != cases[i].writes) {
+            fprintf(stderr, "wrong register writes for %08x: %08x\n",
+                    cases[i].instruction, writes);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Amazon Linux 2023's inlined link_map counter updates. */
+static int test_inline_dtor_counter(void)
+{
+    uint32_t add[] = {
+        encode_ldr64(0, 24, 8),
+        encode_add_imm(0, 0, 0x490),
+        UINT32_C(0xd2800021), /* mov x1,#1 */
+        UINT32_C(0xf8210001), /* ldadd x1,x1,[x0] */
+        UINT32_C(0xd65f03c0), /* ret */
+        UINT32_C(0x94000000), /* bl _dl_find_dso_for_object */
+        UINT32_C(0xb4000040), /* cbz x0,+8 */
+        UINT32_C(0x17fffffa), /* b to the add */
+        UINT32_C(0xd65f03c0),
+    };
+    uint32_t sub[] = {
+        UINT32_C(0x92800016), /* mov x22,#-1 */
+        UINT32_C(0xd63f0020), /* blr x1 */
+        encode_ldr64(0, 19, 16),
+        encode_add_imm(0, 0, 0x490),
+        UINT32_C(0xf8760000), /* ldaddl x22,x0,[x0] */
+        UINT32_C(0xb5ffff93), /* cbnz x19, loop */
+        UINT32_C(0xd65f03c0),
+    };
+    size_t offset = 0;
+
+    reset_fixture();
+    if (!glibc_tls_dtor_counter_from_code(
+            &obj, (const uint8_t *)add, sizeof(add),
+            (const uint8_t *)sub, sizeof(sub), &offset) ||
+        offset != 0x490) {
+        fprintf(stderr, "inline TLS-dtor counter was rejected\n");
+        return 0;
+    }
+    sub[0] = UINT32_C(0x92800036); /* mov x22,#-2 */
+    if (glibc_tls_dtor_counter_from_code(
+            &obj, (const uint8_t *)add, sizeof(add),
+            (const uint8_t *)sub, sizeof(sub), &offset)) {
+        fprintf(stderr, "wrong inline TLS-dtor delta was accepted\n");
+        return 0;
+    }
+    sub[0] = UINT32_C(0x92800016);
+    sub[3] = encode_add_imm(0, 0, 0x498);
+    if (glibc_tls_dtor_counter_from_code(
+            &obj, (const uint8_t *)add, sizeof(add),
+            (const uint8_t *)sub, sizeof(sub), &offset)) {
+        fprintf(stderr, "disagreeing inline TLS-dtor offsets accepted\n");
+        return 0;
+    }
+    return 1;
+}
+
+/* Wolfi reloads every pthread_getattr_np field at its use. */
+static int test_getattr_reload(void)
+{
+    uint32_t *code;
+    size_t offset = 0;
+
+    reset_fixture();
+    code = (uint32_t *)(image + GETATTR_OFF);
+    code[1] = encode_ldr64(1, 19, 0x6d8);
+    code[2] = UINT32_C(0xb4000121); /* cbz x1 */
+    code[3] = encode_ldr64(1, 19, 0x6e0);
+    code[4] = encode_ldr64(2, 19, 0x6e8);
+    code[5] = UINT32_C(0xcb020021); /* sub x1,x1,x2 */
+    code[6] = encode_ldr64(1, 19, 0x6d8);
+    code[7] = encode_ldr64(2, 19, 0x6e0);
+    code[8] = UINT32_C(0x8b020021); /* add x1,x1,x2 */
+    if (!glibc_aarch64_getattr_stack_size_contract(
+            &obj, PTHREAD_SIZE, &offset) || offset != 0x6e0) {
+        fprintf(stderr, "reloading getattr was rejected\n");
+        return 0;
+    }
+    code[7] = encode_ldr64(2, 19, 0x6e8);
+    if (glibc_aarch64_getattr_stack_size_contract(
+            &obj, PTHREAD_SIZE, &offset)) {
+        fprintf(stderr, "wrong reloaded stack size was accepted\n");
         return 0;
     }
     return 1;
@@ -557,6 +716,15 @@ static int test_tunable_scalar_control_flow(void)
             return 0;
         }
 
+        /* An entry move frees X2 for the rest of the accessor. */
+        callback_code[2] = UINT32_C(0x9ba11002); /* umaddl x2,w0,w1,x4 */
+        if (!tunable_scalar_stream_decodes(
+                callback_code,
+                sizeof(callback_code) / sizeof(callback_code[0]))) {
+            fprintf(stderr, "X2 reuse after the entry move was rejected\n");
+            return 0;
+        }
+
         callback_code[2] = UINT32_C(0xd2800010); /* mov x16,#0 */
         if (tunable_scalar_stream_decodes(
                 callback_code,
@@ -582,7 +750,9 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--rseq") == 0)
         return test_rseq_control_flow() ? 0 : 1;
     if (argc == 2 && strcmp(argv[1], "--file-backed") == 0)
-        return test_file_backed_consumers() && test_rtld_got_paths() ? 0 : 1;
+        return test_file_backed_consumers() && test_rtld_got_paths() &&
+               test_getattr_reload() && test_atomic_register_writes() &&
+               test_inline_dtor_counter() ? 0 : 1;
     if (argc == 2 && strcmp(argv[1], "--initial-thread") == 0)
         return test_initial_thread_completion_word() ? 0 : 1;
     if (argc == 2 && strcmp(argv[1], "--tunable") == 0)
@@ -594,7 +764,8 @@ int main(int argc, char **argv)
         return 2;
     }
     if (!test_rseq_control_flow() || !test_file_backed_consumers() ||
-        !test_rtld_got_paths() ||
+        !test_rtld_got_paths() || !test_getattr_reload() ||
+        !test_atomic_register_writes() || !test_inline_dtor_counter() ||
         !test_initial_thread_completion_word() ||
         !test_tunable_scalar_control_flow())
         return 1;

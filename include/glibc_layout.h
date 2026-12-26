@@ -40,11 +40,17 @@
     X(DLFRZ_GLIBC_AARCH64_2_35_LARGE, EM_AARCH64, 704, 4488)                 \
     X(DLFRZ_GLIBC_AARCH64_RTLD_672_4520, EM_AARCH64, 672, 4520)              \
     X(DLFRZ_GLIBC_AARCH64_2_35,      EM_AARCH64,  688, 4504)                 \
+    X(DLFRZ_GLIBC_AARCH64_RTLD_688_4360, EM_AARCH64, 688, 4360)              \
+    X(DLFRZ_GLIBC_AARCH64_RTLD_672_4512, EM_AARCH64, 672, 4512)              \
+    X(DLFRZ_GLIBC_AARCH64_2_42,      EM_AARCH64,  392, 2272)                 \
     X(DLFRZ_GLIBC_AARCH64_2_43,      EM_AARCH64,  400, 2272)                 \
     X(DLFRZ_GLIBC_AARCH64_2_44,      EM_AARCH64,  400, 2288)                 \
     X(DLFRZ_GLIBC_AARCH64_2_40_LEGACY, EM_AARCH64, 704, 4504)                \
     X(DLFRZ_GLIBC_AARCH64_2_41,      EM_AARCH64,  704, 3040)                 \
     X(DLFRZ_GLIBC_X86_RTLD_896_4336, EM_X86_64,   896, 4336)                 \
+    X(DLFRZ_GLIBC_X86_RTLD_912_4176, EM_X86_64,   912, 4176)                 \
+    X(DLFRZ_GLIBC_X86_RTLD_904_4328, EM_X86_64,   904, 4328)                 \
+    X(DLFRZ_GLIBC_X86_RTLD_976_4352, EM_X86_64,   976, 4352)                 \
     X(DLFRZ_GLIBC_X86_2_34,          EM_X86_64,   928, 4304)                 \
     X(DLFRZ_GLIBC_X86_2_37_OR_2_40_LEGACY, EM_X86_64, 952, 4352)            \
     X(DLFRZ_GLIBC_X86_2_40,          EM_X86_64,   928, 2120)                 \
@@ -130,10 +136,12 @@ dlfrz_glibc_glro_reloc_profile(
         value = (struct dlfrz_glibc_glro_reloc_profile){
             EM_X86_64, 472, 480, 496, 504, -1, -1 };
         break;
+    case DLFRZ_GLIBC_AARCH64_RTLD_688_4360:
     case DLFRZ_GLIBC_AARCH64_2_35_LARGE:
         value = (struct dlfrz_glibc_glro_reloc_profile){
             EM_AARCH64, 592, 600, 616, 624, 632, 640 };
         break;
+    case DLFRZ_GLIBC_AARCH64_RTLD_672_4512:
     case DLFRZ_GLIBC_AARCH64_RTLD_672_4520:
         value = (struct dlfrz_glibc_glro_reloc_profile){
             EM_AARCH64, 568, 576, 592, 600, 608, 616 };
@@ -141,6 +149,10 @@ dlfrz_glibc_glro_reloc_profile(
     case DLFRZ_GLIBC_AARCH64_2_35:
         value = (struct dlfrz_glibc_glro_reloc_profile){
             EM_AARCH64, 584, 592, 608, 616, 624, 632 };
+        break;
+    case DLFRZ_GLIBC_AARCH64_2_42:
+        value = (struct dlfrz_glibc_glro_reloc_profile){
+            EM_AARCH64, 280, 288, 304, 312, 320, 328 };
         break;
     case DLFRZ_GLIBC_AARCH64_2_43:
     case DLFRZ_GLIBC_AARCH64_2_44:
@@ -156,6 +168,15 @@ dlfrz_glibc_glro_reloc_profile(
         value = (struct dlfrz_glibc_glro_reloc_profile){
             EM_X86_64, 792, 800, 816, 824, 832, 840 };
         break;
+    case DLFRZ_GLIBC_X86_RTLD_904_4328:
+        value = (struct dlfrz_glibc_glro_reloc_profile){
+            EM_X86_64, 800, 808, 824, 832, 840, 848 };
+        break;
+    case DLFRZ_GLIBC_X86_RTLD_976_4352:
+        value = (struct dlfrz_glibc_glro_reloc_profile){
+            EM_X86_64, 872, 880, 896, 904, 912, 920 };
+        break;
+    case DLFRZ_GLIBC_X86_RTLD_912_4176:
     case DLFRZ_GLIBC_X86_2_34:
     case DLFRZ_GLIBC_X86_2_40:
     case DLFRZ_GLIBC_X86_2_44:
@@ -3597,6 +3618,9 @@ dlfrz_glibc_x86_cpu_layout_profile(
     struct dlfrz_glibc_x86_cpu_layout profile;
 
     switch (layout) {
+    case DLFRZ_GLIBC_X86_RTLD_912_4176:
+    case DLFRZ_GLIBC_X86_RTLD_904_4328:
+    case DLFRZ_GLIBC_X86_RTLD_976_4352:
     case DLFRZ_GLIBC_X86_2_34:
     case DLFRZ_GLIBC_X86_RTLD_896_4336:
     case DLFRZ_GLIBC_X86_2_37_OR_2_40_LEGACY:
@@ -3612,6 +3636,9 @@ dlfrz_glibc_x86_cpu_layout_profile(
     case DLFRZ_GLIBC_AARCH64_2_35_LARGE:
     case DLFRZ_GLIBC_AARCH64_RTLD_672_4520:
     case DLFRZ_GLIBC_AARCH64_2_35:
+    case DLFRZ_GLIBC_AARCH64_RTLD_688_4360:
+    case DLFRZ_GLIBC_AARCH64_RTLD_672_4512:
+    case DLFRZ_GLIBC_AARCH64_2_42:
     case DLFRZ_GLIBC_AARCH64_2_43:
     case DLFRZ_GLIBC_AARCH64_2_44:
     case DLFRZ_GLIBC_AARCH64_2_40_LEGACY:
@@ -4645,10 +4672,11 @@ dlfrz_glibc_x86_cpu_initializer_matches(
     size_t object_end_file_offsets[
         DLFRZ_GLIBC_X86_CPU_END_WRITERS_MAX],
     size_t *object_end_file_offset_count,
-    const unsigned char *reachable_state, size_t reachable_state_size)
+    const unsigned char *reachable_state, size_t reachable_state_size,
+    int xsave_written_by_helper)
 {
     const int required_offsets[] = {
-        layout->xsave_state_size,
+        xsave_written_by_helper ? -1 : layout->xsave_state_size,
         layout->data_cache_size,
         layout->shared_cache_size,
         layout->non_temporal_threshold,
@@ -4942,6 +4970,124 @@ dlfrz_glibc_x86_cpu_initializer_matches(
     return 1;
 }
 
+/* Length of a function's optional ENDBR64 and of the optional two-byte
+ * live-patching NOP which SUSE compiles in after it. */
+static inline size_t
+dlfrz_glibc_x86_entry_padding(const unsigned char *code, size_t code_size)
+{
+    static const unsigned char endbr64[] = { 0xf3, 0x0f, 0x1e, 0xfa };
+    size_t cursor = 0;
+
+    if (code_size >= sizeof(endbr64) &&
+        memcmp(code, endbr64, sizeof(endbr64)) == 0)
+        cursor = sizeof(endbr64);
+    if (code_size - cursor >= 2 && code[cursor] == UINT8_C(0x90) &&
+        code[cursor + 1] == UINT8_C(0x90))
+        cursor += 2;
+    return cursor;
+}
+
+/* _dl_x86_init_cpu_features precedes the accessor:
+ *
+ *     if (cpu_features->basic.kind == arch_kind_unknown)
+ *         init_cpu_features (cpu_features);
+ *
+ * The call is a tail jump, or follows a one-register frame setup when the
+ * distribution's x86-64-v2 or later baseline adds an ISA check behind it.
+ * Require the kind load to name the accessor's object, and take the
+ * initializer only from the branch for an unset kind. */
+static inline int
+dlfrz_glibc_x86_cpu_wrapper(
+    const unsigned char *code, size_t code_size, uint64_t code_vaddr,
+    uint64_t cpu_vaddr, size_t *wrapper_offset_out,
+    size_t *displacement_offset_out, uint64_t *initializer_vaddr_out)
+{
+    static const unsigned char frame_sub[] = { 0x48, 0x83, 0xec, 0x08 };
+    static const unsigned char frame_push[] = { 0x55, 0x48, 0x89, 0xe5 };
+    unsigned int matches = 0;
+
+    for (size_t load = 0; load + 11 <= code_size; load++) {
+        const unsigned char *insn = code + load;
+        size_t start = load;
+        size_t target;
+        int32_t displacement;
+        uint64_t address;
+
+        /* mov kind(%rip),%eax; test %eax,%eax; je target; ret */
+        if (insn[0] != UINT8_C(0x8b) || insn[1] != UINT8_C(0x05) ||
+            insn[6] != UINT8_C(0x85) || insn[7] != UINT8_C(0xc0) ||
+            insn[8] != UINT8_C(0x74) || insn[9] > UINT8_C(0x7f) ||
+            insn[10] != UINT8_C(0xc3))
+            continue;
+        memcpy(&displacement, insn + 2, sizeof(displacement));
+        if (!dlfrz_glibc_add_signed_u64(
+                code_vaddr + load + 6, displacement, &address) ||
+            address != cpu_vaddr)
+            continue;
+        for (size_t padding = 2; padding <= 6; padding += 2) {
+            if (load >= padding &&
+                dlfrz_glibc_x86_entry_padding(
+                    code + load - padding, padding) == padding)
+                start = load - padding;
+        }
+        target = load + 10 + insn[9];
+        if (target < load + 11 || target > code_size ||
+            code_size - target < 9)
+            return 0;
+        if (memcmp(code + target, frame_sub, sizeof(frame_sub)) == 0 ||
+            memcmp(code + target, frame_push, sizeof(frame_push)) == 0) {
+            target += sizeof(frame_sub);
+            if (code[target] != UINT8_C(0xe8))
+                return 0;
+        } else if (code[target] != UINT8_C(0xe9)) {
+            return 0;
+        }
+        memcpy(&displacement, code + target + 1, sizeof(displacement));
+        if (!dlfrz_glibc_add_signed_u64(
+                code_vaddr + target + 5, displacement,
+                initializer_vaddr_out))
+            return 0;
+        *wrapper_offset_out = start;
+        *displacement_offset_out = load + 2;
+        matches++;
+    }
+    return matches == 1;
+}
+
+/* init_cpu_features normally clears xsave_state_size itself.  EL 10 leaves
+ * the whole field to update_active, the helper emitted directly before it,
+ * so accept an exact eight-byte store there as the same field's witness. */
+static inline int
+dlfrz_glibc_x86_cpu_helper_writes(
+    const struct dlfrz_elf64_dyn_view *view, uint64_t initializer_vaddr,
+    uint64_t field_vaddr)
+{
+    enum { DLFRZ_X86_CPU_HELPER_WINDOW = 2048 };
+    uint64_t start;
+    size_t offset;
+
+    if (initializer_vaddr < DLFRZ_X86_CPU_HELPER_WINDOW)
+        return 0;
+    start = initializer_vaddr - DLFRZ_X86_CPU_HELPER_WINDOW;
+    if (!dlfrz_glibc_vaddr_file_range(
+            view->elf, view->elf_size, &view->ehdr, start,
+            DLFRZ_X86_CPU_HELPER_WINDOW, &offset) ||
+        !dlfrz_glibc_vaddr_executable_file_range(
+            view->elf, view->elf_size, &view->ehdr, start,
+            DLFRZ_X86_CPU_HELPER_WINDOW))
+        return 0;
+    for (size_t i = 0; i < DLFRZ_X86_CPU_HELPER_WINDOW; i++) {
+        struct dlfrz_glibc_x86_rip_write write;
+
+        if (dlfrz_glibc_x86_rip_write(
+                view->elf + offset + i, DLFRZ_X86_CPU_HELPER_WINDOW - i,
+                start + i, &write) &&
+            write.width == 8 && write.target_vaddr == field_vaddr)
+            return 1;
+    }
+    return 0;
+}
+
 static inline int
 dlfrz_glibc_x86_cpu_contract_valid(
     const void *data, size_t elf_size, enum dlfrz_glibc_layout_id layout,
@@ -4949,10 +5095,7 @@ dlfrz_glibc_x86_cpu_contract_valid(
     struct dlfrz_glibc_x86_cpu_contract *contract_out,
     struct dlfrz_glibc_x86_cpu_evidence *evidence_out)
 {
-    static const unsigned char endbr64[] = { 0xf3, 0x0f, 0x1e, 0xfa };
-    static const unsigned char wrapper_padding[] = {
-        0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00
-    };
+    enum { DLFRZ_X86_CPU_WRAPPER_WINDOW = 128 };
     struct dlfrz_elf64_dyn_view view;
     struct dlfrz_glibc_x86_cpu_layout profile;
     struct dlfrz_glibc_x86_cpu_layout alternative;
@@ -4965,12 +5108,14 @@ dlfrz_glibc_x86_cpu_contract_valid(
     size_t accessor_offset;
     size_t wrapper_offset;
     size_t initializer_offset;
-    size_t accessor_cursor = 0;
-    size_t wrapper_cursor = 0;
+    size_t accessor_cursor;
+    size_t wrapper_start;
+    size_t wrapper_displacement;
+    uint64_t window_vaddr;
     uint64_t cpu_vaddr;
     uint64_t wrapper_vaddr;
-    uint64_t wrapper_load_vaddr;
-    uint64_t initializer_vaddr;
+    uint64_t initializer_vaddr = 0;
+    int xsave_written_by_helper;
     uint64_t initializer_size;
     uint32_t generic_kind;
     int32_t displacement;
@@ -4991,7 +5136,7 @@ dlfrz_glibc_x86_cpu_contract_valid(
         ELF64_ST_VISIBILITY(accessor.st_other) != STV_DEFAULT ||
         accessor.st_shndx == SHN_UNDEF ||
         accessor.st_shndx >= SHN_LORESERVE ||
-        (accessor.st_size != 8 && accessor.st_size != 12) ||
+        accessor.st_size < 8 || accessor.st_size > 14 ||
         !dlfrz_glibc_vaddr_file_range(
             view.elf, view.elf_size, &view.ehdr,
             accessor.st_value, accessor.st_size, &accessor_offset) ||
@@ -5000,9 +5145,8 @@ dlfrz_glibc_x86_cpu_contract_valid(
             accessor.st_value, accessor.st_size))
         return 0;
     accessor_code = view.elf + accessor_offset;
-    if (accessor.st_size == sizeof(endbr64) + 8 &&
-        memcmp(accessor_code, endbr64, sizeof(endbr64)) == 0)
-        accessor_cursor = sizeof(endbr64);
+    accessor_cursor = dlfrz_glibc_x86_entry_padding(
+        accessor_code, (size_t)accessor.st_size);
     if (accessor_cursor + 8 != accessor.st_size ||
         accessor_code[accessor_cursor] != UINT8_C(0x48) ||
         accessor_code[accessor_cursor + 1] != UINT8_C(0x8d) ||
@@ -5018,60 +5162,30 @@ dlfrz_glibc_x86_cpu_contract_valid(
         cpu_vaddr < glro_vaddr ||
         !dlfrz_glibc_x86_cpu_object_fits(
             &profile, cpu_vaddr - glro_vaddr, glro_size) ||
-        accessor.st_value < 32)
+        accessor.st_value < DLFRZ_X86_CPU_WRAPPER_WINDOW)
         return 0;
     evidence.accessor_displacement_file_offset = accessor_offset +
                                                   accessor_cursor + 3;
 
-    wrapper_vaddr = accessor.st_value - 32;
+    window_vaddr = accessor.st_value - DLFRZ_X86_CPU_WRAPPER_WINDOW;
     if (!dlfrz_glibc_vaddr_file_range(
-            view.elf, view.elf_size, &view.ehdr,
-            wrapper_vaddr, 32, &wrapper_offset) ||
+            view.elf, view.elf_size, &view.ehdr, window_vaddr,
+            DLFRZ_X86_CPU_WRAPPER_WINDOW, &wrapper_offset) ||
         !dlfrz_glibc_vaddr_executable_file_range(
-            view.elf, view.elf_size, &view.ehdr, wrapper_vaddr, 32))
+            view.elf, view.elf_size, &view.ehdr, window_vaddr,
+            DLFRZ_X86_CPU_WRAPPER_WINDOW))
         return 0;
     wrapper_code = view.elf + wrapper_offset;
-    if (memcmp(wrapper_code, endbr64, sizeof(endbr64)) == 0)
-        wrapper_cursor = sizeof(endbr64);
-    if (wrapper_cursor + 11 > 16 ||
-        wrapper_code[wrapper_cursor] != UINT8_C(0x8b) ||
-        wrapper_code[wrapper_cursor + 1] != UINT8_C(0x05) ||
-        wrapper_code[wrapper_cursor + 6] != UINT8_C(0x85) ||
-        wrapper_code[wrapper_cursor + 7] != UINT8_C(0xc0) ||
-        wrapper_code[wrapper_cursor + 8] != UINT8_C(0x74) ||
-        wrapper_code[wrapper_cursor + 9] !=
-            (unsigned char)(6U - wrapper_cursor) ||
-        wrapper_code[wrapper_cursor + 10] != UINT8_C(0xc3) ||
-        wrapper_code[16] != UINT8_C(0xe9) ||
-        memcmp(wrapper_code + 21, wrapper_padding,
-               sizeof(wrapper_padding)) != 0)
+    if (!dlfrz_glibc_x86_cpu_wrapper(
+            wrapper_code, DLFRZ_X86_CPU_WRAPPER_WINDOW, window_vaddr,
+            cpu_vaddr, &wrapper_start, &wrapper_displacement,
+            &initializer_vaddr))
         return 0;
-    if (wrapper_cursor == sizeof(endbr64)) {
-        if (wrapper_code[15] != UINT8_C(0x90))
-            return 0;
-    } else {
-        static const unsigned char nop5[] = {
-            0x0f, 0x1f, 0x44, 0x00, 0x00
-        };
-        if (memcmp(wrapper_code + 11, nop5, sizeof(nop5)) != 0)
-            return 0;
-    }
-    memcpy(&displacement, wrapper_code + wrapper_cursor + 2,
-           sizeof(displacement));
-    if (wrapper_vaddr > UINT64_MAX - wrapper_cursor - 6 ||
-        !dlfrz_glibc_add_signed_u64(
-            wrapper_vaddr + wrapper_cursor + 6,
-            displacement, &wrapper_load_vaddr) ||
-        wrapper_load_vaddr != cpu_vaddr)
+    wrapper_vaddr = window_vaddr + wrapper_start;
+    if (initializer_vaddr >= wrapper_vaddr)
         return 0;
     evidence.wrapper_displacement_file_offset = wrapper_offset +
-                                                wrapper_cursor + 2;
-    memcpy(&displacement, wrapper_code + 17, sizeof(displacement));
-    if (wrapper_vaddr > UINT64_MAX - 21 ||
-        !dlfrz_glibc_add_signed_u64(
-            wrapper_vaddr + 21, displacement, &initializer_vaddr) ||
-        initializer_vaddr >= wrapper_vaddr)
-        return 0;
+                                                wrapper_displacement;
     initializer_size = wrapper_vaddr - initializer_vaddr;
     if (initializer_size > SIZE_MAX || initializer_size < 256 ||
         initializer_size > 32768 ||
@@ -5083,6 +5197,9 @@ dlfrz_glibc_x86_cpu_contract_valid(
             initializer_vaddr, initializer_size))
         return 0;
     initializer_code = view.elf + initializer_offset;
+    xsave_written_by_helper = dlfrz_glibc_x86_cpu_helper_writes(
+        &view, initializer_vaddr,
+        cpu_vaddr + (uint64_t)profile.xsave_state_size);
     if (!dlfrz_glibc_x86_cpu_generic_kind(
             initializer_code, (size_t)initializer_size,
             initializer_vaddr, initializer_offset, cpu_vaddr,
@@ -5097,7 +5214,8 @@ dlfrz_glibc_x86_cpu_contract_valid(
             evidence.cache_info_displacement_file_offsets,
             evidence.object_end_displacement_file_offsets,
             &evidence.object_end_displacement_count,
-            initializer_state, sizeof(initializer_state)))
+            initializer_state, sizeof(initializer_state),
+            xsave_written_by_helper))
         return 0;
 
     /* The structurally distinct feature-array family must disagree with the
@@ -5170,7 +5288,8 @@ dlfrz_glibc_x86_cpu_contract_valid(
             initializer_code, (size_t)initializer_size,
             initializer_vaddr, initializer_offset, cpu_vaddr, &alternative,
             NULL, NULL, NULL, NULL, NULL,
-            initializer_state, sizeof(initializer_state)))
+            initializer_state, sizeof(initializer_state),
+            xsave_written_by_helper))
         return 0;
 
     contract.layout = profile;
@@ -5203,7 +5322,6 @@ dlfrz_glibc_x86_getauxval_contract_valid(
     struct dlfrz_glibc_getauxval_contract *contract_out,
     struct dlfrz_glibc_x86_getauxval_evidence *evidence_out)
 {
-    static const unsigned char endbr64[] = { 0xf3, 0x0f, 0x1e, 0xfa };
     struct dlfrz_glibc_getauxval_contract contract;
     struct dlfrz_glibc_x86_getauxval_evidence evidence = {0};
     struct dlfrz_elf64_dyn_view view;
@@ -5213,7 +5331,7 @@ dlfrz_glibc_x86_getauxval_contract_valid(
     uint64_t load_next;
     uint64_t load_target;
     size_t function_offset;
-    size_t cursor = 0;
+    size_t cursor;
     size_t hwcap_position;
     size_t hwcap2_position;
     int32_t displacement;
@@ -5223,16 +5341,15 @@ dlfrz_glibc_x86_getauxval_contract_valid(
         view.ehdr.e_machine != EM_X86_64 ||
         !dlfrz_glibc_function_definition(
             &view, "__getauxval", &function) ||
-        (function.st_size != 104 && function.st_size != 120) ||
+        function.st_size < 104 || function.st_size > 160 ||
         !dlfrz_glibc_glro_got_relocation(&view, &glro_got_vaddr) ||
         !dlfrz_glibc_vaddr_file_range(
             view.elf, view.elf_size, &view.ehdr,
             function.st_value, function.st_size, &function_offset))
         return 0;
     code = view.elf + function_offset;
-    if (function.st_size >= sizeof(endbr64) &&
-        memcmp(code, endbr64, sizeof(endbr64)) == 0)
-        cursor = sizeof(endbr64);
+    cursor = dlfrz_glibc_x86_entry_padding(
+        code, (size_t)function.st_size);
 
     /* mov _rtld_global_ro@GOTPCREL(%rip),%rax; cmp $AT_HWCAP,%rdi;
      * je leaf; cmp $AT_HWCAP2,%rdi; je leaf; mov dl_auxv(%rax),%rax */
@@ -5823,6 +5940,7 @@ dlfrz_glibc_x86_cpu_hwcap2_association_valid(
                 helper_code[helper_position + 6] == UINT8_C(0x02) &&
                 helper_code[helper_position + 7] == UINT8_C(0x74) &&
                 (helper_code[helper_position + 8] == UINT8_C(0x09) ||
+                 helper_code[helper_position + 8] == UINT8_C(0x0c) ||
                  helper_code[helper_position + 8] == UINT8_C(0x0b))) {
                 memcpy(&displacement,
                        helper_code + helper_position + 2,
@@ -6741,12 +6859,22 @@ dlfrz_glibc_layout_release_is_supported(enum dlfrz_glibc_layout_id layout,
         return minor == 36;
     case DLFRZ_GLIBC_AARCH64_2_35:
         return minor >= 36 && minor <= 39;
+    case DLFRZ_GLIBC_AARCH64_RTLD_688_4360:
+    case DLFRZ_GLIBC_X86_RTLD_912_4176:
+        return minor == 34;
+    case DLFRZ_GLIBC_AARCH64_RTLD_672_4512:
+    case DLFRZ_GLIBC_X86_RTLD_904_4328:
+        return minor == 38;
+    case DLFRZ_GLIBC_X86_RTLD_976_4352:
+        return minor == 39;
+    case DLFRZ_GLIBC_AARCH64_2_42:
+        return minor == 42;
     case DLFRZ_GLIBC_AARCH64_2_43:
         return minor == 43;
     case DLFRZ_GLIBC_AARCH64_2_44:
         return minor == 44;
     case DLFRZ_GLIBC_AARCH64_2_40_LEGACY:
-        return minor == 40;
+        return minor == 39 || minor == 40;
     case DLFRZ_GLIBC_AARCH64_2_41:
         return minor == 41;
     case DLFRZ_GLIBC_X86_RTLD_896_4336:
@@ -6767,6 +6895,19 @@ dlfrz_glibc_layout_release_is_supported(enum dlfrz_glibc_layout_id layout,
     return 0;
 }
 
+/* Return the newest public GLIBC_2.x interface set which this layout's
+ * release may export.  It equals the stable release except for the RHEL 9
+ * family (including Amazon Linux 2023), whose 2.34 adds 2.35's rseq and
+ * _dl_find_object interfaces. */
+static inline int
+dlfrz_glibc_layout_abi_minor(enum dlfrz_glibc_layout_id layout, int minor)
+{
+    if ((layout == DLFRZ_GLIBC_X86_RTLD_912_4176 ||
+         layout == DLFRZ_GLIBC_AARCH64_RTLD_688_4360) && minor == 34)
+        return 35;
+    return minor;
+}
+
 /* glibc 2.34 and 2.35 decide whether the dynamic loader is active by
  * testing _rtld_global_ro._dl_init_all_dirs.  A direct-loaded libc has no
  * real ld.so search-path list, but leaving this field NULL makes those
@@ -6781,7 +6922,10 @@ dlfrz_glibc_legacy_rtld_active_offset(
     if (layout == DLFRZ_GLIBC_X86_2_34 &&
         (minor == 34 || minor == 35))
         return 736; /* offsetof(struct rtld_global_ro, _dl_init_all_dirs) */
-    if (layout == DLFRZ_GLIBC_AARCH64_2_35_LARGE && minor == 35)
+    if (layout == DLFRZ_GLIBC_X86_RTLD_912_4176 && minor == 34)
+        return 736; /* offsetof(struct rtld_global_ro, _dl_init_all_dirs) */
+    if ((layout == DLFRZ_GLIBC_AARCH64_2_35_LARGE && minor == 35) ||
+        (layout == DLFRZ_GLIBC_AARCH64_RTLD_688_4360 && minor == 34))
         return 528; /* offsetof(struct rtld_global_ro, _dl_init_all_dirs) */
     return -1;
 }
@@ -6798,6 +6942,22 @@ static inline int
 dlfrz_glibc_dlfcn_hook_offset(enum dlfrz_glibc_layout_id layout, int minor)
 {
     switch (layout) {
+    case DLFRZ_GLIBC_X86_RTLD_912_4176:
+        return minor == 34 ? 888 : -1;
+    case DLFRZ_GLIBC_X86_RTLD_904_4328:
+        return minor == 38 ? 880 : -1;
+    case DLFRZ_GLIBC_X86_RTLD_976_4352:
+        return minor == 39 ? 952 : -1;
+    case DLFRZ_GLIBC_AARCH64_RTLD_688_4360:
+        return minor == 34 ? 664 : -1;
+    case DLFRZ_GLIBC_AARCH64_RTLD_672_4512:
+    case DLFRZ_GLIBC_AARCH64_RTLD_672_4520:
+        return dlfrz_glibc_layout_release_is_supported(layout, minor)
+            ? 648 : -1;
+    case DLFRZ_GLIBC_AARCH64_2_40_LEGACY:
+        return minor == 39 || minor == 40 ? 680 : -1;
+    case DLFRZ_GLIBC_AARCH64_2_42:
+        return minor == 42 ? 368 : -1;
     case DLFRZ_GLIBC_X86_2_34:
         if (minor == 34)
             return 888;
@@ -6839,8 +6999,6 @@ dlfrz_glibc_dlfcn_hook_offset(enum dlfrz_glibc_layout_id layout, int minor)
     case DLFRZ_GLIBC_X86_RTLD_544_4000:
     case DLFRZ_GLIBC_AARCH64_2_27:
     case DLFRZ_GLIBC_AARCH64_2_31:
-    case DLFRZ_GLIBC_AARCH64_RTLD_672_4520:
-    case DLFRZ_GLIBC_AARCH64_2_40_LEGACY:
     case DLFRZ_GLIBC_LAYOUT_UNKNOWN:
         return -1;
     }
@@ -6860,6 +7018,8 @@ dlfrz_glibc_readonly_area_offset(enum dlfrz_glibc_layout_id layout,
         return minor == 42 || minor == 43 ? 896 : -1;
     case DLFRZ_GLIBC_X86_2_44:
         return minor == 44 ? 896 : -1;
+    case DLFRZ_GLIBC_AARCH64_2_42:
+        return minor == 42 ? 360 : -1;
     case DLFRZ_GLIBC_AARCH64_2_43:
     case DLFRZ_GLIBC_AARCH64_2_44:
         return dlfrz_glibc_layout_release_is_supported(layout, minor)
@@ -6876,6 +7036,18 @@ static inline int
 dlfrz_glibc_find_object_offset(enum dlfrz_glibc_layout_id layout, int minor)
 {
     switch (layout) {
+    case DLFRZ_GLIBC_X86_RTLD_904_4328:
+        return minor == 38 ? 872 : -1;
+    case DLFRZ_GLIBC_X86_RTLD_976_4352:
+        return minor == 39 ? 944 : -1;
+    case DLFRZ_GLIBC_AARCH64_RTLD_672_4512:
+    case DLFRZ_GLIBC_AARCH64_RTLD_672_4520:
+        return dlfrz_glibc_layout_release_is_supported(layout, minor)
+            ? 640 : -1;
+    case DLFRZ_GLIBC_AARCH64_2_40_LEGACY:
+        return minor == 39 || minor == 40 ? 672 : -1;
+    case DLFRZ_GLIBC_AARCH64_2_42:
+        return minor == 42 ? 352 : -1;
     case DLFRZ_GLIBC_X86_2_34:
         return minor == 34 ? -1 : (minor == 35 || minor == 36 ? 888 : -1);
     case DLFRZ_GLIBC_X86_RTLD_896_4336:
@@ -6903,8 +7075,10 @@ dlfrz_glibc_find_object_offset(enum dlfrz_glibc_layout_id layout, int minor)
     case DLFRZ_GLIBC_X86_RTLD_544_4000:
     case DLFRZ_GLIBC_AARCH64_2_27:
     case DLFRZ_GLIBC_AARCH64_2_31:
-    case DLFRZ_GLIBC_AARCH64_RTLD_672_4520:
-    case DLFRZ_GLIBC_AARCH64_2_40_LEGACY:
+    /* The RHEL 9 family's rtld exports _dl_find_object's implementation
+     * instead of publishing it here. */
+    case DLFRZ_GLIBC_X86_RTLD_912_4176:
+    case DLFRZ_GLIBC_AARCH64_RTLD_688_4360:
     case DLFRZ_GLIBC_LAYOUT_UNKNOWN:
         return -1;
     }
@@ -6920,6 +7094,14 @@ dlfrz_glibc_direct_thread_layout_is_supported(
     enum dlfrz_glibc_layout_id layout)
 {
     switch (layout) {
+    case DLFRZ_GLIBC_AARCH64_RTLD_688_4360:
+    case DLFRZ_GLIBC_AARCH64_RTLD_672_4512:
+    case DLFRZ_GLIBC_AARCH64_RTLD_672_4520:
+    case DLFRZ_GLIBC_AARCH64_2_40_LEGACY:
+    case DLFRZ_GLIBC_AARCH64_2_42:
+    case DLFRZ_GLIBC_X86_RTLD_912_4176:
+    case DLFRZ_GLIBC_X86_RTLD_904_4328:
+    case DLFRZ_GLIBC_X86_RTLD_976_4352:
     case DLFRZ_GLIBC_AARCH64_2_35_LARGE:
     case DLFRZ_GLIBC_AARCH64_2_35:
     case DLFRZ_GLIBC_AARCH64_2_41:
@@ -6934,8 +7116,6 @@ dlfrz_glibc_direct_thread_layout_is_supported(
         return 1;
     case DLFRZ_GLIBC_AARCH64_2_27:
     case DLFRZ_GLIBC_AARCH64_2_31:
-    case DLFRZ_GLIBC_AARCH64_RTLD_672_4520:
-    case DLFRZ_GLIBC_AARCH64_2_40_LEGACY:
     case DLFRZ_GLIBC_X86_2_17:
     case DLFRZ_GLIBC_X86_2_29:
     case DLFRZ_GLIBC_X86_RTLD_544_4000:

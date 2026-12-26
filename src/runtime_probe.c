@@ -194,6 +194,9 @@ static int probe_admits_runtime(const struct dlfrz_runtime_image *images,
             ? !initialize_musl_target_contract(g_all_objs, (int)nobj)
             : initialize_glibc_thread_contract(g_all_objs, (int)nobj) < 0)
         return 0;
+    if (!g_is_musl_runtime &&
+        !glibc_private_imports_supported(vfs_target_libc(g_all_objs, nobj)))
+        return 0;
     /* glibc's helper table includes the tunable accessors of the private
      * interpreter copy.  Mapping and relocating it runs no target code. */
     if (!g_is_musl_runtime) {
