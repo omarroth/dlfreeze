@@ -28,9 +28,6 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
-#if defined(__GLIBC__)
-#include <sys/auxv.h>
-#endif
 
 #include "dynamic_semantics.h"
 #include "glibc_error_layout.h"
@@ -1047,9 +1044,15 @@ static void *trace_find_symbol(const char *name, int after_helper,
     address = lookup.bias + (uintptr_t)lookup.symbol->st_value;
     if (ELF64_ST_TYPE(lookup.symbol->st_info) == STT_GNU_IFUNC) {
 #if defined(__aarch64__)
-        /* The argument block is announced by bit 62 of the first argument. */
+        /* The argument block is announced by bit 62 of the first argument.
+         * Look getauxval up too: the helper must not import it. */
+        unsigned long (*auxiliary)(unsigned long) =
+            (unsigned long (*)(unsigned long))trace_find_symbol(
+                "getauxval", 0, NULL);
         const uint64_t arguments[] = {
-            3 * sizeof(uint64_t), getauxval(AT_HWCAP), getauxval(AT_HWCAP2)
+            3 * sizeof(uint64_t),
+            auxiliary ? auxiliary(AT_HWCAP) : 0,
+            auxiliary ? auxiliary(AT_HWCAP2) : 0
         };
 
         address = ((uintptr_t (*)(uint64_t, const uint64_t *))address)(
