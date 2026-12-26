@@ -5767,7 +5767,7 @@ dlfrz_glibc_aarch64_getauxval_contract_valid(
     struct dlfrz_elf64_dyn_view view;
     Elf64_Sym function;
     const unsigned char *code;
-    uint64_t glro_got_vaddr;
+    uint64_t glro_got_vaddr = 0;
     uint64_t targets[2];
     uint32_t authenticate = 0;
     size_t function_offset;
