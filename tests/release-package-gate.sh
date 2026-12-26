@@ -86,8 +86,8 @@ versions=$(readelf -VW "$gnu_helper" | awk '/Name: GLIBC_/ {print $3}')
 [ -n "$versions" ] || die "missing glibc symbol version requirements"
 while IFS= read -r version; do
     if ! [[ "$version" =~ ^GLIBC_2\.([0-9]+)(\.[0-9]+)?$ ]] ||
-       (( BASH_REMATCH[1] > 34 )); then
-        die "glibc helper exceeds the GLIBC_2.34 baseline: $version"
+       (( BASH_REMATCH[1] > 17 )); then
+        die "glibc helper exceeds the GLIBC_2.17 baseline: $version"
     fi
 done <<< "$versions"
 if [ "$runtime" = elf ]; then

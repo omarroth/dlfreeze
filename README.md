@@ -76,10 +76,14 @@ stdlib=$(python3 -I -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')
 ## How it works
 
 1. **Dependency resolution** — For interpreter-bearing targets, a BFS walk over `DT_NEEDED` entries applies ABI validation, content-based target-libc identification, bounded GNU legacy/compatibility/version-1.1 cache lookup, exact musl prefix/path-file replacement semantics, and target-specific `$ORIGIN`/`DT_RPATH`/`DT_RUNPATH` ordering. A fully static target has an empty closure. An unknown interpreter is extraction-only and admitted solely when both it and the main executable have empty `DT_NEEDED` closures, so no unknown search policy is inferred. No distribution library directories are guessed; missing or incompatible required libraries, cache misses that require private GNU defaults, and other unknown loader search ABIs are fatal.
-2. **Dynamic-load and resource tracing** (`-t`) — Runs the program under an `LD_PRELOAD` shim that records successful and failed `dlopen()`/`dlmopen()` calls, including their modes and resolved object identities. With `-f`, parent-owned ptrace observation augments the shim at libc's syscall boundary so private, directly-bound opens are captured without application- or pathname-specific rules. Restricted kernels which deny ptrace retain the preload path and report the incomplete low-level coverage under `-v`.
+2. **Dynamic-load and resource tracing** (`-t`) — Runs the program under an `LD_PRELOAD` shim that records successful and failed `dlopen()`/`dlmopen()` calls, including their modes and resolved object identities. With `-f`, parent-owned ptrace observation augments the shim at libc's syscall boundary so private, directly-bound opens are captured without application- or pathname-specific rules. Restricted kernels which deny ptrace retain the preload path and report the incomplete low-level coverage under `-v`. The shim needs only libc, so tracing does not add `libdl` to a program which does not load it.
 3. **Packing** — Concatenates the statically-linked bootstrap stub, every collected object (page-aligned), a string table, a manifest, and a 64-byte footer (`DLFREEZ` magic) into a single ELF.
 4. **Runtime — direct load (default)** — For admitted glibc 2.34–2.44, the RHEL 8 family's glibc 2.28, and target-validated musl 1.2.2–1.2.6 shapes, the bootstrap invokes an in-process ELF loader in the original process; it maps segments, resolves relocations, builds runtime state, and serves captured DATA. Validated libc open entry points, including directly-bound private aliases, are routed through the same manifest VFS before target constructors run. An extraction-representable manifest uses early runtime fallback only when `DLFREEZE_SUPERVISED_FALLBACK=1` explicitly enables the speculative supervisor, and never retries after target code runs.
 5. **Runtime — extraction compatibility** (`-x`, a fully static target, or an unsupported default target) — The bootstrap extracts files to a private tmpdir. It executes a static target directly, uses normal kernel `PT_INTERP` startup when the installed interpreter is byte-identical, and otherwise invokes a recognized bundled interpreter. A dependency-free unknown interpreter requires the byte-identical original path and is never invoked through a guessed loader CLI. Captured DATA and path identities which extraction cannot reproduce remain direct-only.
+
+While packing, the same validators which the loader applies at startup check
+the target's C runtime. A runtime they do not accept produces a warning and an
+extraction-mode artifact; set `DLFREEZE_DEBUG=1` to print the reason.
 
 The bootstrap and direct loader are copied into each frozen executable when it
 is packed. Rebuilding `dlfreeze` does not update existing artifacts; regenerate
@@ -97,6 +101,30 @@ preserved; incompatible executable COPY relocations and legacy PLT-address
 references are rejected before target resolvers run. Unknown needed-property
 bits still require native-loader semantics. This does not relax the separate
 trace admission policy for failed dynamic-loader calls.
+
+### Where direct loading works
+
+The C runtimes of these distributions pass the packing check on x86-64 and
+arm64. CI runs the test suite on many of them, not all:
+
+| Family | Releases |
+|---|---|
+| Debian, Ubuntu | Debian 12, 13 and testing; Ubuntu 22.04, 24.04, 25.04 and 25.10 |
+| RHEL | AlmaLinux 8–10; Rocky Linux and Oracle Linux 8–9 |
+| Fedora, Amazon | Fedora 40–43; Amazon Linux 2023 |
+| Alpine | 3.14, 3.16, 3.18, 3.20–3.22 and edge |
+| Rolling and others | Arch Linux, Void (glibc and musl), Wolfi, openSUSE Leap 15.6, openSUSE Tumbleweed (arm64 only) |
+
+These use extraction instead:
+
+- Debian 11, Ubuntu 18.04 and 20.04, CentOS 7, and Amazon Linux 2, whose
+  glibc is older than 2.34 (the RHEL 8 family's 2.28 is supported separately).
+- Fedora Rawhide, because development snapshots of glibc are refused.
+- openSUSE Tumbleweed on x86-64, whose shadow-stack startup code is not
+  validated.
+
+The result depends on the C runtime rather than the distribution's name, so an
+update can change it.
 
 ## Usage
 
@@ -132,7 +160,12 @@ runner: dlfreeze rejects the incomplete first-image trace. Prepare a stable
 environment first, then name its final ELF interpreter or executable and
 pass the script or module arguments directly. Trace-time arguments and
 environment variables are not baked into the artifact; provide them again
-when running it. This rule also applies to shell launchers and other wrappers.
+when running it. This rule also applies to shell launchers and other wrappers,
+including `bash -c '...'`, which replaces itself with the last command.
+
+Before glibc 2.34, `dlopen` lives in `libdl`. Tracing is refused there for a
+program which tests whether `dlopen` exists without loading `libdl`, because
+the shim would change the answer.
 
 `--record <dir>` requires `-t` and cannot be combined with `-o` or
 `--merge`. `--merge <dir>` is repeatable and consumes completed records
@@ -190,8 +223,8 @@ Keep `bin` and `lib/dlfreeze` under the same prefix. Only the CLI belongs
 on `PATH`; it locates the private files relative to its executable.
 Packaged CLI and bootstrap binaries are statically linked with musl.
 The tracing helpers use the target program's libc: the GNU helper
-requires glibc symbol versions up to 2.34, and the musl helper uses the
-musl ABI. A static CLI does not make tracing or direct loading available
+requires glibc 2.14 or later on x86-64 (2.17 on arm64) and nothing beyond
+libc itself, and the musl helper uses the musl ABI. A static CLI does not make tracing or direct loading available
 for every target libc; those modes still validate the target's runtime.
 Frozen executables do not need the package installed to run.
 
