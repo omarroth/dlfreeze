@@ -220,15 +220,16 @@ $(BOOTSTRAP): $(SRC)/bootstrap.c $(SRC)/loader.c $(SRC)/lazy_trampoline.S $(INC)
 # helper.  Some musl-gcc installations reuse a glibc-target libgcc whose LSE
 # initializer imports glibc-private __getauxval, making the resulting helper
 # unloadable by musl.  Inline LL/SC atomics have no runtime-libc dependency;
-# -z defs also makes any future required runtime import fail at build time.
+# -z defs also keeps the helper free of libdl, which before glibc 2.34 the
+# traced program need not load, and makes any future required runtime import fail at build time.
 PRELOAD_ARCH_CFLAGS := $(if $(filter aarch64,$(BUILD_ARCH)),$(call supported_cc_option,$(CC),-mno-outline-atomics),)
 PRELOAD_STATIC_ARCH_CFLAGS := $(if $(filter aarch64,$(STATIC_CC_ARCH)),$(call supported_cc_option,$(STATIC_CC),-mno-outline-atomics),)
 
 $(PRELOAD): $(SRC)/dlopen_preload.c $(INC)/dynamic_semantics.h $(INC)/linux_syscalls.h $(BUILD_STAMP_FILE)
-	$(CC) $(CFLAGS) $(ERROR_CFLAGS) $(PRELOAD_ARCH_CFLAGS) -U_FORTIFY_SOURCE -shared -fPIC -Wl,-z,defs -o $@ $< -ldl $(LDFLAGS)
+	$(CC) $(CFLAGS) $(ERROR_CFLAGS) $(PRELOAD_ARCH_CFLAGS) -U_FORTIFY_SOURCE -shared -fPIC -Wl,-z,defs -o $@ $< $(LDFLAGS)
 
 $(PRELOAD_STATIC): $(SRC)/dlopen_preload.c $(INC)/dynamic_semantics.h $(INC)/linux_syscalls.h $(BUILD_STAMP_FILE)
-	$(STATIC_CC) $(CFLAGS) $(ERROR_CFLAGS) $(PRELOAD_STATIC_ARCH_CFLAGS) -U_FORTIFY_SOURCE -shared -fPIC -Wl,-z,defs -o $@ $< -ldl $(LDFLAGS)
+	$(STATIC_CC) $(CFLAGS) $(ERROR_CFLAGS) $(PRELOAD_STATIC_ARCH_CFLAGS) -U_FORTIFY_SOURCE -shared -fPIC -Wl,-z,defs -o $@ $< $(LDFLAGS)
 
 # Keep the private helpers relative to the installed executable (see
 # find_sibling in main.c), so the same tree also works under DESTDIR.

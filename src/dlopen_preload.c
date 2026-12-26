@@ -28,6 +28,9 @@
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/uio.h>
+#if defined(__GLIBC__)
+#include <sys/auxv.h>
+#endif
 
 #include "dynamic_semantics.h"
 #include "glibc_error_layout.h"
@@ -145,6 +148,7 @@ static _Atomic intptr_t g_native_error_tls_offset;
 static void initialize_native_error_layout(void);
 static int raw_fstatat(int, const char *, struct stat *, int);
 static int absolute_link_map_name(const char *, const char *, char [PATH_MAX]);
+static int phdr_contains_address(const struct dl_phdr_info *, uintptr_t);
 #if defined(LM_ID_BASE) && defined(LM_ID_NEWLM)
 #define DLFREEZE_HAVE_DLMOPEN 1
 _Static_assert(sizeof(Lmid_t) <= sizeof(uint64_t),
@@ -886,6 +890,213 @@ static void ensure_trace_initialized(void)
     trace_write_failure();
 }
 
+#if defined(__GLIBC__)
+/* Before glibc 2.34 dlsym() and its relatives live in libdl.  Linking the
+ * helper to them would load libdl into programs which do not use it, so look
+ * definitions up directly.  dl_iterate_phdr() is in every libc and walks the
+ * base namespace in load order, which at startup is the global scope. */
+struct trace_symbol_lookup {
+    const char *name;
+    uint32_t gnu_hash;
+    uint32_t sysv_hash;
+    int after_helper;       /* RTLD_NEXT: ignore objects up to the helper */
+    int helper_seen;
+    uintptr_t bias;
+    const ElfW(Sym) *symbol;
+};
+
+static const void *trace_dynamic_pointer(const struct dl_phdr_info *info,
+                                         ElfW(Addr) value)
+{
+    /* ld.so relocates most, but not all, address entries in place. */
+    if (value == 0)
+        return NULL;
+    if (phdr_contains_address(info, (uintptr_t)value))
+        return (const void *)(uintptr_t)value;
+    value += info->dlpi_addr;
+    return phdr_contains_address(info, (uintptr_t)value)
+        ? (const void *)(uintptr_t)value : NULL;
+}
+
+static int trace_symbol_matches(const struct trace_symbol_lookup *lookup,
+                                const ElfW(Sym) *symbol, const char *strings,
+                                const ElfW(Half) *versions, uint32_t index)
+{
+    unsigned int type = ELF64_ST_TYPE(symbol->st_info);
+    unsigned int bind = ELF64_ST_BIND(symbol->st_info);
+
+    if (symbol->st_shndx == SHN_UNDEF ||
+        (symbol->st_value == 0 && symbol->st_shndx != SHN_ABS) ||
+        (type != STT_NOTYPE && type != STT_OBJECT && type != STT_FUNC &&
+         type != STT_GNU_IFUNC) ||
+        (bind != STB_GLOBAL && bind != STB_WEAK && bind != STB_GNU_UNIQUE))
+        return 0;
+    /* As dlsym() does, take the default version of a versioned symbol. */
+    if (versions && (versions[index] & 0x7fff) >= 2 &&
+        (versions[index] & 0x8000))
+        return 0;
+    return strcmp(strings + symbol->st_name, lookup->name) == 0;
+}
+
+static int trace_symbol_callback(struct dl_phdr_info *info, size_t size,
+                                 void *opaque)
+{
+    struct trace_symbol_lookup *lookup = opaque;
+    const ElfW(Dyn) *dynamic = NULL;
+    const ElfW(Sym) *symbols = NULL;
+    const ElfW(Half) *versions = NULL;
+    const char *strings = NULL;
+    const uint32_t *gnu = NULL;
+    const uint32_t *sysv = NULL;
+
+    (void)size;
+    if (phdr_contains_address(info, (uintptr_t)(void *)&g_symbols_resolved)) {
+        lookup->helper_seen = 1;
+        return 0;
+    }
+    if ((lookup->after_helper && !lookup->helper_seen) || !info->dlpi_phdr)
+        return 0;
+    for (ElfW(Half) index = 0; index < info->dlpi_phnum; index++)
+        if (info->dlpi_phdr[index].p_type == PT_DYNAMIC)
+            dynamic = (const ElfW(Dyn) *)(uintptr_t)(
+                info->dlpi_addr + info->dlpi_phdr[index].p_vaddr);
+    if (!dynamic)
+        return 0;
+    for (; dynamic->d_tag != DT_NULL; dynamic++) {
+        const void *pointer;
+
+        if (dynamic->d_tag != DT_SYMTAB && dynamic->d_tag != DT_STRTAB &&
+            dynamic->d_tag != DT_VERSYM && dynamic->d_tag != DT_GNU_HASH &&
+            dynamic->d_tag != DT_HASH)
+            continue;
+        pointer = trace_dynamic_pointer(info, dynamic->d_un.d_ptr);
+        if (dynamic->d_tag == DT_SYMTAB)
+            symbols = pointer;
+        else if (dynamic->d_tag == DT_STRTAB)
+            strings = pointer;
+        else if (dynamic->d_tag == DT_VERSYM)
+            versions = pointer;
+        else if (dynamic->d_tag == DT_GNU_HASH)
+            gnu = pointer;
+        else
+            sysv = pointer;
+    }
+    if (!symbols || !strings)
+        return 0;
+    if (gnu && gnu[0] != 0) {
+        /* nbuckets, first hashed symbol, bloom words, bloom shift */
+        const uint32_t *buckets = gnu + 4 +
+            (size_t)gnu[2] * (sizeof(ElfW(Addr)) / sizeof(uint32_t));
+        const uint32_t *chains = buckets + gnu[0];
+        uint32_t index = buckets[lookup->gnu_hash % gnu[0]];
+
+        if (index < gnu[1])
+            return 0;
+        for (;; index++) {
+            uint32_t hash = chains[index - gnu[1]];
+
+            if ((hash | 1) == (lookup->gnu_hash | 1) &&
+                trace_symbol_matches(lookup, &symbols[index], strings,
+                                     versions, index)) {
+                lookup->symbol = &symbols[index];
+                break;
+            }
+            if (hash & 1)
+                return 0;
+        }
+    } else if (sysv && sysv[0] != 0) {
+        const uint32_t *chains = sysv + 2 + sysv[0];
+        uint32_t index = sysv[2 + lookup->sysv_hash % sysv[0]];
+
+        while (index != STN_UNDEF && index < sysv[1] &&
+               !trace_symbol_matches(lookup, &symbols[index], strings,
+                                     versions, index))
+            index = chains[index];
+        if (index == STN_UNDEF || index >= sysv[1])
+            return 0;
+        lookup->symbol = &symbols[index];
+    } else {
+        return 0;
+    }
+    lookup->bias = lookup->symbol->st_shndx == SHN_ABS
+        ? 0 : (uintptr_t)info->dlpi_addr;
+    return 1;
+}
+
+static void *trace_find_symbol(const char *name, int after_helper,
+                               const ElfW(Sym) **symbol_out)
+{
+    struct trace_symbol_lookup lookup = {
+        .name = name, .gnu_hash = 5381, .after_helper = after_helper
+    };
+    uintptr_t address;
+
+    for (const unsigned char *c = (const unsigned char *)name; *c; c++) {
+        uint32_t high;
+
+        lookup.gnu_hash = lookup.gnu_hash * 33 + *c;
+        lookup.sysv_hash = (lookup.sysv_hash << 4) + *c;
+        high = lookup.sysv_hash & 0xf0000000U;
+        lookup.sysv_hash = (lookup.sysv_hash ^ (high >> 24)) & ~high;
+    }
+    if (dl_iterate_phdr(trace_symbol_callback, &lookup) != 1 ||
+        !lookup.symbol)
+        return NULL;
+    if (symbol_out)
+        *symbol_out = lookup.symbol;
+    address = lookup.bias + (uintptr_t)lookup.symbol->st_value;
+    if (ELF64_ST_TYPE(lookup.symbol->st_info) == STT_GNU_IFUNC) {
+#if defined(__aarch64__)
+        /* The argument block is announced by bit 62 of the first argument. */
+        const uint64_t arguments[] = {
+            3 * sizeof(uint64_t), getauxval(AT_HWCAP), getauxval(AT_HWCAP2)
+        };
+
+        address = ((uintptr_t (*)(uint64_t, const uint64_t *))address)(
+            arguments[1] | (UINT64_C(1) << 62), arguments);
+#else
+        address = ((uintptr_t (*)(void))address)();
+#endif
+    }
+    return (void *)address;
+}
+
+static void *trace_next_symbol(const char *name)
+{
+    return trace_find_symbol(name, 1, NULL);
+}
+#else
+static void *trace_next_symbol(const char *name)
+{
+    return dlsym(RTLD_NEXT, name);
+}
+#endif
+
+static void resolve_loader_symbols(void)
+{
+    if (!real_dlopen)
+        real_dlopen = trace_next_symbol("dlopen");
+    if (!real_dlerror)
+        real_dlerror = trace_next_symbol("dlerror");
+#if DLFREEZE_HAVE_DLMOPEN
+    if (!real_dlmopen)
+        real_dlmopen = trace_next_symbol("dlmopen");
+#endif
+}
+
+/* An object which glibc loads for itself, such as an NSS module, can bring
+ * libdl into a process which started without it. */
+static void resolve_late_loader_symbols(void)
+{
+    int saved_errno = errno;
+
+    g_trace_depth++;
+    resolve_loader_symbols();
+    initialize_native_error_layout();
+    g_trace_depth--;
+    errno = saved_errno;
+}
+
 static void resolve_symbols(void)
 {
     int saved_errno;
@@ -904,7 +1115,7 @@ static void resolve_symbols(void)
      * point first.  Every slot and the completion flag are atomic so those
      * calls may resolve concurrently without publishing a torn table.
      *
-     * dlsym itself is allowed to reach an interposed operation.  Do not
+     * The lookup itself is allowed to reach an interposed operation.  Do not
      * recursively start the whole pass on the same thread: the nested wrapper
      * will use any slot already published.  The open family has a raw-kernel
      * fallback because loader implementations may open files while resolving
@@ -918,110 +1129,103 @@ static void resolve_symbols(void)
     saved_errno = errno;
     g_symbols_resolving = 1;
     g_trace_depth++;
-    if (!real_dlopen)
-        real_dlopen = dlsym(RTLD_NEXT, "dlopen");
-    if (!real_dlerror)
-        real_dlerror = dlsym(RTLD_NEXT, "dlerror");
-#if DLFREEZE_HAVE_DLMOPEN
-    if (!real_dlmopen)
-        real_dlmopen = dlsym(RTLD_NEXT, "dlmopen");
-#endif
+    resolve_loader_symbols();
     if (!real_open)
-        real_open = dlsym(RTLD_NEXT, "open");
+        real_open = trace_next_symbol("open");
 #if DLFREEZE_HAVE_OPEN64_SYMBOL
     if (!real_open64)
-        real_open64 = dlsym(RTLD_NEXT, "open64");
+        real_open64 = trace_next_symbol("open64");
 #endif
     if (!real_openat)
-        real_openat = dlsym(RTLD_NEXT, "openat");
+        real_openat = trace_next_symbol("openat");
 #if DLFREEZE_HAVE_OPENAT64_SYMBOL
     if (!real_openat64)
-        real_openat64 = dlsym(RTLD_NEXT, "openat64");
+        real_openat64 = trace_next_symbol("openat64");
 #endif
 #if DLFREEZE_HAVE_GLIBC_STAT_ALIASES
     if (!real_open_2)
-        real_open_2 = dlsym(RTLD_NEXT, "__open_2");
+        real_open_2 = trace_next_symbol("__open_2");
     if (!real_open64_2)
-        real_open64_2 = dlsym(RTLD_NEXT, "__open64_2");
+        real_open64_2 = trace_next_symbol("__open64_2");
     if (!real_openat_2)
-        real_openat_2 = dlsym(RTLD_NEXT, "__openat_2");
+        real_openat_2 = trace_next_symbol("__openat_2");
     if (!real_openat64_2)
-        real_openat64_2 = dlsym(RTLD_NEXT, "__openat64_2");
+        real_openat64_2 = trace_next_symbol("__openat64_2");
 #endif
     if (!real_fopen)
-        real_fopen = dlsym(RTLD_NEXT, "fopen");
+        real_fopen = trace_next_symbol("fopen");
 #if DLFREEZE_HAVE_FOPEN64_SYMBOL
     if (!real_fopen64)
-        real_fopen64 = dlsym(RTLD_NEXT, "fopen64");
+        real_fopen64 = trace_next_symbol("fopen64");
 #endif
     if (!real_opendir)
-        real_opendir = dlsym(RTLD_NEXT, "opendir");
+        real_opendir = trace_next_symbol("opendir");
     if (!real_stat)
-        real_stat = dlsym(RTLD_NEXT, "stat");
+        real_stat = trace_next_symbol("stat");
 #if DLFREEZE_HAVE_GLIBC_STAT_ALIASES
     if (!real_stat64)
-        real_stat64 = dlsym(RTLD_NEXT, "stat64");
+        real_stat64 = trace_next_symbol("stat64");
 #endif
     if (!real_lstat)
-        real_lstat = dlsym(RTLD_NEXT, "lstat");
+        real_lstat = trace_next_symbol("lstat");
 #if DLFREEZE_HAVE_GLIBC_STAT_ALIASES
     if (!real_lstat64)
-        real_lstat64 = dlsym(RTLD_NEXT, "lstat64");
+        real_lstat64 = trace_next_symbol("lstat64");
 #endif
     if (!real_fstatat)
-        real_fstatat = dlsym(RTLD_NEXT, "fstatat");
+        real_fstatat = trace_next_symbol("fstatat");
 #if DLFREEZE_HAVE_GLIBC_STAT_ALIASES
     if (!real_fstatat64)
-        real_fstatat64 = dlsym(RTLD_NEXT, "fstatat64");
+        real_fstatat64 = trace_next_symbol("fstatat64");
     if (!real_xstat)
-        real_xstat = dlsym(RTLD_NEXT, "__xstat");
+        real_xstat = trace_next_symbol("__xstat");
     if (!real_xstat64)
-        real_xstat64 = dlsym(RTLD_NEXT, "__xstat64");
+        real_xstat64 = trace_next_symbol("__xstat64");
     if (!real_lxstat)
-        real_lxstat = dlsym(RTLD_NEXT, "__lxstat");
+        real_lxstat = trace_next_symbol("__lxstat");
     if (!real_lxstat64)
-        real_lxstat64 = dlsym(RTLD_NEXT, "__lxstat64");
+        real_lxstat64 = trace_next_symbol("__lxstat64");
     if (!real_fxstatat)
-        real_fxstatat = dlsym(RTLD_NEXT, "__fxstatat");
+        real_fxstatat = trace_next_symbol("__fxstatat");
     if (!real_fxstatat64)
-        real_fxstatat64 = dlsym(RTLD_NEXT, "__fxstatat64");
+        real_fxstatat64 = trace_next_symbol("__fxstatat64");
 #endif
     if (!real_access)
-        real_access = dlsym(RTLD_NEXT, "access");
+        real_access = trace_next_symbol("access");
     if (!real_faccessat)
-        real_faccessat = dlsym(RTLD_NEXT, "faccessat");
+        real_faccessat = trace_next_symbol("faccessat");
     if (!real_execve)
-        real_execve = dlsym(RTLD_NEXT, "execve");
+        real_execve = trace_next_symbol("execve");
 #if defined(SYS_execveat)
     if (!real_execveat)
-        real_execveat = dlsym(RTLD_NEXT, "execveat");
+        real_execveat = trace_next_symbol("execveat");
 #endif
     if (!real_fexecve)
-        real_fexecve = dlsym(RTLD_NEXT, "fexecve");
+        real_fexecve = trace_next_symbol("fexecve");
     if (!real_execvp)
-        real_execvp = dlsym(RTLD_NEXT, "execvp");
+        real_execvp = trace_next_symbol("execvp");
     if (!real_execvpe)
-        real_execvpe = dlsym(RTLD_NEXT, "execvpe");
+        real_execvpe = trace_next_symbol("execvpe");
     if (!real_fork)
-        real_fork = dlsym(RTLD_NEXT, "fork");
+        real_fork = trace_next_symbol("fork");
     if (!real_close)
-        real_close = dlsym(RTLD_NEXT, "close");
+        real_close = trace_next_symbol("close");
     if (!real_close_range)
-        real_close_range = dlsym(RTLD_NEXT, "close_range");
+        real_close_range = trace_next_symbol("close_range");
     if (!real_closefrom)
-        real_closefrom = dlsym(RTLD_NEXT, "closefrom");
+        real_closefrom = trace_next_symbol("closefrom");
     if (!real_dup)
-        real_dup = dlsym(RTLD_NEXT, "dup");
+        real_dup = trace_next_symbol("dup");
     if (!real_dup2)
-        real_dup2 = dlsym(RTLD_NEXT, "dup2");
+        real_dup2 = trace_next_symbol("dup2");
     if (!real_dup3)
-        real_dup3 = dlsym(RTLD_NEXT, "dup3");
+        real_dup3 = trace_next_symbol("dup3");
     if (!real_chdir)
-        real_chdir = dlsym(RTLD_NEXT, "chdir");
+        real_chdir = trace_next_symbol("chdir");
     if (!real_fchdir)
-        real_fchdir = dlsym(RTLD_NEXT, "fchdir");
+        real_fchdir = trace_next_symbol("fchdir");
     if (!real_chroot)
-        real_chroot = dlsym(RTLD_NEXT, "chroot");
+        real_chroot = trace_next_symbol("chroot");
     initialize_native_error_layout();
     atomic_store_explicit(&g_symbols_resolved, 1, memory_order_release);
     g_trace_depth--;
@@ -1070,20 +1274,17 @@ static uintptr_t native_error_thread_pointer(void)
 static void initialize_native_error_layout(void)
 {
 #if defined(__GLIBC__) && defined(__x86_64__)
-    Dl_info info;
-    Elf64_Sym *symbol = NULL;
+    const ElfW(Sym) *symbol = NULL;
     char *(*forward)(void) = atomic_load_explicit(&real_dlerror,
                                                  memory_order_acquire);
     unsigned char code[2048];
     uintptr_t address = (uintptr_t)forward;
     size_t size;
 
-    if (!forward || !dladdr1((void *)address, &info,
-                             (void **)&symbol, RTLD_DL_SYMENT) || !symbol ||
+    if (!forward ||
+        trace_find_symbol("dlerror", 1, &symbol) != (void *)address ||
         ELF64_ST_TYPE(symbol->st_info) != STT_FUNC ||
-        symbol->st_size == 0 || symbol->st_size > sizeof(code) ||
-        (uintptr_t)info.dli_fbase > UINTPTR_MAX - symbol->st_value ||
-        (uintptr_t)info.dli_fbase + symbol->st_value != address)
+        symbol->st_size == 0 || symbol->st_size > sizeof(code))
         return;
     size = (size_t)symbol->st_size;
     if (!read_native_error_memory(NULL, address, code, size))
@@ -2132,6 +2333,45 @@ out:
     return result;
 }
 
+/* stat() and /proc/self/maps may report different devices for one file:
+ * btrfs gives every subvolume its own st_dev, and some stacked filesystems
+ * do the same.  Map the file which PATH names to learn how the kernel
+ * describes its mappings.  STATUS must already describe PATH. */
+static int file_mapping_identity(const char *path, const struct stat *status,
+                                 struct mapped_file_identity *identity)
+{
+    struct file_trace_snapshot expected;
+    struct stat opened;
+    void *mapping = MAP_FAILED;
+    char *mapped_path = NULL;
+    int saved_errno = errno;
+    int result = 0;
+    int fd;
+
+    if (!S_ISREG(status->st_mode) || status->st_size <= 0)
+        return 0;
+    file_trace_snapshot_from_stat(&expected, status);
+    fd = raw_openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0);
+    if (fd < 0)
+        goto out;
+    if (raw_fstat(fd, &opened) == 0 &&
+        file_trace_snapshot_matches_stat(&expected, &opened))
+        mapping = (void *)syscall(SYS_mmap, NULL, 1, PROT_READ,
+                                  MAP_PRIVATE, fd, 0);
+    (void)syscall(SYS_close, fd);
+    if (mapping == MAP_FAILED)
+        goto out;
+    mapped_path = allocate_trace_record(PATH_MAX);
+    if (mapped_path)
+        result = mapped_identity_for_address(
+            (uintptr_t)mapping, identity, mapped_path, PATH_MAX) == 1;
+    release_trace_record(mapped_path, PATH_MAX);
+    (void)syscall(SYS_munmap, mapping, 1);
+out:
+    errno = saved_errno;
+    return result;
+}
+
 /* Recover a file-backed loader identity when a libc cannot publish a usable
  * in-image program-header pointer.  In particular, musl deliberately leaves
  * dlpi_phdr NULL when the legal ELF program-header table is outside every
@@ -2156,8 +2396,10 @@ static int snapshot_mapped_name(
         !snapshot || raw_fstatat(AT_FDCWD, logical, &initial_status, 0) < 0 ||
         !S_ISREG(initial_status.st_mode))
         return 0;
-    identity->device = (uint64_t)initial_status.st_dev;
-    identity->inode = (uint64_t)initial_status.st_ino;
+    if (!file_mapping_identity(logical, &initial_status, identity)) {
+        identity->device = (uint64_t)initial_status.st_dev;
+        identity->inode = (uint64_t)initial_status.st_ino;
+    }
     file_trace_snapshot_from_stat(&initial_snapshot, &initial_status);
 
     fd = raw_openat(AT_FDCWD, "/proc/self/maps",
@@ -2211,8 +2453,6 @@ static int snapshot_mapped_name(
                 if (raw_fstatat(AT_FDCWD, mapped_source,
                                 &mapped_status, 0) < 0 ||
                     !S_ISREG(mapped_status.st_mode) ||
-                    (uint64_t)mapped_status.st_dev != identity->device ||
-                    (uint64_t)mapped_status.st_ino != identity->inode ||
                     !file_trace_snapshot_matches_stat(
                         &initial_snapshot, &mapped_status))
                     goto out;
@@ -2693,23 +2933,50 @@ static int snapshot_mapped_address(
     uintptr_t address, struct mapped_file_identity *identity,
     char source[PATH_MAX], struct file_trace_snapshot *snapshot)
 {
+    struct mapped_file_identity named;
     struct stat status;
     int mapped = mapped_identity_for_address(
         address, identity, source, PATH_MAX);
 
     if (mapped <= 0 || raw_fstatat(AT_FDCWD, source, &status, 0) < 0 ||
-        !S_ISREG(status.st_mode) ||
-        (uint64_t)status.st_dev != identity->device ||
-        (uint64_t)status.st_ino != identity->inode)
+        !S_ISREG(status.st_mode))
+        return 0;
+    if (((uint64_t)status.st_dev != identity->device ||
+         (uint64_t)status.st_ino != identity->inode) &&
+        (!file_mapping_identity(source, &status, &named) ||
+         named.device != identity->device ||
+         named.inode != identity->inode))
         return 0;
     file_trace_snapshot_from_stat(snapshot, &status);
+    return 1;
+}
+
+struct caller_name_context {
+    uintptr_t address;
+    const char *cwd;
+    char *logical;
+    int found;
+};
+
+static int caller_name_callback(struct dl_phdr_info *info, size_t size,
+                                void *opaque)
+{
+    struct caller_name_context *context = opaque;
+
+    (void)size;
+    if (!phdr_contains_address(info, context->address))
+        return 0;
+    /* The main program has no loader name; leave it to its mapping. */
+    context->found = !info->dlpi_name || !info->dlpi_name[0] ? 2 :
+        absolute_link_map_name(info->dlpi_name, context->cwd,
+                               context->logical);
     return 1;
 }
 
 static int write_probe_record(const char *request, int mode, uint64_t attempt,
                               int witness, uintptr_t caller, const char *cwd)
 {
-    Dl_info info;
+    struct caller_name_context name = {caller, cwd, NULL, 0};
     struct mapped_file_identity identity;
     struct file_trace_snapshot snapshot;
     char *record;
@@ -2727,9 +2994,12 @@ static int write_probe_record(const char *request, int mode, uint64_t attempt,
     logical = record + capacity;
     source = logical + PATH_MAX;
     g_trace_depth++;
-    admitted = caller && dladdr((void *)caller, &info) &&
-        absolute_link_map_name(info.dli_fname, cwd, logical) &&
+    name.logical = logical;
+    admitted = caller &&
+        dl_iterate_phdr(caller_name_callback, &name) == 1 && name.found &&
         snapshot_mapped_address(caller, &identity, source, &snapshot);
+    if (admitted && name.found == 2)
+        memcpy(logical, source, strlen(source) + 1);
     g_trace_depth--;
     if (!admitted) {
         release_trace_record(record, allocation);
@@ -3406,6 +3676,19 @@ static int write_new_base_namespace_evidence(
            !context.failed;
 }
 
+static int native_handle_link_map(void *handle, struct link_map **map)
+{
+#if defined(__GLIBC__)
+    /* A successful dlopen means that the object defining dlinfo is loaded. */
+    int (*information)(void *, int, void *) =
+        (int (*)(void *, int, void *))trace_find_symbol("dlinfo", 0, NULL);
+
+    return information ? information(handle, RTLD_DI_LINKMAP, map) : -1;
+#else
+    return dlinfo(handle, RTLD_DI_LINKMAP, map);
+#endif
+}
+
 static void trace_successful_dlopen(
     void *handle, const char *filename, const char *lookup_cwd, int mode,
     const struct mapped_identity_set *before, int baseline_valid,
@@ -3423,7 +3706,7 @@ static void trace_successful_dlopen(
         (!dlopen_trace_is_active() && g_file_trace_fd < 0))
         return;
     g_trace_depth++;
-    if (dlinfo(handle, RTLD_DI_LINKMAP, &lm) != 0 || !lm || !lm->l_name ||
+    if (native_handle_link_map(handle, &lm) != 0 || !lm || !lm->l_name ||
         !lm->l_name[0]) {
         write_dlopen_failure("successful-dlopen-has-no-link-map");
         goto out;
@@ -3764,6 +4047,8 @@ void *dlopen(const char *filename, int flags)
 
     ensure_trace_initialized();
     resolve_symbols();
+    if (!real_dlopen)
+        resolve_late_loader_symbols();
     if (!real_dlopen) {
         if (dlopen_trace_is_active() || g_file_trace_fd >= 0)
             trace_write_failure();
@@ -3891,6 +4176,8 @@ void *dlmopen(Lmid_t namespace_id, const char *filename, int flags)
 
     ensure_trace_initialized();
     resolve_symbols();
+    if (!real_dlmopen)
+        resolve_late_loader_symbols();
     if (!real_dlmopen) {
         if (dlopen_trace_is_active() || g_file_trace_fd >= 0)
             trace_write_failure();
@@ -4757,7 +5044,7 @@ int close(int fd)
 
     /* Initialization itself can consume a descriptor the caller was about
      * to close, so establish the trace fds before classifying the close.
-     * Nested loader closes while dlsym is publishing the table use the raw
+     * Nested loader closes while the lookup is publishing the table use the raw
      * fallback and cannot recursively initialize or poison the stream. */
     if (!g_symbols_resolving) {
         resolve_symbols();

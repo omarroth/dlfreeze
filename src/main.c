@@ -417,6 +417,47 @@ static int kernel_trace_open_is_capture_read(int flags)
            (flags & O_TMPFILE) != O_TMPFILE;
 }
 
+/* Describe PATH as /proc/PID/maps does.  Its device differs from st_dev on
+ * btrfs and some stacked filesystems, so ask about a mapping of our own. */
+static int kernel_trace_mapping_identity(
+    const char *path, const struct dep_file_snapshot *snapshot,
+    dev_t *device, ino_t *inode)
+{
+    char line[PATH_MAX + 256];
+    struct stat status;
+    void *mapping = MAP_FAILED;
+    FILE *maps;
+    int found = 0;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+    if (fd < 0)
+        return 0;
+    if (fstat(fd, &status) == 0 && status.st_size > 0 &&
+        status.st_dev == snapshot->device &&
+        status.st_ino == snapshot->inode)
+        mapping = mmap(NULL, 1, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapping == MAP_FAILED)
+        return 0;
+    maps = fopen("/proc/self/maps", "re");
+    while (maps && !found && fgets(line, sizeof(line), maps)) {
+        unsigned long long start, end, number;
+        unsigned int dev_major, dev_minor;
+
+        if (sscanf(line, "%llx-%llx %*4s %*x %x:%x %llu",
+                   &start, &end, &dev_major, &dev_minor, &number) != 5 ||
+            (uintptr_t)mapping < start || (uintptr_t)mapping >= end)
+            continue;
+        *device = makedev(dev_major, dev_minor);
+        *inode = (ino_t)number;
+        found = 1;
+    }
+    if (maps)
+        fclose(maps);
+    munmap(mapping, 1);
+    return found;
+}
+
 static int kernel_trace_ip_is_target_libc(
     const struct kernel_file_observation_list *observations,
     struct kernel_trace_thread *thread, uint64_t instruction_pointer)
@@ -1390,6 +1431,40 @@ out:
     if (score >= 0 && deps->runtime_family == DEP_RUNTIME_MUSL)
         return native_musl_dependency ? 2 : score > 0 ? 1 : 0;
     return score;
+}
+
+/* The helper defines dlopen.  Before glibc 2.34 a program which does not
+ * load libdl has no definition of its own, so a weak reference which should
+ * be null would find the helper's.  Return the object holding one. */
+static const char *trace_exposes_dlopen(const char *exe_path,
+                                        const struct dep_list *deps)
+{
+    const char *reference = NULL;
+    struct elf_info info;
+
+    if (deps->runtime_family != DEP_RUNTIME_GNU)
+        return NULL;
+    for (int i = -1; i < deps->count; i++) {
+        const char *path = i < 0 ? exe_path : deps->libs[i].path;
+        int provides = 0;
+
+        if (i >= 0 && deps->libs[i].name &&
+            strcmp(deps->libs[i].name, "libdl.so.2") == 0)
+            return NULL;
+        if (!path || elf_parse(path, &info) < 0)
+            continue;
+        if (i >= 0 && deps->libs[i].name &&
+            strcmp(deps->libs[i].name, "libc.so.6") == 0)
+            for (size_t j = 0; j < info.version_definition_count; j++)
+                provides |= strcmp(info.version_definitions[j].name,
+                                   "GLIBC_2.34") == 0;
+        if (info.references_dlopen && !reference)
+            reference = path;
+        elf_info_free(&info);
+        if (provides)
+            return NULL;
+    }
+    return reference;
 }
 
 static char *find_compatible_preload(const char *self,
@@ -3028,19 +3103,22 @@ static int capture_data_files(const char *exe_path, const char *exe_identity,
     kernel_observations.pattern_count = npatterns;
     if (deps->runtime_family == DEP_RUNTIME_MUSL &&
         deps->interp_snapshot.valid) {
-        kernel_observations.libc_device = deps->interp_snapshot.device;
-        kernel_observations.libc_inode = deps->interp_snapshot.inode;
-        kernel_observations.libc_identity_ready = 1;
+        kernel_observations.libc_identity_ready =
+            kernel_trace_mapping_identity(
+                deps->interp_path, &deps->interp_snapshot,
+                &kernel_observations.libc_device,
+                &kernel_observations.libc_inode);
     } else if (deps->runtime_family == DEP_RUNTIME_GNU) {
         for (int i = 0; i < deps->count; i++) {
             if (!deps->libs[i].name ||
                 strcmp(deps->libs[i].name, "libc.so.6") != 0 ||
                 !deps->libs[i].snapshot.valid)
                 continue;
-            kernel_observations.libc_device =
-                deps->libs[i].snapshot.device;
-            kernel_observations.libc_inode = deps->libs[i].snapshot.inode;
-            kernel_observations.libc_identity_ready = 1;
+            kernel_observations.libc_identity_ready =
+                kernel_trace_mapping_identity(
+                    deps->libs[i].path, &deps->libs[i].snapshot,
+                    &kernel_observations.libc_device,
+                    &kernel_observations.libc_inode);
             break;
         }
     }
@@ -4014,6 +4092,18 @@ int main(int argc, char **argv)
                     "dlfreeze: -t does not admit inherited LD_PRELOAD or "
                     "LD_AUDIT injection\n");
             trace_failed = 1;
+        }
+        if (!trace_failed) {
+            const char *reference = trace_exposes_dlopen(exe_path, &deps);
+
+            if (reference) {
+                fprintf(stderr,
+                        "dlfreeze: -t cannot trace this program faithfully: "
+                        "%s checks for dlopen, which it would find only "
+                        "while traced because libdl.so.2 is not loaded\n",
+                        reference);
+                trace_failed = 1;
+            }
         }
         if (!trace_failed)
             preload = find_compatible_preload(self, &deps, verbose);

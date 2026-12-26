@@ -76,13 +76,14 @@ test_compiler_available musl-gcc >/dev/null || true
 # speculative supervisor opt in explicitly at the individual invocation.
 unset DLFREEZE_NO_FORK DLFREEZE_SUPERVISED_FALLBACK
 
-# Before glibc 2.34 the GNU trace helper needs libdl, and -t refuses to add a
-# library which the traced program does not itself load.
-TEST_TRACE_LIBS=()
-if readelf -d "$BUILD/dlfreeze-preload.so" 2>/dev/null |
-        grep -Fq '[libdl.so.2]'; then
-    TEST_TRACE_LIBS=(-Wl,--no-as-needed -ldl -Wl,--as-needed)
-fi
+# glibc 2.34 merged libdl and libpthread into libc.
+glibc_has_separate_libdl() {
+    local version
+
+    version=$(getconf GNU_LIBC_VERSION 2>/dev/null) || return 1
+    version=${version#glibc 2.}
+    [ "${version%%.*}" -lt 34 ]
+}
 
 gcc() {
     local attempt=0 tmp rc
@@ -3206,7 +3207,7 @@ C
     interp_dir=$(dirname "$(readlink -f "$interp")")
     if ! cp -L "$interp" "$custom" ||
        ! "$cc" -Wl,--dynamic-linker="$(realpath "$custom")" \
-            -Wl,-rpath="$interp_dir" -o "$bin" "$src" "${TEST_TRACE_LIBS[@]}"; then
+            -Wl,-rpath="$interp_dir" -o "$bin" "$src"; then
         fail "$label" "renamed-interpreter fixture compile failed"
         rm -f "$src" "$probe" "$bin" "$custom"
         return
@@ -5854,7 +5855,7 @@ C
             return
         fi
     elif ! gcc -o "$bin" "$src" \
-            "${TEST_TRACE_LIBS[@]}"; then
+           ; then
         fail "captured files require direct mode" "fixture compile failed"
         rm -rf "$root"
         rm -f "$src"
@@ -6114,7 +6115,7 @@ C
     else
         cc=gcc
     fi
-    if ! "$cc" -fPIE -pie -o "$bin" "$src" "${TEST_TRACE_LIBS[@]}" ||
+    if ! "$cc" -fPIE -pie -o "$bin" "$src" ||
        ! "$cc" -shared -fPIC -o "$preload_so" "$preload_src" ||
        ! gcc -Wall -Wextra -Werror -O2 -o "$fault" "$fault_src"; then
         fail "$label" "fixture compile failed"
@@ -6393,7 +6394,7 @@ C
             return
         fi
     elif ! gcc -o "$bin" "$src" \
-            "${TEST_TRACE_LIBS[@]}"; then
+           ; then
         fail "captured-file request identity" "fixture compile failed"
         rm -rf "$root"
         rm -f "$src" "$bin" "$out" "$log"
@@ -6657,7 +6658,7 @@ C
             return
         fi
     elif ! gcc -Wall -Wextra -Werror -o "$bin" "$src" \
-            "${TEST_TRACE_LIBS[@]}"; then
+           ; then
         fail "explicit VFS directory kind" "fixture compile failed"
         rm -rf "$root"
         rm -f "$out" "$log"
@@ -6851,7 +6852,7 @@ test_vfs_dir_handle_registry() {
     printf 'x\n' >"$root/reuse.txt"
 
     if ! gcc -Wall -Wextra -Werror -pthread \
-            -o "$bin" tests/vfs_dir_registry.c "${TEST_TRACE_LIBS[@]}"; then
+            -o "$bin" tests/vfs_dir_registry.c; then
         fail "VFS DIR handle registry" "fixture compile failed"
         rm -rf "$root"
         rm -f "$out" "$log"
@@ -9200,7 +9201,7 @@ test_preload_helper_initialization_race() {
             -shared -fPIC -o "$helper" src/dlopen_preload.c -ldl -lpthread ||
        ! gcc -Wall -Wextra -Werror -O2 -D_GNU_SOURCE -Iinclude \
             -U_FORTIFY_SOURCE -Dconstructor=unused -Ddestructor=unused \
-            -shared -fPIC -Wl,--wrap=dlsym -o "$reentrant_helper" \
+            -shared -fPIC -Wl,--wrap=dl_iterate_phdr -o "$reentrant_helper" \
             src/dlopen_preload.c tests/preload_init_reentry.c -ldl -lpthread ||
        ! gcc -Wall -Wextra -Werror -O2 -o "$target" \
             tests/preload_init_race.c -lpthread; then
@@ -9458,6 +9459,86 @@ C
                 "exit=$rc output=$actual"
         fi
     done
+    rm -rf "$root"
+}
+
+# btrfs, and some stacked filesystems, report one device from stat() and
+# another in /proc/self/maps.  The helper must still identify loaded objects.
+test_preload_split_device_identity() {
+    echo "--- trace helper split device identity ---"
+    local root="$BUILD/preload_split_device" actual="" rc=0
+
+    rm -rf "$root"; mkdir -p "$root"
+    if ! printf 'int value(void) { return 7; }\n' > "$root/plugin.c" ||
+       ! gcc -shared -fPIC -o "$root/plugin.so" "$root/plugin.c" ||
+       ! gcc -O2 -Wall -Wextra -Werror -o "$root/target" \
+            tests/preload_split_device_target.c -ldl ||
+       ! gcc -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude \
+            -U_FORTIFY_SOURCE -shared -fPIC -Wl,--wrap=syscall \
+            -o "$root/helper.so" src/dlopen_preload.c \
+            tests/preload_split_device.c; then
+        fail "trace helper split device identity" "fixture compile failed"
+        rm -rf "$root"
+        return
+    fi
+    capture_output actual env LD_PRELOAD="$(realpath "$root/helper.so")" \
+        DLFREEZE_TRACE_FILE="$root/trace" \
+        "$root/target" "$(realpath "$root/plugin.so")" || rc=$?
+    if [ "$rc" -eq 0 ] && [ "$actual" = loaded ] &&
+       grep -q '^I ' "$root/trace" &&
+       ! grep -Eq 'unavailable|does-not-match' "$root/trace"; then
+        pass "trace helper split device identity"
+    else
+        fail "trace helper split device identity" "exit=$rc output=$actual"
+        cut -c1-160 "$root/trace" || true
+    fi
+    rm -rf "$root"
+}
+
+# The glibc trace helper must not bring libdl into a program which does not
+# load it, and must not make a weak dlopen reference appear defined.
+test_trace_without_libdl() {
+    echo "--- tracing without libdl ---"
+    local root="$BUILD/trace_without_libdl" actual="" rc=0
+
+    if ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
+        skip "tracing without libdl" "requires glibc"
+        return
+    fi
+    if readelf -dW "$BUILD/dlfreeze-preload.so" | grep -Fq '[libdl.so' ||
+       nm -D --undefined-only "$BUILD/dlfreeze-preload.so" |
+            grep -Eq ' (dl(sym|vsym|open|info|error)|dladdr1?)(@|$)'; then
+        fail "trace helper is independent of libdl" "it imports libdl"
+        return
+    fi
+    pass "trace helper is independent of libdl"
+    rm -rf "$root"; mkdir -p "$root"
+    # A linker may otherwise settle the weak reference as null by itself.
+    if ! gcc -O2 -Wall -Wextra -Werror -fPIC -pie \
+            -Wl,-z,dynamic-undefined-weak -o "$root/target" \
+            tests/trace_weak_dlopen.c; then
+        fail "weak dlopen reference" "fixture compile failed"
+        return
+    fi
+    capture_output actual "$root/target" || rc=$?
+    if glibc_has_separate_libdl; then
+        if [ "$actual" != "dlopen=0" ]; then
+            fail "weak dlopen reference" "native output=$actual"
+        elif run_freeze "$DLFREEZE" -t -o "$root/out" -- "$root/target" \
+                >"$root/log" 2>&1 || [ -e "$root/out" ]; then
+            fail "weak dlopen reference" "a changed program was traced"
+        elif grep -Fq 'cannot trace this program faithfully' "$root/log"; then
+            pass "weak dlopen reference refused without libdl"
+        else
+            fail "weak dlopen reference" "$(cat "$root/log")"
+        fi
+    elif [ "$actual" = "dlopen=1" ] &&
+         run_freeze "$DLFREEZE" -t -o "$root/out" -- "$root/target" \
+                >"$root/log" 2>&1; then
+        pass "weak dlopen reference traced when libc defines it"
+    else
+        fail "weak dlopen reference" "output=$actual $(cat "$root/log")"
+    fi
     rm -rf "$root"
 }
 
@@ -10896,7 +10977,7 @@ C
             return
         fi
     elif ! gcc -o "$bin" "$src" \
-            "${TEST_TRACE_LIBS[@]}"; then
+           ; then
         fail "deleted out-of-scope trace file" "fixture compile failed"
         rm -rf "$root"
         return
@@ -13747,7 +13828,7 @@ C
             return
         fi
     elif ! gcc -fPIE -pie -o "$bin" "$src" \
-            "${TEST_TRACE_LIBS[@]}"; then
+           ; then
         fail "direct metadata validation" "compile failed"
         rm -f "$helper" "$src" "$bin" "$out" "$prelinked" \
               "$early_invalid" "$bad_entry" "$bad_phdr" "$zero_load" "$bad_overlap" "$bad_stack" "$data" \
@@ -17457,7 +17538,7 @@ C
             return
         }
     elif ! gcc -o "$bin" "$src" \
-            "${TEST_TRACE_LIBS[@]}"; then
+           ; then
         fail "high-cardinality captured-file manifest" "fixture compile failed"
         rm -f "$src" "$bin"
         return
@@ -18533,7 +18614,7 @@ C
             return
         fi
     elif ! gcc -o "$bin" "$src" \
-            "${TEST_TRACE_LIBS[@]}"; then
+           ; then
         fail "VFS environment and kernel identity" "fixture compile failed"
         rm -rf "$root"
         return
@@ -33721,7 +33802,7 @@ C
     # Keep the interpreter release and both private-object sizes unchanged,
     # but move libc's encoded _dl_dlfcn_hook field displacement by one slot.
     # The runtime must independently re-prove the consumer before startup.
-    if [ "${#TEST_TRACE_LIBS[@]}" -ne 0 ]; then
+    if glibc_has_separate_libdl; then
         split_pthread=1
     fi
     if [ "$split_pthread" -eq 1 ]; then
@@ -34079,6 +34160,8 @@ test_preload_fortified_open_entrypoints
 test_preload_helper_initialization_race
 test_preload_helper_constructor_order
 test_preload_helper_early_process_order
+test_preload_split_device_identity
+test_trace_without_libdl
 test_trace_helper_symbol_version_compatibility
 test_trace_helper_main_rpath_ancestry
 test_aux_dependency_lookup_status

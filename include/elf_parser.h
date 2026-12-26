@@ -33,6 +33,7 @@ struct elf_info {
     uint64_t  tls_memsz;        /* PT_TLS p_memsz (zero is valid) */
     uint64_t  flags_1;          /* exact DT_FLAGS_1 value, or zero */
     int       has_static_tls;    /* closure needs static placement (DF/TPOFF) */
+    int       references_dlopen; /* relocates against dlopen or dlmopen */
     struct elf_version_requirement *version_requirements;
     size_t    version_requirement_count;
     struct elf_version_definition *version_definitions;

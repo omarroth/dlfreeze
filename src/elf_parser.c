@@ -908,6 +908,50 @@ static int elf64_rela_has_tpoff(const uint8_t *data, size_t size,
     return 0;
 }
 
+/* Report relocations against dlopen or dlmopen.  A malformed symbol is left
+ * for the loader to judge: it cannot name either function. */
+static int elf64_rela_names_dlopen(const uint8_t *data, size_t size,
+                                   const struct elf64_image *image,
+                                   uint64_t address, uint64_t bytes,
+                                   uint64_t symbols, const char *strings,
+                                   size_t strings_size)
+{
+    const uint8_t *rela;
+    uint32_t previous = 0;
+
+    if (bytes == 0 || symbols == 0 ||
+        !(rela = elf64_vaddr_file(data, size, image, address, bytes)))
+        return 0;
+    for (size_t i = 0; i < bytes / sizeof(Elf64_Rela); i++) {
+        Elf64_Rela entry;
+        Elf64_Sym symbol;
+        const uint8_t *view;
+        const char *name;
+        uint32_t index;
+
+        memcpy(&entry, rela + i * sizeof(entry), sizeof(entry));
+        index = ELF64_R_SYM(entry.r_info);
+        if (index == 0 || index == previous)
+            continue;
+        previous = index;
+        if (symbols > UINT64_MAX - (uint64_t)index * sizeof(symbol))
+            continue;
+        view = elf64_vaddr_file(data, size, image,
+                                symbols + (uint64_t)index * sizeof(symbol),
+                                sizeof(symbol));
+        if (!view)
+            continue;
+        memcpy(&symbol, view, sizeof(symbol));
+        if (symbol.st_shndx != SHN_UNDEF || symbol.st_name >= strings_size)
+            continue;
+        /* The table was checked to end in a terminator. */
+        name = strings + symbol.st_name;
+        if (strcmp(name, "dlopen") == 0 || strcmp(name, "dlmopen") == 0)
+            return 1;
+    }
+    return 0;
+}
+
 static int parse_elf64(const uint8_t *data, size_t size, struct elf_info *info)
 {
     const struct elf64_header_source source = {
@@ -960,6 +1004,7 @@ static int parse_elf64(const uint8_t *data, size_t size, struct elf_info *info)
 
     /* Find dynamic tables and static-TLS constraints. */
     uint64_t strtab_addr = 0;
+    uint64_t symtab_addr = 0;
     uint64_t declared_strtab_size = 0;
     uint64_t rela_addr = 0;
     uint64_t rela_size = 0;
@@ -979,6 +1024,7 @@ static int parse_elf64(const uint8_t *data, size_t size, struct elf_info *info)
     int has_df_static_tls = 0;
     int has_tpoff = 0;
     int strtab_seen = 0;
+    int symtab_seen = 0;
     int strsz_seen = 0;
     int rela_seen = 0;
     int rela_size_seen = 0;
@@ -1012,6 +1058,10 @@ static int parse_elf64(const uint8_t *data, size_t size, struct elf_info *info)
         switch (dynamic[i].d_tag) {
         case DT_STRTAB:
             RECORD_DYNAMIC_VALUE(strtab_seen, strtab_addr,
+                                 dynamic[i].d_un.d_ptr);
+            break;
+        case DT_SYMTAB:
+            RECORD_DYNAMIC_VALUE(symtab_seen, symtab_addr,
                                  dynamic[i].d_un.d_ptr);
             break;
         case DT_STRSZ:
@@ -1163,6 +1213,14 @@ static int parse_elf64(const uint8_t *data, size_t size, struct elf_info *info)
         if (dynamic_string_table_init(&dyn_strtab, info->dynamic_strings,
                                       info->dynamic_strings_size) < 0)
             goto out;
+        info->references_dlopen =
+            elf64_rela_names_dlopen(data, size, &image, rela_addr, rela_size,
+                                    symtab_addr, info->dynamic_strings,
+                                    info->dynamic_strings_size) ||
+            elf64_rela_names_dlopen(data, size, &image, jmprel_addr,
+                                    pltrel_size, symtab_addr,
+                                    info->dynamic_strings,
+                                    info->dynamic_strings_size);
     }
 
     size_t needed_count = 0;
