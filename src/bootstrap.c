@@ -1135,11 +1135,13 @@ static int wait_for_supervised_child(pid_t child, int *status_out,
             observed.si_code == CLD_TRAPPED) {
             siginfo_t consumed;
 
+            /* The child may have been resumed since it was observed.  A
+             * blocking wait would then miss its exit; without a stop left to
+             * report, look at its state again. */
             memset(&consumed, 0, sizeof(consumed));
-            while (waitid(P_PID, (id_t)child, &consumed, WSTOPPED) < 0) {
-                if (errno != EINTR)
-                    return fail_supervised_wait(child, forward_set, errno);
-            }
+            if (waitid(P_PID, (id_t)child, &consumed,
+                       WSTOPPED | WNOHANG) < 0 || consumed.si_pid == 0)
+                continue;
             if (kill(getpid(), SIGSTOP) < 0) {
                 return fail_supervised_wait(child, forward_set, errno);
             }
@@ -1149,10 +1151,8 @@ static int wait_for_supervised_child(pid_t child, int *status_out,
             siginfo_t consumed;
 
             memset(&consumed, 0, sizeof(consumed));
-            while (waitid(P_PID, (id_t)child, &consumed, WCONTINUED) < 0) {
-                if (errno != EINTR)
-                    return fail_supervised_wait(child, forward_set, errno);
-            }
+            (void)waitid(P_PID, (id_t)child, &consumed,
+                         WCONTINUED | WNOHANG);
             continue;
         }
         return fail_supervised_wait(child, forward_set, EPROTO);

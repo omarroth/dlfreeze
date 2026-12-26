@@ -8810,6 +8810,33 @@ C
     rm -rf "$signal_root"
 }
 
+# A supervised program resumed while its stop is being mirrored.
+test_supervised_stop_race() {
+    echo "--- supervised stop/continue race ---"
+    local bin="$BUILD/supervised_stop_race" out="$BUILD/supervised_stop_race.frozen"
+    local log="$BUILD/supervised_stop_race.log" actual="" rc=0 freeze_rc=0
+
+    if ! gcc -O2 -Wall -Wextra -Werror -o "$bin" \
+            tests/supervised_stop_race.c; then
+        fail "supervised stop/continue race" "fixture compile failed"
+        return
+    fi
+    freeze_require_direct "supervised stop/continue race" "$log" "$out" \
+        "$bin" || freeze_rc=$?
+    if [ "$freeze_rc" -eq 77 ]; then
+        skip "supervised stop/continue race" "$DIRECT_FREEZE_REASON"
+    elif [ "$freeze_rc" -eq 0 ]; then
+        capture_output actual env -u DLFREEZE_NO_FORK \
+            DLFREEZE_SUPERVISED_FALLBACK=1 "$bin" 150 "$out" --target || rc=$?
+        if [ "$rc" -eq 0 ] && [ "$actual" = "failures=0" ]; then
+            pass "supervised stop/continue race"
+        else
+            fail "supervised stop/continue race" "exit=$rc output=$actual"
+        fi
+    fi
+    rm -f "$bin" "$out" "$log"
+}
+
 # ===================================================================
 # Test 2c2: controlling-terminal I/O and job-control signals survive both the
 # default in-process path and the explicitly requested fallback supervisor.
@@ -34044,6 +34071,7 @@ test_direct_inherited_posix_lock
 test_supervisor_signal_forwarding
 test_supervisor_inherited_sigchld
 test_direct_cpu_probe_seccomp_fallback
+test_supervised_stop_race
 test_direct_pty_interaction
 test_trace_signal_fairness
 test_preload_helper_compile_matrix
