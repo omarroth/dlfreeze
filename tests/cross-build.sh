@@ -807,6 +807,12 @@ elif [ -f /etc/arch-release ]; then
 elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
     PKG=$(command -v dnf || command -v yum)
     pkg_log=/tmp/dlfreeze-rpm-install.log
+    if [ -f /etc/almalinux-release ]; then
+        # Enterprise Linux ships glibc-static in CRB and musl in EPEL.
+        "$PKG" install -y -q dnf-plugins-core epel-release >"$pkg_log" 2>&1 ||
+            true
+        "$PKG" config-manager --set-enabled crb >>"$pkg_log" 2>&1 || true
+    fi
     if ! "$PKG" install -y -q \
         gcc gcc-c++ make bash python3 file binutils diffutils glibc-static \
         git openssl sqlite >"$pkg_log" 2>&1; then

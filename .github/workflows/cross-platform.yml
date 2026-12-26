@@ -33,6 +33,8 @@ on:
           - fedora-41
           - fedora-43
           - fedora-rawhide
+          - almalinux-9
+          - almalinux-10
           - arch-latest
       test_start_at:
         description: Optional first tests/run_tests.sh function
@@ -73,21 +75,25 @@ jobs:
           - { env: fedora-41,      image: "fedora:41",               arch: amd64, direct: "1" }
           - { env: fedora-43,      image: "fedora:43",               arch: amd64, direct: "1" }
           - { env: fedora-rawhide, image: "fedora:rawhide",          arch: amd64 }
+          - { env: almalinux-9,    image: "almalinux:9",            arch: amd64, direct: "1" }
+          - { env: almalinux-10,   image: "almalinux:10",           arch: amd64, direct: "1" }
           - { env: arch-latest,    image: "archlinux:latest",        arch: amd64, direct: "1" }
           # aarch64 (native GitHub-hosted arm64 runner)
           - { env: ubuntu-18.04,   image: "ubuntu:18.04",            arch: arm64, direct: "0" }
           - { env: ubuntu-20.04,   image: "ubuntu:20.04",            arch: arm64, direct: "0" }
           - { env: ubuntu-22.04,   image: "ubuntu:22.04",            arch: arm64, direct: "1" }
           - { env: ubuntu-24.04,   image: "ubuntu:24.04",            arch: arm64, direct: "1" }
-          - { env: ubuntu-25.10,   image: "ubuntu:25.10",            arch: arm64, direct: "0" }
+          - { env: ubuntu-25.10,   image: "ubuntu:25.10",            arch: arm64, direct: "1" }
           - { env: alpine-3.14,    image: "alpine:3.14",             arch: arm64, direct: "1" }
           - { env: alpine-3.20,    image: "alpine:3.20",             arch: arm64, direct: "1" }
           - { env: alpine-edge,    image: "alpine:edge",             arch: arm64, direct: "1" }
-          - { env: debian-12,      image: "debian:12",               arch: arm64, direct: "0" }
+          - { env: debian-12,      image: "debian:12",               arch: arm64, direct: "1" }
           - { env: debian-trixie,  image: "debian:trixie",           arch: arm64, direct: "1" }
-          - { env: fedora-41,      image: "fedora:41",               arch: arm64, direct: "0" }
-          - { env: fedora-43,      image: "fedora:43",               arch: arm64, direct: "0" }
+          - { env: fedora-41,      image: "fedora:41",               arch: arm64, direct: "1" }
+          - { env: fedora-43,      image: "fedora:43",               arch: arm64, direct: "1" }
           - { env: fedora-rawhide, image: "fedora:rawhide",          arch: arm64 }
+          - { env: almalinux-9,    image: "almalinux:9",            arch: arm64, direct: "1" }
+          - { env: almalinux-10,   image: "almalinux:10",           arch: arm64, direct: "1" }
           # Arch's official image only ships amd64; arm64 requires
           # the community-maintained menci/archlinuxarm fork.
           - { env: arch-latest,    image: "menci/archlinuxarm:base", arch: arm64, direct: "1" }
@@ -170,21 +176,25 @@ jobs:
           - { env: fedora-41,      image: "fedora:41",               arch: amd64, direct: "1" }
           - { env: fedora-43,      image: "fedora:43",               arch: amd64, direct: "1" }
           - { env: fedora-rawhide, image: "fedora:rawhide",          arch: amd64 }
+          - { env: almalinux-9,    image: "almalinux:9",            arch: amd64, direct: "1" }
+          - { env: almalinux-10,   image: "almalinux:10",           arch: amd64, direct: "1" }
           - { env: arch-latest,    image: "archlinux:latest",        arch: amd64, direct: "1" }
           # aarch64
           - { env: ubuntu-18.04,   image: "ubuntu:18.04",            arch: arm64, direct: "0" }
           - { env: ubuntu-20.04,   image: "ubuntu:20.04",            arch: arm64, direct: "0" }
           - { env: ubuntu-22.04,   image: "ubuntu:22.04",            arch: arm64, direct: "1" }
           - { env: ubuntu-24.04,   image: "ubuntu:24.04",            arch: arm64, direct: "1" }
-          - { env: ubuntu-25.10,   image: "ubuntu:25.10",            arch: arm64, direct: "0" }
+          - { env: ubuntu-25.10,   image: "ubuntu:25.10",            arch: arm64, direct: "1" }
           - { env: alpine-3.14,    image: "alpine:3.14",             arch: arm64, direct: "1" }
           - { env: alpine-3.20,    image: "alpine:3.20",             arch: arm64, direct: "1" }
           - { env: alpine-edge,    image: "alpine:edge",             arch: arm64, direct: "1" }
-          - { env: debian-12,      image: "debian:12",               arch: arm64, direct: "0" }
+          - { env: debian-12,      image: "debian:12",               arch: arm64, direct: "1" }
           - { env: debian-trixie,  image: "debian:trixie",           arch: arm64, direct: "1" }
-          - { env: fedora-41,      image: "fedora:41",               arch: arm64, direct: "0" }
-          - { env: fedora-43,      image: "fedora:43",               arch: arm64, direct: "0" }
+          - { env: fedora-41,      image: "fedora:41",               arch: arm64, direct: "1" }
+          - { env: fedora-43,      image: "fedora:43",               arch: arm64, direct: "1" }
           - { env: fedora-rawhide, image: "fedora:rawhide",          arch: arm64 }
+          - { env: almalinux-9,    image: "almalinux:9",            arch: arm64, direct: "1" }
+          - { env: almalinux-10,   image: "almalinux:10",           arch: arm64, direct: "1" }
           - { env: arch-latest,    image: "menci/archlinuxarm:base", arch: arm64, direct: "1" }
     steps:
       - uses: actions/checkout@v4
