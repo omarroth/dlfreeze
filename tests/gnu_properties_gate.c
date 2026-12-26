@@ -391,6 +391,24 @@ static int architecture_gate(void)
                      &value, sizeof(value)) ||
         !parse_fixture(&fixture, &profile))
         return 0;
+    {
+        /* What binutils 2.30 writes: SSE and SSE2 "needed". */
+        static const uint32_t compatibility_types[] = {
+            UINT32_C(0xc0000000), UINT32_C(0xc0000001),
+            UINT32_C(0xc0008000), UINT32_C(0xc0010000)
+        };
+
+        value = UINT32_C(0x18);
+        for (size_t i = 0; i < sizeof(compatibility_types) /
+                               sizeof(compatibility_types[0]); i++) {
+            if (!fixture_init(&fixture) ||
+                !fixture_add(&fixture, compatibility_types[i],
+                             &value, sizeof(value)) ||
+                !parse_fixture(&fixture, &profile) ||
+                profile.x86_isa_1_needed != 0)
+                return 0;
+        }
+    }
     value = UINT32_MAX;
     if (!fixture_init(&fixture) ||
         !fixture_add(&fixture, DLFRZ_GNU_PROPERTY_X86_FEATURE_2_USED,

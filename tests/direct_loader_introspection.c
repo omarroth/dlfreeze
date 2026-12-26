@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -383,6 +384,7 @@ int main(int argc, char **argv)
     value_fn value;
     dladdr1_fn dladdr1_call = NULL;
     int target_has_glibc_api = 0;
+    int target_has_find_object = 0;
     uintptr_t expected_map_start = 0;
     uintptr_t expected_map_end = 0;
     uintptr_t padding_address = 0;
@@ -403,6 +405,17 @@ int main(int argc, char **argv)
     strict_mode = strcmp(argv[2], "strict") == 0;
     target_has_glibc_api =
         dlsym(RTLD_DEFAULT, "gnu_get_libc_version") != NULL;
+    if (target_has_glibc_api) {
+        const char *(*version)(void);
+        const char *release;
+
+        symbol = dlsym(RTLD_DEFAULT, "gnu_get_libc_version");
+        memcpy(&version, &symbol, sizeof(version));
+        release = version();
+        /* Added in 2.35; vendors backported it to some 2.34 releases. */
+        target_has_find_object =
+            strncmp(release, "2.", 2) != 0 || atoi(release + 2) >= 35;
+    }
     if (pthread_create(&worker, NULL, worker_main, NULL) != 0)
         return fail(3);
 
@@ -592,8 +605,12 @@ int main(int argc, char **argv)
         return fail(73);
     memset(&info, 0, sizeof(info));
     if (dladdr((unsigned char *)sized_symbol + 16, &info) != 1 ||
-        !info.dli_fname || info.dli_sname != NULL ||
-        info.dli_saddr != NULL)
+        !info.dli_fname ||
+        /* Older linkers export _edata, which begins exactly here. */
+        (info.dli_sname != NULL &&
+         strcmp(info.dli_sname, "_edata") != 0) ||
+        info.dli_saddr != (info.dli_sname
+            ? (void *)((unsigned char *)sized_symbol + 16) : NULL))
         return fail(74);
     zero_sized_symbol =
         dlsym(handle, "loader_introspection_zero_sized_symbol");
@@ -697,7 +714,7 @@ int main(int argc, char **argv)
         struct test_dl_find_object found;
 
         symbol = dlsym(RTLD_DEFAULT, "_dl_find_object");
-        if (strict_mode && ((target_has_glibc_api && !symbol) ||
+        if (strict_mode && ((target_has_find_object && !symbol) ||
                             (!target_has_glibc_api && symbol)))
             return fail(69);
         if (symbol) {

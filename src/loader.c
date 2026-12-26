@@ -2332,12 +2332,24 @@ static int install_crash_handlers(struct crash_handler_state *state)
 #define GLRO_SIZE        8192
 #define GL_SIZE          8192
 
-/* Version-independent offsets in _rtld_global_ro (stable across 2.35–2.43) */
+/* Offsets in _rtld_global_ro, stable across 2.34–2.44.  2.28 has no
+ * _dl_minsigstacksize, so every later member sits one word lower there. */
 #define GLRO_DL_PAGESIZE_OFF    24           /* offset 0x18             */
 #define GLRO_DL_MINSIGSTKSZ_OFF 32           /* _dl_minsigstacksize     */
-#define GLRO_DL_CLKTCK_OFF      64           /* offset 0x40             */
-#define GLRO_DL_FPU_CONTROL_OFF 0x58         /* _dl_fpu_control         */
-#define GLRO_DL_AUXV_OFF        104          /* _dl_auxv                */
+static int g_glibc_split_pthread;            /* RHEL 8's 2.28 is admitted */
+#define GLRO_DL_SHIFT           (g_glibc_split_pthread ? 8 : 0)
+#define GLRO_DL_CLKTCK_OFF      (64 - GLRO_DL_SHIFT)
+#define GLRO_DL_FPU_CONTROL_OFF (0x58 - GLRO_DL_SHIFT)
+#define GLRO_DL_AUXV_OFF        (104 - GLRO_DL_SHIFT)
+/* 2.28 only: its libc finds vDSO functions and internal modules through
+ * these two members, once _dl_profile_output says that rtld is active. */
+#if defined(__aarch64__)
+#define GLRO_2_28_SYSINFO_MAP_OFF   480
+#define GLRO_2_28_LOOKUP_SYMBOL_OFF 512
+#else
+#define GLRO_2_28_SYSINFO_MAP_OFF   584
+#define GLRO_2_28_LOOKUP_SYMBOL_OFF 616
+#endif
 
 /* Version-dependent offset profile for glibc _rtld_global{,_ro}.
  * Fields set to -1 are absent in that glibc version and skipped. */
@@ -2490,6 +2502,52 @@ static const struct glibc_ver_offsets glibc_aarch64_2_31 = {
     .gl_rtld_lock_recursive   = 0xfc0,
     .gl_rtld_unlock_recursive = 0xfc8,
     .gl_make_stack_executable = 0xfd0,
+};
+
+/* RHEL 8 family (glibc 2.28): TLS geometry lives in _rtld_global with
+ * _dl_tls_static_used between size and alignment, and libpthread keeps its
+ * stack lists to itself.  The callbacks below are the ones ld.so publishes
+ * before libpthread replaces some of them. */
+static const struct glibc_ver_offsets glibc_x86_rtld_688_4152 = {
+    .glro_tls_static_size  = -1,
+    .glro_tls_static_align = -1,
+    .glro_debug_printf     = 600,
+    .glro_mcount           = 608,
+    .glro_open             = 624,
+    .glro_close            = 632,
+    .glro_catch_error      = 672,
+    .glro_error_free       = 680,
+    .glro_find_object      = -1,
+    .gl_tls_static_size    = 4080,
+    .gl_tls_static_align   = 4096,
+    .gl_stack_flags        = 4048,
+    .gl_stack_used         = -1,
+    .gl_stack_user         = -1,
+    .gl_stack_cache        = -1,
+    .gl_rtld_lock_recursive   = 4016,
+    .gl_rtld_unlock_recursive = 4024,
+    .gl_make_stack_executable = 4040,
+};
+
+static const struct glibc_ver_offsets glibc_aarch64_rtld_584_4336 = {
+    .glro_tls_static_size  = -1,
+    .glro_tls_static_align = -1,
+    .glro_debug_printf     = 496,
+    .glro_mcount           = 504,
+    .glro_open             = 520,
+    .glro_close            = 528,
+    .glro_catch_error      = 568,
+    .glro_error_free       = 576,
+    .glro_find_object      = -1,
+    .gl_tls_static_size    = 4264,
+    .gl_tls_static_align   = 4280,
+    .gl_stack_flags        = 4232,
+    .gl_stack_used         = -1,
+    .gl_stack_user         = -1,
+    .gl_stack_cache        = -1,
+    .gl_rtld_lock_recursive   = 4208,
+    .gl_rtld_unlock_recursive = 4216,
+    .gl_make_stack_executable = 4224,
 };
 
 /* glibc 2.35 AArch64 704/4488 rtld shape.
@@ -4103,6 +4161,8 @@ static uint64_t g_fake_memset_non_temporal_threshold;
  * independently from the target libc's matching increment and decrement,
  * never from a host header, release profile, or neighbouring field. */
 static uint8_t *g_fake_link_map;
+/* Nonzero from 2.28's rtld startup until the executable is entered. */
+static int g_fake_dl_starting_up;
 
 /* ---- rseq stub variables (replace ld-linux's __rseq_*) --------------- */
 /*
@@ -4243,6 +4303,30 @@ static void *glro_dl_open(const char *name, int mode, const void *caller,
 
 /* _dl_close — no-op */
 static void glro_dl_close(void *map) { (void)map; }
+
+/* The RHEL 8 family's libc has no dlfcn hook for the case where rtld is
+ * active.  It calls these rtld entry points instead, treating the returned
+ * map as an opaque handle (implemented next to the dlfcn hook). */
+static int glibc_split_catch_error(const char **objname,
+                                   const char **errstring, _Bool *malloced,
+                                   void (*operate)(void *), void *args)
+{
+    /* A failed operation leaves a NULL map or symbol behind, which is
+     * exactly how __libc_dl* reports failure to its callers. */
+    if (objname)   *objname   = "";
+    if (errstring) *errstring = NULL;
+    if (malloced)  *malloced  = 0;
+    operate(args);
+    return 0;
+}
+static void *glibc_split_dl_open(const char *name, int mode,
+                                 const void *caller, long ns, int argc,
+                                 char **argv, char **env);
+static void glibc_split_dl_close(void *map);
+static void *glibc_split_lookup_symbol(
+    const char *name, void *map, const Elf64_Sym **reference,
+    void **scope, const void *version, int type_class, int flags,
+    void *skip_map);
 
 /* _dl_error_free — no-op (our error strings are static) */
 static void glro_dl_error_free(void *ptr) { (void)ptr; }
@@ -5037,6 +5121,18 @@ static int init_fake_rtld(void)
     return 0;
 }
 
+/* Recursive lock callbacks for _dl_load_lock (glibc < 2.34). */
+static void install_glibc_rtld_lock_callbacks(
+    const struct glibc_ver_offsets *o)
+{
+    if (o->gl_rtld_lock_recursive >= 0)
+        *(void **)(g_fake_rtld_global + o->gl_rtld_lock_recursive) =
+            (void *)glro_dl_lock_recursive;
+    if (o->gl_rtld_unlock_recursive >= 0)
+        *(void **)(g_fake_rtld_global + o->gl_rtld_unlock_recursive) =
+            (void *)glro_dl_unlock_recursive;
+}
+
 /*
  * Set version-dependent fields in fake _rtld_global / _rtld_global_ro.
  * Called only after mapped target libc has proved every private consumer.
@@ -5046,8 +5142,9 @@ static int init_fake_rtld(void)
 static void fixup_rtld_for_glibc(const struct glibc_ver_offsets *o)
 {
     *(size_t *)(g_fake_rtld_global_ro + GLRO_DL_PAGESIZE_OFF) = g_page_size;
-    *(size_t *)(g_fake_rtld_global_ro + GLRO_DL_MINSIGSTKSZ_OFF) =
-        g_kernel_minsigstksz;
+    if (!g_glibc_split_pthread)
+        *(size_t *)(g_fake_rtld_global_ro + GLRO_DL_MINSIGSTKSZ_OFF) =
+            g_kernel_minsigstksz;
     *(int *)(g_fake_rtld_global_ro + GLRO_DL_CLKTCK_OFF) =
         g_kernel_clktck;
 #if defined(__x86_64__)
@@ -5126,6 +5223,22 @@ static void fixup_rtld_for_glibc(const struct glibc_ver_offsets *o)
         *(void **)(g_fake_rtld_global_ro + o->glro_catch_error)  = (void *)glro_dl_catch_error;
     if (o->glro_error_free >= 0)
         *(void **)(g_fake_rtld_global_ro + o->glro_error_free)   = (void *)glro_dl_error_free;
+    if (g_glibc_split_pthread) {
+        *(void **)(g_fake_rtld_global_ro + o->glro_open) =
+            (void *)glibc_split_dl_open;
+        *(void **)(g_fake_rtld_global_ro + o->glro_close) =
+            (void *)glibc_split_dl_close;
+        *(void **)(g_fake_rtld_global_ro + o->glro_catch_error) =
+            (void *)glibc_split_catch_error;
+        *(void **)(g_fake_rtld_global_ro + GLRO_2_28_LOOKUP_SYMBOL_OFF) =
+            (void *)glibc_split_lookup_symbol;
+        /* Any map but the vDSO's reaches the callback as a dlopen handle,
+         * so the empty namespace head can stand for the vDSO. */
+        if (g_kernel_sysinfo_ehdr)
+            *(void **)(g_fake_rtld_global_ro + GLRO_2_28_SYSINFO_MAP_OFF) =
+                g_fake_link_map;
+        g_fake_dl_starting_up = 1;
+    }
     if (g_glibc_find_object_offset >= 0)
         *(void **)(g_fake_rtld_global_ro +
                    (size_t)g_glibc_find_object_offset) =
@@ -5152,13 +5265,7 @@ static void fixup_rtld_for_glibc(const struct glibc_ver_offsets *o)
     if (o->gl_stack_cache >= 0)
         init_empty_list(g_fake_rtld_global, o->gl_stack_cache);
 
-    /* Recursive lock callbacks for _dl_load_lock (glibc < 2.34). */
-    if (o->gl_rtld_lock_recursive >= 0)
-        *(void **)(g_fake_rtld_global + o->gl_rtld_lock_recursive) =
-            (void *)glro_dl_lock_recursive;
-    if (o->gl_rtld_unlock_recursive >= 0)
-        *(void **)(g_fake_rtld_global + o->gl_rtld_unlock_recursive) =
-            (void *)glro_dl_unlock_recursive;
+    install_glibc_rtld_lock_callbacks(o);
     if (o->gl_make_stack_executable >= 0)
         *(void **)(g_fake_rtld_global + o->gl_make_stack_executable) = (void *)glro_dl_make_stack_executable;
 }
@@ -5228,6 +5335,10 @@ glibc_offsets_for_layout(enum dlfrz_glibc_layout_id layout, int glibc_minor)
         return &glibc_2_40;
     case DLFRZ_GLIBC_X86_RTLD_952_2888:
         return &glibc_x86_rtld_952_2888;
+    case DLFRZ_GLIBC_X86_RTLD_688_4152:
+        return &glibc_x86_rtld_688_4152;
+    case DLFRZ_GLIBC_AARCH64_RTLD_584_4336:
+        return &glibc_aarch64_rtld_584_4336;
     case DLFRZ_GLIBC_LAYOUT_UNKNOWN:
         break;
     }
@@ -5304,6 +5415,99 @@ static int scan_glibc_2_minor(const char *buf, size_t len)
     }
 
     return max_minor;
+}
+
+/* 2.28 keeps the static TLS size and alignment in _rtld_global, on either
+ * side of _dl_tls_static_used.  ld.so's own exported accessor names both. */
+static int glibc_split_tls_geometry_valid(
+    const struct dlfrz_elf64_dyn_view *view,
+    const struct dlfrz_glibc_rtld_identity *identity,
+    const struct glibc_ver_offsets *offsets)
+{
+    Elf64_Sym function;
+    const unsigned char *code;
+    uint64_t size_vaddr;
+    uint64_t align_vaddr;
+    size_t file_offset;
+
+    if (dlfrz_elf64_dyn_view_find(
+            view, "_dl_get_tls_static_info", &function, NULL) != 1 ||
+        function.st_size < 21 || function.st_size > 64 ||
+        !dlfrz_glibc_vaddr_file_range(
+            view->elf, view->elf_size, &view->ehdr,
+            function.st_value, function.st_size, &file_offset) ||
+        !dlfrz_glibc_vaddr_executable_file_range(
+            view->elf, view->elf_size, &view->ehdr,
+            function.st_value, function.st_size))
+        return 0;
+    code = view->elf + file_offset;
+    size_vaddr = identity->global_vaddr +
+                 (uint64_t)offsets->gl_tls_static_size;
+    align_vaddr = identity->global_vaddr +
+                  (uint64_t)offsets->gl_tls_static_align;
+#if defined(__x86_64__)
+    {
+        size_t p = dlfrz_glibc_x86_entry_padding(
+            code, (size_t)function.st_size);
+        int32_t displacement;
+
+        /* mov size(%rip),%rax; mov %rax,(%rdi);
+         * mov align(%rip),%rax; mov %rax,(%rsi); ret */
+        if (p + 21 != function.st_size ||
+            memcmp(code + p, "\x48\x8b\x05", 3) != 0 ||
+            memcmp(code + p + 7, "\x48\x89\x07\x48\x8b\x05", 6) != 0 ||
+            memcmp(code + p + 17, "\x48\x89\x06\xc3", 4) != 0)
+            return 0;
+        memcpy(&displacement, code + p + 3, sizeof(displacement));
+        if (function.st_value + p + 7 + (uint64_t)(int64_t)displacement !=
+                size_vaddr)
+            return 0;
+        memcpy(&displacement, code + p + 13, sizeof(displacement));
+        return function.st_value + p + 17 +
+                   (uint64_t)(int64_t)displacement == align_vaddr;
+    }
+#elif defined(__aarch64__)
+    {
+        uint32_t words[7];
+        uint32_t base;
+        uint32_t value;
+        uint64_t address;
+        int64_t pages;
+
+        /* adrp b,GL; add b,b,#lo; ldr t,[b,#size]; str t,[x0];
+         * ldr x0,[b,#align]; str x0,[x1]; ret */
+        if (function.st_size != sizeof(words))
+            return 0;
+        memcpy(words, code, sizeof(words));
+        base = words[0] & 31U;
+        value = words[2] & 31U;
+        if ((words[0] & UINT32_C(0x9f000000)) != UINT32_C(0x90000000) ||
+            (words[1] & UINT32_C(0xffc003ff)) !=
+                (UINT32_C(0x91000000) | (base << 5) | base) ||
+            (words[2] & UINT32_C(0xffc003e0)) !=
+                (UINT32_C(0xf9400000) | (base << 5)) ||
+            words[3] != (UINT32_C(0xf9000000) | value) ||
+            (words[4] & UINT32_C(0xffc003ff)) !=
+                (UINT32_C(0xf9400000) | (base << 5)) ||
+            words[5] != (UINT32_C(0xf9000000) | (1U << 5)) ||
+            words[6] != UINT32_C(0xd65f03c0))
+            return 0;
+        pages = (int64_t)((((words[0] >> 5) & UINT32_C(0x7ffff)) << 2) |
+                          ((words[0] >> 29) & 3U));
+        if (pages & (INT64_C(1) << 20))
+            pages -= INT64_C(1) << 21;
+        address = (function.st_value & ~UINT64_C(0xfff)) +
+                  (uint64_t)pages * UINT64_C(4096) +
+                  ((words[1] >> 10) & UINT32_C(0xfff));
+        return address + ((words[2] >> 10) & UINT32_C(0xfff)) * 8U ==
+                   size_vaddr &&
+               address + ((words[4] >> 10) & UINT32_C(0xfff)) * 8U ==
+                   align_vaddr;
+    }
+#else
+    (void)code;
+    return 0;
+#endif
 }
 
 /*
@@ -5405,6 +5609,7 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
     const struct glibc_ver_offsets *offsets =
         glibc_offsets_for_layout(layout, glibc_minor);
 
+    g_glibc_split_pthread = dlfrz_glibc_split_pthread_layout(layout);
     if (!offsets) {
         ldr_dbg("[loader] unsupported glibc private rtld layout\n");
         ldr_dbg_hex("[loader]   _rtld_global_ro size=0x", glro_size);
@@ -5426,19 +5631,37 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
         !glibc_private_field_fits(
             GLRO_DL_FPU_CONTROL_OFF, sizeof(uint16_t), glro_size) ||
 #endif
-        !glibc_private_field_fits(
-            offsets->glro_tls_static_size,
-            2 * sizeof(size_t), glro_size) ||
         !glibc_private_field_fits(0, sizeof(void *), gl_size) ||
         !glibc_private_field_fits(
             offsets->gl_stack_flags, sizeof(int), gl_size) ||
-        !glibc_private_field_fits(
-            offsets->gl_stack_used, 2 * sizeof(void *), gl_size) ||
-        !glibc_private_field_fits(
-            offsets->gl_stack_user, 2 * sizeof(void *), gl_size) ||
-        !glibc_private_field_fits(
-            offsets->gl_stack_cache, 2 * sizeof(void *), gl_size)) {
+        (g_glibc_split_pthread
+         ? !glibc_private_field_fits(
+               offsets->gl_tls_static_size, sizeof(size_t), gl_size) ||
+           !glibc_private_field_fits(
+               offsets->gl_tls_static_align, sizeof(size_t), gl_size) ||
+           !glibc_private_field_fits(
+               offsets->gl_rtld_lock_recursive, sizeof(void *),
+               gl_size) ||
+           !glibc_private_field_fits(
+               offsets->gl_rtld_unlock_recursive, sizeof(void *),
+               gl_size) ||
+           !glibc_private_field_fits(
+               offsets->gl_make_stack_executable, sizeof(void *), gl_size)
+         : !glibc_private_field_fits(
+               offsets->glro_tls_static_size,
+               2 * sizeof(size_t), glro_size) ||
+           !glibc_private_field_fits(
+               offsets->gl_stack_used, 2 * sizeof(void *), gl_size) ||
+           !glibc_private_field_fits(
+               offsets->gl_stack_user, 2 * sizeof(void *), gl_size) ||
+           !glibc_private_field_fits(
+               offsets->gl_stack_cache, 2 * sizeof(void *), gl_size))) {
         ldr_dbg("[loader] glibc private rtld field exceeds identity\n");
+        return NULL;
+    }
+    if (g_glibc_split_pthread &&
+        !glibc_split_tls_geometry_valid(&view, &identity, offsets)) {
+        ldr_dbg("[loader] target rtld TLS geometry accessor disagrees\n");
         return NULL;
     }
     if (!dlfrz_glibc_glro_reloc_profile_matches(
@@ -6244,6 +6467,8 @@ static const struct stub_sym g_stubs[] = {
     { "_dl_deallocate_tls",      (void *)stub_dl_deallocate_tls     },
     { "_dl_rtld_di_serinfo",     (void *)stub_dl_rtld_di_serinfo    },
     { "_dl_debug_state",         (void *)dlfreeze_dl_debug_state    },
+    { "_dl_make_stack_executable",
+                                  (void *)glro_dl_make_stack_executable},
     { "__nptl_change_stack_perm",(void *)stub_nptl_change_stack_perm},
     /* Enterprise backports import these from rtld by name; later upstream
      * releases reach the same services through _rtld_global_ro. */
@@ -6290,6 +6515,10 @@ static int lookup_fake_object_region(const char *name, const void **address_out,
     } else if (strcmp(name, "_r_debug") == 0) {
         address = &g_public_r_debug;
         size = sizeof(g_public_r_debug);
+    } else if (g_glibc_split_pthread &&
+               strcmp(name, "_dl_starting_up") == 0) {
+        address = &g_fake_dl_starting_up;
+        size = sizeof(g_fake_dl_starting_up);
     } else if (strcmp(name, "__stack_chk_guard") == 0) {
         address = &g_fake_stack_chk_guard;
         size = sizeof(g_fake_stack_chk_guard);
@@ -6619,6 +6848,10 @@ struct loaded_obj {
     size_t            runtime_reservation_size;
     void             *runtime_phdr_mapping;
     size_t            runtime_phdr_mapping_size;
+    /* Whole file, kept only while a late libpthread is being admitted. */
+    void             *runtime_file_image;
+    size_t            runtime_file_image_size;
+    uint8_t           late_libpthread_admitted;
     void             *runtime_name_mapping;
     size_t            runtime_name_mapping_size;
     void             *runtime_version_mapping;
@@ -14293,7 +14526,8 @@ static int allocate_runtime_tls_block(const struct loaded_obj *obj,
 static int glibc_dtv_uses_to_free(void)
 {
     /* Direct mode admits only the modern two-pointer DTV generation. */
-    return g_glibc_minor >= 34 && g_glibc_minor <= 44;
+    return g_glibc_split_pthread ||
+           (g_glibc_minor >= 34 && g_glibc_minor <= 44);
 }
 
 static uintptr_t glibc_static_tls_marker(void)
@@ -24914,6 +25148,66 @@ static int initialize_target_musl_default_stack_helpers(
     return 0;
 }
 
+static int object_is_target_libpthread(const struct loaded_obj *obj)
+{
+    return g_glibc_split_pthread && obj->admitted_soname &&
+           !(obj->flags & (LDR_FLAG_MAIN_EXE | LDR_FLAG_DATA)) &&
+           strcmp(obj->admitted_soname, "libpthread.so.0") == 0;
+}
+
+static const struct loaded_obj *visible_target_libpthread(
+    const struct loaded_obj *objs, int nobj)
+{
+    for (int i = 0; i < nobj; i++)
+        if (dl_object_is_visible(&objs[i]) &&
+            object_is_target_libpthread(&objs[i]))
+            return &objs[i];
+    return NULL;
+}
+
+/* The loader's public shims stand in for the runtime's own implementation.
+ * Before 2.34 that also lives outside libc: dlfcn in libdl, and cancellable
+ * duplicates of open, close and fcntl in libpthread. */
+static int loader_shim_replaces_owner(const struct loaded_obj *owner,
+                                      const struct loaded_obj *target_libc)
+{
+    if (!owner || !target_libc)
+        return 0;
+    return owner == target_libc || object_is_target_libpthread(owner) ||
+           (g_glibc_split_pthread && owner->admitted_soname &&
+            !(owner->flags & (LDR_FLAG_MAIN_EXE | LDR_FLAG_DATA)) &&
+            strcmp(owner->admitted_soname, "libdl.so.2") == 0);
+}
+
+/* Only 2.28 may pass no provider: a process without libpthread has a single
+ * thread, for which the loader's static dlerror state is exact. */
+static int bind_target_pthread_key_functions(
+    const struct loaded_obj *provider)
+{
+    if (!provider)
+        return g_glibc_split_pthread ? 0 : -1;
+    g_target_pthread_key_create =
+        (int (*)(pthread_key_t *, void (*)(void *)))required_libc_function(
+            provider, "pthread_key_create");
+    g_target_pthread_getspecific =
+        (void *(*)(pthread_key_t))required_libc_function(
+            provider, "pthread_getspecific");
+    g_target_pthread_setspecific =
+        (int (*)(pthread_key_t, const void *))required_libc_function(
+            provider, "pthread_setspecific");
+    return g_target_pthread_key_create && g_target_pthread_getspecific &&
+           g_target_pthread_setspecific ? 0 : -1;
+}
+
+/* 2.28's libpthread replaces the rtld lock callbacks with its own mutex
+ * functions on a lock this loader does not use.  Take them back, so that
+ * libc keeps excluding concurrent dlopen and dlclose. */
+static void target_object_initialized(const struct loaded_obj *obj)
+{
+    if (object_is_target_libpthread(obj))
+        install_glibc_rtld_lock_callbacks(g_glibc_off);
+}
+
 static int initialize_target_libc_helpers(struct loaded_obj *objs, int nobj)
 {
     const struct loaded_obj *libc_obj;
@@ -24936,15 +25230,10 @@ static int initialize_target_libc_helpers(struct loaded_obj *objs, int nobj)
      * the same API from its structurally selected libc object.  Binding that
      * exact object keeps executable/preload interposers out of loader state,
      * matching the native dynamic linker's private bookkeeping boundary. */
-    g_target_pthread_key_create =
-        (int (*)(pthread_key_t *, void (*)(void *)))required_libc_function(
-            libc_obj, "pthread_key_create");
-    g_target_pthread_getspecific =
-        (void *(*)(pthread_key_t))required_libc_function(
-            libc_obj, "pthread_getspecific");
-    g_target_pthread_setspecific =
-        (int (*)(pthread_key_t, const void *))required_libc_function(
-            libc_obj, "pthread_setspecific");
+    if (bind_target_pthread_key_functions(
+            g_glibc_split_pthread
+                ? visible_target_libpthread(objs, nobj) : libc_obj) < 0)
+        return -1;
     if (g_is_musl_runtime) {
         g_target_pthread_atfork =
             (int (*)(void (*)(void), void (*)(void),
@@ -24957,9 +25246,6 @@ static int initialize_target_libc_helpers(struct loaded_obj *objs, int nobj)
                 libc_obj, "__register_atfork");
     }
     if (!g_real_errno_location || !g_target_cxa_atexit ||
-        !g_target_pthread_key_create ||
-        !g_target_pthread_getspecific ||
-        !g_target_pthread_setspecific ||
         (g_is_musl_runtime ? !g_target_pthread_atfork :
                              !g_target_register_atfork))
         return -1;
@@ -25943,7 +26229,9 @@ static int glibc_thread_db_field_read(
 
 static int glibc_thread_contract_object(const struct loaded_obj *obj)
 {
-    if (!obj || !dl_object_is_visible(obj) ||
+    /* A separate libpthread may still be dormant.  Its private layout has to
+     * agree before anything can activate it. */
+    if (!obj || (!dl_object_is_visible(obj) && !g_glibc_split_pthread) ||
         (obj->flags & (LDR_FLAG_MAIN_EXE | LDR_FLAG_DATA)))
         return 0;
     return obj->admitted_soname &&
@@ -25994,6 +26282,7 @@ static int glibc_thread_contract_from_object(
     uintptr_t dtv_array_address;
     struct exact_elf_object_lookup lookups[GLIBC_THREAD_LOOKUP_COUNT];
     int states[GLIBC_THREAD_LOOKUP_COUNT];
+    int descriptors;
     int present = 0;
 
     /* Assign only the two request inputs.  The batch routine initializes its
@@ -26059,15 +26348,22 @@ static int glibc_thread_contract_from_object(
     states[GLIBC_THREAD_LOOKUP_STACK_USER] = glibc_thread_db_field_read(
         &lookups[GLIBC_THREAD_LOOKUP_STACK_USER],
         2 * sizeof(uintptr_t) * CHAR_BIT, &stack_user);
-    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
-        if (states[i] < 0)
+    /* 2.28's libpthread keeps both stack lists to itself. */
+    descriptors = g_glibc_split_pthread
+        ? GLIBC_THREAD_LOOKUP_STACK_USED : GLIBC_THREAD_LOOKUP_COUNT;
+    for (int i = 0; i < GLIBC_THREAD_LOOKUP_COUNT; i++) {
+        if (states[i] < 0 || (i >= descriptors && states[i] != 0))
             return -1;
         present += states[i] != 0;
     }
     if (present == 0)
         return 0;
-    if (present != (int)(sizeof(states) / sizeof(states[0])))
+    if (present != descriptors)
         return -1;
+    if (g_glibc_split_pthread) {
+        memset(&stack_used, 0, sizeof(stack_used));
+        memset(&stack_user, 0, sizeof(stack_user));
+    }
 
     memcpy(&pthread_size, (const void *)(uintptr_t)size_address,
            sizeof(pthread_size));
@@ -26089,7 +26385,8 @@ static int glibc_thread_contract_from_object(
         (stack_user.offset & (_Alignof(uintptr_t) - 1)) != 0 ||
         stack_used.offset > UINT32_MAX - 2 * sizeof(uintptr_t) ||
         stack_user.offset > UINT32_MAX - 2 * sizeof(uintptr_t) ||
-        stack_used.offset == stack_user.offset)
+        (!g_glibc_split_pthread &&
+         stack_used.offset == stack_user.offset))
         return -1;
 
 #if defined(__x86_64__)
@@ -27415,6 +27712,7 @@ static int initialize_glibc_aarch64_private_contract(
     struct loaded_obj *objs, int nobj, size_t pthread_size)
 {
     const struct loaded_obj *libc_obj = NULL;
+    const struct loaded_obj *getattr_obj;
     size_t decoded_size;
     size_t stackblock_size_off;
     size_t getattr_stackblock_size_off;
@@ -27448,8 +27746,17 @@ static int initialize_glibc_aarch64_private_contract(
             ldr_dbg("[loader] target AArch64 pthread size witnesses disagree\n");
         return -1;
     }
-    if (!glibc_aarch64_getattr_stack_size_contract(
-            libc_obj, pthread_size, &getattr_stackblock_size_off)) {
+    getattr_obj = libc_obj;
+    if (g_glibc_split_pthread) {
+        getattr_obj = NULL;
+        for (int i = 0; i < nobj && !getattr_obj; i++)
+            if (object_is_target_libpthread(&objs[i]))
+                getattr_obj = &objs[i];
+    }
+    if (!getattr_obj) {
+        getattr_stackblock_size_off = stackblock_size_off;
+    } else if (!glibc_aarch64_getattr_stack_size_contract(
+            getattr_obj, pthread_size, &getattr_stackblock_size_off)) {
         if (g_debug)
             ldr_dbg("[loader] target AArch64 getattr stack contract failed\n");
         return -1;
@@ -27589,11 +27896,14 @@ static int glibc_x86_tcb_contract(const struct loaded_obj *libc_obj)
     /* A target stack-protected libc body independently proves both sides of
      * the stack-canary protocol. */
     if (!glibc_target_function_view(
-            libc_obj, "__libc_early_init", 64, 512, &code, &length) ||
+            libc_obj, g_glibc_split_pthread ? "__libc_dlopen_mode"
+                                            : "__libc_early_init",
+            64, 512, &code, &length) ||
         !glibc_x86_unique_fs_absolute_disp(
             code, length, 0x8b, 1, &stack_load_offset) ||
         !glibc_x86_unique_fs_absolute_disp(
-            code, length, 0x2b, 1, &stack_check_offset) ||
+            code, length, g_glibc_split_pthread ? 0x33 : 0x2b, 1,
+            &stack_check_offset) ||
         stack_load_offset != stack_check_offset)
         return 0;
 
@@ -28862,6 +29172,11 @@ static int glibc_x86_got_word_operation(
             target_vaddr != got_vaddr)
             continue;
         p = got_position + got_load.length;
+        /* movl $imm,disp(%rip) may be scheduled in between: it writes no
+         * register, so the loaded pointer survives it. */
+        if (p < length && length - p >= 10 && code[p] == UINT8_C(0xc7) &&
+            code[p + 1] == UINT8_C(0x05))
+            p += 10;
         if (p >= length)
             continue;
         opcode_position = p;
@@ -29972,18 +30287,23 @@ static int glibc_x86_fpu_control_contract(
      * DT_INIT_ARRAY entries.  Decode every target entry and require exactly
      * one comparison against GLRO's fpu-control word. */
     unsigned int matches = 0;
-    for (size_t i = 0; i < libc_obj->init_array_sz; i++) {
+    size_t entries = g_glibc_split_pthread ? 1 : libc_obj->init_array_sz;
+    for (size_t i = 0; i < entries; i++) {
         uintptr_t raw;
         uint64_t vaddr;
         void *code;
         void *file_code;
-        size_t available = 128;
+        size_t available = g_glibc_split_pthread ? 384 : 128;
         size_t control_position;
         size_t glro_position;
         unsigned int control_register;
         unsigned int glro_register;
 
-        memcpy(&raw, &libc_obj->init_array[i], sizeof(raw));
+        /* 2.28 still names it _init and enters it through DT_INIT. */
+        if (g_glibc_split_pthread)
+            raw = (uintptr_t)libc_obj->init_func;
+        else
+            memcpy(&raw, &libc_obj->init_array[i], sizeof(raw));
         if (raw >= libc_obj->base) {
             uint64_t candidate = raw - libc_obj->base;
 
@@ -30188,6 +30508,96 @@ static void *kernel_vdso_function(const char *name)
         (size_t)symbol.st_size > image_size - symbol_offset)
         return NULL;
     return (void *)(uintptr_t)(image + symbol_offset);
+}
+
+#if defined(__x86_64__)
+/* call *offset(%reg) */
+static int glibc_x86_calls_member(const uint8_t *code, size_t length,
+                                  size_t expected_offset)
+{
+    for (size_t i = 0; i + 6 <= length; i++)
+        if (code[i] == 0xff && (code[i + 1] & 0xf8) == 0x90 &&
+            (code[i + 1] & 7) != 4 &&
+            read_u32_le(code + i + 2) == expected_offset)
+            return 1;
+    return 0;
+}
+#endif
+
+static int glibc_split_lock_callback_witness(
+    const struct loaded_obj *libc_obj, int offset)
+{
+#if defined(__x86_64__)
+    const uint8_t *code;
+    size_t length;
+    uint64_t got_vaddr;
+
+    return offset >= 0 &&
+           glibc_target_rtld_got_slot(
+               libc_obj, "_rtld_global", &got_vaddr) &&
+           glibc_target_function_view(
+               libc_obj, "__cxa_thread_atexit_impl", 32, 512, &code,
+               &length) &&
+           glibc_x86_calls_member(code, length, (size_t)offset);
+#else
+    return offset >= 0 &&
+           glibc_target_rtld_field_access(
+               libc_obj, "__cxa_thread_atexit_impl", 32, 512,
+               "_rtld_global", (size_t)offset, sizeof(void *));
+#endif
+}
+
+/* The RHEL 8 family's counterpart of glibc_private_rtld_contract().  Its
+ * static TLS geometry was already proved from ld.so, and libpthread is the
+ * only consumer of the stack flags. */
+static int glibc_split_private_rtld_contract(
+    const struct loaded_obj *libc_obj, struct loaded_obj *objs, int nobj)
+{
+    const struct glibc_ver_offsets *o = g_glibc_off;
+#if defined(__x86_64__)
+    uint16_t target_fpu_control;
+#endif
+
+    if (!glibc_target_rtld_field_access(
+            libc_obj, "__getpagesize", 8, 128,
+            "_rtld_global_ro", GLRO_DL_PAGESIZE_OFF, sizeof(size_t)) ||
+        !glibc_target_rtld_field_access(
+            libc_obj, "__getauxval", 16, 256,
+            "_rtld_global_ro", GLRO_DL_AUXV_OFF, sizeof(void *)) ||
+        !glibc_target_rtld_field_access(
+            libc_obj, "__profile_frequency", 8, 128,
+            "_rtld_global_ro", GLRO_DL_CLKTCK_OFF, sizeof(int)) ||
+        !glibc_target_rtld_field_access(
+            libc_obj, "__libc_start_main", 64, 1024,
+            "_rtld_global", 0, sizeof(void *))) {
+        ldr_dbg("[loader] glibc 2.28 scalar rtld witness failed\n");
+        return 0;
+    }
+    if (!glibc_split_lock_callback_witness(
+            libc_obj, o->gl_rtld_lock_recursive) ||
+        !glibc_split_lock_callback_witness(
+            libc_obj, o->gl_rtld_unlock_recursive)) {
+        ldr_dbg("[loader] glibc 2.28 rtld lock witness failed\n");
+        return 0;
+    }
+#if defined(__x86_64__)
+    if (!glibc_x86_fpu_control_contract(libc_obj, &target_fpu_control)) {
+        ldr_dbg("[loader] glibc 2.28 FPU control witness failed\n");
+        return 0;
+    }
+#endif
+    for (int i = 0; i < nobj; i++) {
+        if (object_is_target_libpthread(&objs[i]) &&
+            !glibc_target_pthread_rtld_field(
+                &objs[i], (size_t)o->gl_stack_flags, sizeof(int))) {
+            ldr_dbg("[loader] glibc 2.28 stack flags witness failed\n");
+            return 0;
+        }
+    }
+#if defined(__x86_64__)
+    g_glibc_target_fpu_control = target_fpu_control;
+#endif
+    return 1;
 }
 
 /* Admit every non-callback word which the direct runtime writes into the
@@ -30629,7 +31039,7 @@ static int glibc_aarch64_map_source_load(uint32_t instruction)
 
 static int glibc_aarch64_fallback_rejoins(
     const struct loaded_obj *libc_obj, const uint8_t *code, size_t length,
-    size_t helper_call, size_t add_position)
+    size_t helper_call, size_t add_position, int map_in_x0)
 {
     unsigned int selectors = 0;
     unsigned int rejoins = 0;
@@ -30641,6 +31051,10 @@ static int glibc_aarch64_fallback_rejoins(
         uint32_t move = read_u32_le(code + i + sizeof(uint32_t));
         uint32_t branch = read_u32_le(code + i + 2 * sizeof(uint32_t));
 
+        if (map_in_x0) {
+            branch = move;
+            move = UINT32_C(0xaa0003e1);
+        }
         if (!aarch64_direct_call_target(code, length, i, &target) ||
             move != UINT32_C(0xaa0003e1) ||
             (branch & UINT32_C(0xff00001f)) != UINT32_C(0xb4000000) ||
@@ -30814,6 +31228,7 @@ static int decode_glibc_aarch64_tls_dtor_adjust(
         unsigned int constants = 0;
         unsigned int adds = 0;
         unsigned int map_loads = 0;
+        int map_in_x0 = 0;
         int invalid = 0;
 
         if (!aarch64_direct_call_target(code, length, call, &helper) ||
@@ -30827,7 +31242,24 @@ static int decode_glibc_aarch64_tls_dtor_adjust(
             size_t candidate_offset;
             uint32_t writes;
 
-            if (glibc_aarch64_add_x1_offset(
+            /* GCC 8 keeps the map in x0, where _dl_find_dso_for_object left
+             * it, until the constant replaces it:
+             *     ldr x0,[Xn,#..]; add x1,x0,#offset; mov x0,#1 */
+            if (expected_delta > 0 && !adds && !constants &&
+                glibc_aarch64_map_source_load(instruction | 1U) &&
+                (instruction & 1U) == 0) {
+                map_in_x0 = 1;
+                continue;
+            }
+            if (map_in_x0 && !constants &&
+                (instruction & UINT32_C(0xffc003ff)) ==
+                    UINT32_C(0x91000001)) {
+                offset = (instruction >> 10) & UINT32_C(0xfff);
+                add_position = i;
+                adds++;
+                continue;
+            }
+            if (!map_in_x0 && glibc_aarch64_add_x1_offset(
                     instruction, &candidate_offset)) {
                 offset = candidate_offset;
                 add_position = i;
@@ -30861,7 +31293,7 @@ static int decode_glibc_aarch64_tls_dtor_adjust(
             continue;
         if (expected_delta > 0) {
             if (!glibc_aarch64_fallback_rejoins(
-                    libc_obj, code, length, call, add_position))
+                    libc_obj, code, length, call, add_position, map_in_x0))
                 continue;
         } else if (!glibc_aarch64_has_dtor_loop_after(
                        code, length, call)) {
@@ -31012,6 +31444,45 @@ static int glibc_x86_rseq_contract(const struct loaded_obj *libc_obj,
 }
 #endif
 
+/* 2.28's libc carries no thread_db descriptors, and a single-threaded
+ * program does not load the libpthread which does.  The admitted rtld
+ * layout, release and libc witnesses select these values; every libpthread
+ * which is or becomes part of the process has to publish the same ones. */
+static const struct glibc_thread_contract glibc_split_thread_contract = {
+#if defined(__aarch64__)
+    .pthread_size = 1792,
+    .tid_off = 0xd0,
+    .list_off = 0xc0,
+    .tcb_dtv_off = 0,
+    .link_map_tls_modid_off = 1152,
+#else
+    .pthread_size = 2304,
+    .tid_off = 0x2d0,
+    .list_off = 0x2c0,
+    .tcb_dtv_off = sizeof(uintptr_t),
+    .link_map_tls_modid_off = 1112,
+#endif
+    .dtv_words = 2,
+};
+
+/* Check a libpthread which was not part of the startup object graph. */
+static int glibc_late_libpthread_admitted(const struct loaded_obj *obj)
+{
+    struct glibc_thread_contract candidate;
+
+    if (!object_is_target_libpthread(obj))
+        return 1;
+    /* A libpthread from disk was checked while its file image was mapped. */
+    if (!obj->elf)
+        return obj->late_libpthread_admitted;
+    ldr_memset(&candidate, 0, sizeof(candidate));
+    return glibc_thread_contract_from_object(obj, &candidate) == 1 &&
+           glibc_thread_contract_equal(
+               &glibc_split_thread_contract, &candidate) &&
+           glibc_target_pthread_rtld_field(
+               obj, (size_t)g_glibc_off->gl_stack_flags, sizeof(int));
+}
+
 static int initialize_glibc_thread_contract(struct loaded_obj *objs, int nobj)
 {
     struct glibc_thread_contract selected = {0};
@@ -31036,7 +31507,8 @@ static int initialize_glibc_thread_contract(struct loaded_obj *objs, int nobj)
             continue;
         ldr_memset(&candidate, 0, sizeof(candidate));
         status = glibc_thread_contract_from_object(&objs[i], &candidate);
-        if (status < 0)
+        if (status < 0 ||
+            (status == 0 && object_is_target_libpthread(&objs[i])))
             return -1;
         if (status == 0)
             continue;
@@ -31046,7 +31518,15 @@ static int initialize_glibc_thread_contract(struct loaded_obj *objs, int nobj)
         found = 1;
     }
 
-    /* Every glibc release admitted to direct mode publishes these exact
+    if (g_glibc_split_pthread) {
+        if (found && !glibc_thread_contract_equal(
+                &selected, &glibc_split_thread_contract))
+            return -1;
+        selected = glibc_split_thread_contract;
+        found = 1;
+    }
+
+    /* Every later glibc release admitted to direct mode publishes these exact
      * GLIBC_PRIVATE thread_db descriptors from the always-loaded libc.
      * Interpreter layout profiles describe rtld only and are never an NPTL
      * fallback. */
@@ -31066,7 +31546,9 @@ static int initialize_glibc_thread_contract(struct loaded_obj *objs, int nobj)
             ldr_dbg("[loader] target libc selection failed thread contract\n");
         return -1;
     }
-    if (!glibc_private_rtld_contract(libc_obj, &selected)) {
+    if (g_glibc_split_pthread
+            ? !glibc_split_private_rtld_contract(libc_obj, objs, nobj)
+            : !glibc_private_rtld_contract(libc_obj, &selected)) {
         if (g_debug)
             ldr_dbg("[loader] target libc private rtld witnesses failed\n");
         return -1;
@@ -31101,6 +31583,9 @@ static int initialize_glibc_thread_contract(struct loaded_obj *objs, int nobj)
         return -1;
     }
     if (selected.pthread_size > g_page_size ||
+        (g_glibc_split_pthread &&
+         tls_dtor_offset !=
+             selected.link_map_tls_modid_off + sizeof(size_t)) ||
         selected.dtv_words != 2 ||
         selected.tid_off > selected.pthread_size ||
         sizeof(int32_t) > selected.pthread_size - selected.tid_off ||
@@ -31347,6 +31832,8 @@ static int build_special_table(void)
     SPEC_INSERT("__libc_stack_end", &g_fake_libc_stack_end);
     SPEC_INSERT("__libc_enable_secure", &g_fake_libc_enable_secure);
     SPEC_INSERT("_dl_argv", &g_fake_dl_argv);
+    if (g_glibc_split_pthread)
+        SPEC_INSERT("_dl_starting_up", &g_fake_dl_starting_up);
     SPEC_INSERT("__stack_chk_guard", &g_fake_stack_chk_guard);
     SPEC_INSERT("__pointer_chk_guard", &g_fake_pointer_chk_guard);
 #if defined(__x86_64__)
@@ -31422,6 +31909,8 @@ relocation_special_provider(const char *name)
         strcmp(name, "_dl_deallocate_tls") == 0 ||
         strcmp(name, "_dl_rtld_di_serinfo") == 0 ||
         strcmp(name, "__nptl_change_stack_perm") == 0 ||
+        strcmp(name, "_dl_make_stack_executable") == 0 ||
+        strcmp(name, "_dl_starting_up") == 0 ||
         strcmp(name, "__rtld_libc_freeres") == 0 ||
         strcmp(name, "__dl_find_object_internal") == 0 ||
         strcmp(name, "_dl_readonly_area") == 0 ||
@@ -31861,7 +32350,7 @@ static uint64_t lookup_fake_object_query(
         "_rtld_global", "_rtld_global_ro", "__libc_stack_end",
         "__libc_enable_secure", "_dl_argv", "_r_debug",
         "__stack_chk_guard", "__pointer_chk_guard", "__rseq_offset",
-        "__rseq_size", "__rseq_flags"
+        "__rseq_size", "__rseq_flags", "_dl_starting_up"
     };
 
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -32029,8 +32518,8 @@ static uint64_t lookup_relocation_special_query(
         const struct loaded_obj *target_libc =
             vfs_target_libc(objs, nobj);
 
-        if (!target_libc || !definition ||
-            definition_owner != target_libc)
+        if (!definition ||
+            !loader_shim_replaces_owner(definition_owner, target_libc))
             return 0;
     } else if (definition &&
                !(provider == SPECIAL_PROVIDER_RUNTIME_LOADER &&
@@ -32101,7 +32590,7 @@ static uint64_t lookup_api_special(const char *name, const char *version,
 
         target_libc = vfs_target_libc(g_all_objs, g_nobj);
         if (provider == SPECIAL_PROVIDER_SCOPE)
-            return target_libc && definition_owner == target_libc
+            return loader_shim_replaces_owner(definition_owner, target_libc)
                 ? address : 0;
         if (provider == SPECIAL_PROVIDER_RUNTIME_LOADER &&
             g_is_musl_runtime && target_libc &&
@@ -36534,6 +37023,13 @@ static int parse_dynamic(struct loaded_obj *obj,
         obj->dynstr = (const char *)pointer;
         obj->dynstr_size = (size_t)strsz;
     }
+    if ((dynamic_flags_1 & DLFRZ_DF_1_INITFIRST) != 0 &&
+        (!g_glibc_split_pthread ||
+         !dlfrz_dynamic_initfirst_is_supported(
+             dynamic_flags_1,
+             have_soname && obj->dynstr && soname_offset < obj->dynstr_size
+                 ? obj->dynstr + soname_offset : NULL)))
+        return -1;
 
     /* Admit every relocation byte range before deriving any policy from its
      * records.  Writable and overlapping tables are published through one
@@ -40917,10 +41413,11 @@ static int initialize_target_x86_cpu_features(int handoff_fd)
         g_glibc_x86_cpu_contract.cache_info_offset !=
             g_glibc_x86_cpu_contract.published_prefix_size ||
         g_glibc_x86_cpu_contract.cache_info_word_count !=
-            DLFRZ_GLIBC_X86_CPU_CACHE_INFO_WORDS ||
+            (g_glibc_split_pthread
+                 ? 0U : DLFRZ_GLIBC_X86_CPU_CACHE_INFO_WORDS) ||
         g_glibc_x86_cpu_contract.cache_info_offset >
             g_glibc_x86_cpu_contract.layout.object_size ||
-        DLFRZ_GLIBC_X86_CPU_CACHE_INFO_WORDS * sizeof(uint64_t) >
+        g_glibc_x86_cpu_contract.cache_info_word_count * sizeof(uint64_t) >
             (size_t)g_glibc_x86_cpu_contract.layout.object_size -
                 (size_t)g_glibc_x86_cpu_contract.cache_info_offset ||
         target_x86_glro_ranges_overlap(
@@ -41026,10 +41523,14 @@ static int initialize_target_x86_cpu_features(int handoff_fd)
         result.kind > g_glibc_x86_cpu_contract.generic_kind ||
         result.reserved != 0)
         goto validate_parent;
-    ldr_memcpy(&target_isa_1,
-               result.cpu +
-                   (size_t)g_glibc_x86_cpu_contract.layout.isa_1,
-               sizeof(target_isa_1));
+    /* 2.28 predates the ISA level word and never consults it. */
+    if (g_glibc_x86_cpu_contract.layout.isa_1 < 0)
+        target_isa_1 = x86_host_isa_1();
+    else
+        ldr_memcpy(&target_isa_1,
+                   result.cpu +
+                       (size_t)g_glibc_x86_cpu_contract.layout.isa_1,
+                   sizeof(target_isa_1));
     /* GNU x86 ISA levels are cumulative BASELINE,V2,V3,V4 bits. */
     if (target_isa_1 == 0 || target_isa_1 > UINT32_C(0x0f) ||
         (target_isa_1 & (target_isa_1 + UINT32_C(1))) != 0)
@@ -41406,7 +41907,12 @@ static int runtime_thread_services_ensure(void)
     if (!g_is_musl_runtime &&
         (!glibc_dtv_uses_to_free() || !g_target_free || !g_target_malloc))
         return -1;
-    if (!g_dlerror_key_ready) {
+    if (g_glibc_split_pthread && !g_target_pthread_key_create &&
+        bind_target_pthread_key_functions(
+            visible_target_libpthread(g_all_objs, g_nobj)) < 0)
+        return -1;
+    if (!g_dlerror_key_ready &&
+        (!g_glibc_split_pthread || g_target_pthread_key_create)) {
         if (!g_target_pthread_key_create ||
             !g_target_pthread_getspecific ||
             !g_target_pthread_setspecific ||
@@ -43443,10 +43949,11 @@ static const struct dl_gnu_hwcaps_subdir dl_gnu_hwcaps_subdirs[] = {
 static size_t dl_gnu_hwcaps_subdir_count(void)
 {
 #if defined(__x86_64__)
-    /* Built-in glibc-hwcaps directory names were introduced in glibc 2.33.
+    /* Built-in glibc-hwcaps directory names were introduced in glibc 2.33,
+     * and backported unchanged to the RHEL 8 family's 2.28.
      * Every admitted later x86 target uses this fixed descending order.
      * Nonempty tunable and legacy-mask overrides are rejected at handoff. */
-    if (g_glibc_minor >= 33)
+    if (g_glibc_minor >= 33 || g_glibc_split_pthread)
         return sizeof(dl_gnu_hwcaps_subdirs) /
                sizeof(dl_gnu_hwcaps_subdirs[0]);
 #endif
@@ -45670,6 +46177,14 @@ static void dl_transaction_discard_tls_publication(void)
     memset(plan, 0, sizeof(*plan));
 }
 
+static void dl_release_file_image(struct loaded_obj *obj)
+{
+    if (obj->runtime_file_image)
+        munmap(obj->runtime_file_image, obj->runtime_file_image_size);
+    obj->runtime_file_image = NULL;
+    obj->runtime_file_image_size = 0;
+}
+
 static void dl_release_runtime_mapping(struct loaded_obj *obj)
 {
     /* Revoke direct-dereference proofs before their backing reservation can
@@ -45704,6 +46219,8 @@ static void dl_release_runtime_mapping(struct loaded_obj *obj)
         obj->runtime_phdr_mapping_size)
         munmap(obj->runtime_phdr_mapping,
                obj->runtime_phdr_mapping_size);
+    if (obj)
+        dl_release_file_image(obj);
     if (obj && obj->runtime_name_mapping &&
         obj->runtime_name_mapping_size)
         munmap(obj->runtime_name_mapping, obj->runtime_name_mapping_size);
@@ -46196,6 +46713,19 @@ static int dl_run_scope_initializers(struct loaded_obj *root)
     if (dl_scope_init_order((uint16_t)root_index, members, state, order,
                             &order_count) < 0)
         return -1;
+    /* DF_1_INITFIRST, which only libpthread uses. */
+    for (uint16_t i = 1; i < order_count; i++) {
+        uint16_t index = order[i];
+
+        if (!object_is_target_libpthread(&g_all_objs[index]))
+            continue;
+        for (uint16_t j = 0; j <= i; j++) {
+            uint16_t displaced = order[j];
+
+            order[j] = index;
+            index = displaced;
+        }
+    }
 
     for (uint16_t i = 0; i < order_count; i++) {
         struct loaded_obj *obj = &g_all_objs[order[i]];
@@ -46212,6 +46742,7 @@ static int dl_run_scope_initializers(struct loaded_obj *root)
             ((init_fn_t)obj->init_func)(g_argc, g_argv, g_envp);
         for (size_t j = 0; j < obj->init_array_sz; j++)
             ((init_fn_t)obj->init_array[j])(g_argc, g_argv, g_envp);
+        target_object_initialized(obj);
         runtime_loader_callback_end(callback_scope);
     }
     return 0;
@@ -47355,8 +47886,6 @@ static struct loaded_obj *load_elf_from_file_fd(
         dl_set_error(path, ": cannot protect program-header copy");
         return NULL;
     }
-    close(fd);
-
     /* Set up loaded_obj entry */
     struct loaded_obj *obj = &g_all_objs[idx];
     memset(obj, 0, sizeof(*obj));
@@ -47377,6 +47906,16 @@ static struct loaded_obj *load_elf_from_file_fd(
     obj->map_end = base + hi;
     obj->runtime_reservation = reservation;
     obj->runtime_reservation_size = (size_t)reservation_len;
+    if (g_glibc_split_pthread && final_identity.st_size > 0) {
+        void *image = mmap(NULL, (size_t)final_identity.st_size, PROT_READ,
+                           MAP_PRIVATE, fd, 0);
+
+        if (image != MAP_FAILED) {
+            obj->runtime_file_image = image;
+            obj->runtime_file_image_size = (size_t)final_identity.st_size;
+        }
+    }
+    close(fd);
     if (phdr_is_mapped) {
         if (phdr_vaddr > UINTPTR_MAX - base) {
             release_runtime_dso_headers(phdr_buf, phdr_size);
@@ -47440,6 +47979,18 @@ static struct loaded_obj *load_elf_from_file_fd(
         dl_set_error(path, ": malformed dynamic metadata");
         dl_release_runtime_mapping(obj);
         return NULL;
+    }
+    /* thread_db descriptors are named only by the unmapped .symtab. */
+    if (obj->runtime_file_image) {
+        if (object_is_target_libpthread(obj)) {
+            obj->elf = obj->runtime_file_image;
+            obj->elf_size = obj->runtime_file_image_size;
+            obj->late_libpthread_admitted =
+                (uint8_t)glibc_late_libpthread_admitted(obj);
+            obj->elf = NULL;
+            obj->elf_size = 0;
+        }
+        dl_release_file_image(obj);
     }
     if (dl_lazy_dynamic_flags_admitted(obj, path) < 0) {
         dl_release_runtime_mapping(obj);
@@ -48017,6 +48568,14 @@ static void *my_dlopen_for_caller(const char *path, int flags,
 finish:
     if (ret && dl_transaction_discover_dependencies() < 0)
         ret = NULL;
+    for (int i = 0; ret && g_glibc_split_pthread && i < g_nobj; i++) {
+        if (!g_all_objs[i].init_started &&
+            !glibc_late_libpthread_admitted(&g_all_objs[i])) {
+            dl_set_error(path, ": libpthread does not match the frozen "
+                               "runtime");
+            ret = NULL;
+        }
+    }
     if (ret && !pathful &&
         dl_record_loaded_bare_name(ret, path, g_nobj) < 0) {
         dl_set_error(path, ": cannot record loaded-name identity");
@@ -49122,13 +49681,11 @@ static const Elf64_Sym *dladdr_virtual_symbol(
  * target-libc address would make interior loader implementation details look
  * like public ELF symbols and could select the wrong alias when several
  * public names share one shim. */
-static int dladdr_loader_override_match(
-    const struct stub_sym *table, uintptr_t address, Dl_info *info,
+static int dladdr_loader_override_match_in(
+    const struct loaded_obj *target_libc, const struct stub_sym *table,
+    uintptr_t address, Dl_info *info,
     struct loaded_obj **object_out, const Elf64_Sym **symbol_out)
 {
-    const struct loaded_obj *target_libc =
-        vfs_target_libc(g_all_objs, g_nobj);
-
     if (!table || !target_libc)
         return 0;
     for (const struct stub_sym *candidate = table;
@@ -49195,6 +49752,28 @@ static int dladdr_loader_override_match(
         if (symbol_out)
             *symbol_out = virtual_symbol;
         return 1;
+    }
+    return 0;
+}
+
+static int dladdr_loader_override_match(
+    const struct stub_sym *table, uintptr_t address, Dl_info *info,
+    struct loaded_obj **object_out, const Elf64_Sym **symbol_out)
+{
+    const struct loaded_obj *target_libc =
+        vfs_target_libc(g_all_objs, g_nobj);
+
+    if (dladdr_loader_override_match_in(target_libc, table, address, info,
+                                        object_out, symbol_out))
+        return 1;
+    for (int i = 0; g_glibc_split_pthread && i < g_nobj; i++) {
+        const struct loaded_obj *owner = &g_all_objs[i];
+
+        if (owner != target_libc && dl_object_is_visible(owner) &&
+            loader_shim_replaces_owner(owner, target_libc) &&
+            dladdr_loader_override_match_in(owner, table, address, info,
+                                            object_out, symbol_out))
+            return 1;
     }
     return 0;
 }
@@ -49343,6 +49922,7 @@ static char *my_dlerror(void)
 {
     char *result = NULL;
     int missing_error = 0;
+    int entry_errno = loader_errno_value();
     struct dl_error_state *state;
     runtime_loader_lock_token lock_token =
         runtime_loader_lock_acquire();
@@ -49391,8 +49971,9 @@ static char *my_dlerror(void)
         state->missing_root = NULL;
     }
     runtime_loader_lock_release(lock_token);
+    /* 2.28's dlerror leaves errno alone while it formats the message. */
     if (missing_error)
-        set_loader_errno(ENOENT);
+        set_loader_errno(g_glibc_split_pthread ? entry_errno : ENOENT);
     return result;
 }
 
@@ -49512,10 +50093,8 @@ static void *glibc_hook_dlmopen(long lmid, const char *path, int mode,
     return my_dlmopen_serialized(lmid, path, mode, caller);
 }
 
-static void *glibc_hook_libc_dlopen(const char *path, int mode)
+static void *glibc_libc_dlopen_from(const char *path, int mode, void *caller)
 {
-    void *caller =
-        __builtin_extract_return_addr(__builtin_return_address(0));
     struct glibc_hook_error_snapshot error_snapshot;
     void *result = NULL;
     int public_mode;
@@ -49538,6 +50117,13 @@ static void *glibc_hook_libc_dlopen(const char *path, int mode)
     glibc_hook_restore_error(&error_snapshot);
     runtime_loader_lock_release(lock_token);
     return result;
+}
+
+static void *glibc_hook_libc_dlopen(const char *path, int mode)
+{
+    return glibc_libc_dlopen_from(
+        path, mode,
+        __builtin_extract_return_addr(__builtin_return_address(0)));
 }
 
 static void *glibc_hook_libc_dlsym(void *handle, const char *name)
@@ -49587,6 +50173,83 @@ static int glibc_hook_libc_dlclose(void *handle)
     glibc_hook_restore_error(&error_snapshot);
     runtime_loader_lock_release(lock_token);
     return result;
+}
+
+static void *glibc_split_dl_open(const char *name, int mode,
+                                 const void *caller, long ns, int argc,
+                                 char **argv, char **env)
+{
+    (void)ns; (void)argc; (void)argv; (void)env;
+    return glibc_libc_dlopen_from(name, mode, (void *)caller);
+}
+
+static void glibc_split_dl_close(void *map)
+{
+    (void)glibc_hook_libc_dlclose(map);
+}
+
+/* rtld answers with the defining map and symbol.  An absolute symbol needs
+ * no map, so publish each resolved address as one immutable record.  A record
+ * is never moved or freed: libc reads it after the lookup returned. */
+struct glibc_split_symbol_block {
+    struct glibc_split_symbol_block *next;
+    size_t used;
+    Elf64_Sym symbols[128];
+};
+static struct glibc_split_symbol_block g_glibc_split_first_symbols;
+
+static const Elf64_Sym *glibc_split_absolute_symbol(uint64_t address)
+{
+    struct glibc_split_symbol_block *block = &g_glibc_split_first_symbols;
+    Elf64_Sym *symbol;
+
+    for (;;) {
+        for (size_t i = 0; i < block->used; i++)
+            if (block->symbols[i].st_value == address)
+                return &block->symbols[i];
+        if (!block->next)
+            break;
+        block = block->next;
+    }
+    if (block->used ==
+            sizeof(block->symbols) / sizeof(block->symbols[0])) {
+        long mapping = arch_raw_syscall6(
+            SYS_mmap, 0, sizeof(*block), PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+        if (raw_syscall_failed(mapping))
+            return NULL;
+        block->next = (struct glibc_split_symbol_block *)mapping;
+        block = block->next;
+    }
+    symbol = &block->symbols[block->used++];
+    symbol->st_info = ELF64_ST_INFO(STB_GLOBAL, STT_FUNC);
+    symbol->st_shndx = SHN_ABS;
+    symbol->st_value = address;
+    return symbol;
+}
+
+static void *glibc_split_lookup_symbol(
+    const char *name, void *map, const Elf64_Sym **reference,
+    void **scope, const void *version, int type_class, int flags,
+    void *skip_map)
+{
+    runtime_loader_lock_token lock_token;
+    void *address;
+
+    (void)scope; (void)type_class; (void)flags; (void)skip_map;
+    lock_token = runtime_loader_lock_acquire();
+    if (map == (void *)g_fake_link_map)
+        address = kernel_vdso_function(name);
+    else /* struct r_found_version begins with the version's name. */
+        address = version
+            ? glibc_hook_libc_dlvsym(
+                  map, name, *(const char *const *)version)
+            : glibc_hook_libc_dlsym(map, name);
+    *reference = address
+        ? glibc_split_absolute_symbol((uintptr_t)address) : NULL;
+    runtime_loader_lock_release(lock_token);
+    return NULL;
 }
 
 #undef DLFREEZE_GLIBC_RTLD_DLOPEN
@@ -51160,6 +51823,7 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
     g_x86_isa_1 = 0;
 #endif
     g_glibc_legacy_rtld_active_offset = -1;
+    g_glibc_split_pthread = 0;
     g_glibc_dlfcn_hook_offset = -1;
     g_glibc_find_object_offset = -1;
     g_glibc_readonly_area_offset = -1;
@@ -52120,6 +52784,21 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
             }
         }
 
+        /* DF_1_INITFIRST, which only libpthread uses: it runs even before
+         * libc's own initializer. */
+        for (int oi = 1; oi < order_count; oi++) {
+            int index = order[oi];
+
+            if (!object_is_target_libpthread(&objs[index]))
+                continue;
+            for (int j = 0; j <= oi; j++) {
+                int displaced = order[j];
+
+                order[j] = index;
+                index = displaced;
+            }
+        }
+
         for (int oi = 0; oi < order_count; oi++) {
             int i = order[oi];
             if (!dl_object_is_visible(&objs[i]) ||
@@ -52132,6 +52811,7 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
                 ((init_fn_t)objs[i].init_func)(argc, argv, runtime_envp);
             for (size_t j = 0; j < objs[i].init_array_sz; j++)
                 ((init_fn_t)objs[i].init_array[j])(argc, argv, runtime_envp);
+            target_object_initialized(&objs[i]);
         }
     }
 
@@ -52160,6 +52840,7 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
      * contract.  Hand it a reconstructed native stack after dependency
      * constructors, exactly as a dynamic linker would; never infer a CRT or
      * bypass custom startup code by calling a discovered `main` symbol. */
+    g_fake_dl_starting_up = 0;
     ldr_dbg("[loader] transferring to _start...\n");
     transfer_to_entry(entry, initial_sp, is_musl_runtime);
     /* NOTREACHED */

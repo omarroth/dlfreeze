@@ -1,6 +1,7 @@
 #ifndef DLFREEZE_DYNAMIC_SEMANTICS_H
 #define DLFREEZE_DYNAMIC_SEMANTICS_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 /* Keep these spellings independent of the host libc's elf.h.  Several are
@@ -64,6 +65,7 @@
 
 #define DLFRZ_DF_1_NOW        UINT64_C(0x00000001)
 #define DLFRZ_DF_1_NODELETE   UINT64_C(0x00000008)
+#define DLFRZ_DF_1_INITFIRST  UINT64_C(0x00000020)
 #define DLFRZ_DF_1_NOOPEN     UINT64_C(0x00000040)
 #define DLFRZ_DF_1_ORIGIN     UINT64_C(0x00000080)
 #define DLFRZ_DF_1_NODEFLIB   UINT64_C(0x00000800)
@@ -84,11 +86,30 @@ static inline int dlfrz_dynamic_flags_are_supported(
     const uint64_t flags_1_allowed =
         DLFRZ_DF_1_NOW | DLFRZ_DF_1_NODELETE | DLFRZ_DF_1_NOOPEN |
         DLFRZ_DF_1_ORIGIN | DLFRZ_DF_1_NODEFLIB |
-        DLFRZ_DF_1_NODUMP | DLFRZ_DF_1_NODIRECT | DLFRZ_DF_1_PIE;
+        DLFRZ_DF_1_NODUMP | DLFRZ_DF_1_NODIRECT | DLFRZ_DF_1_PIE |
+        DLFRZ_DF_1_INITFIRST;
 
     return (flags & ~flags_allowed) == 0 &&
            (flags_1 & ~flags_1_allowed) == 0 &&
            ((flags_1 & DLFRZ_DF_1_PIE) == 0 || is_main_executable);
+}
+
+/* Direct replay runs exactly one kind of object ahead of all others: the
+ * separate libpthread of glibc before 2.34.  Callers which admit an object's
+ * flags must also ask this once they know its DT_SONAME. */
+static inline int dlfrz_dynamic_initfirst_is_supported(
+    uint64_t flags_1, const char *soname)
+{
+    static const char supported[] = "libpthread.so.0";
+
+    if ((flags_1 & DLFRZ_DF_1_INITFIRST) == 0)
+        return 1;
+    if (!soname)
+        return 0;
+    for (size_t i = 0; i < sizeof(supported); i++)
+        if (soname[i] != supported[i])
+            return 0;
+    return 1;
 }
 
 static inline int dlfrz_dynamic_flags_allow_dlopen(uint64_t flags_1)

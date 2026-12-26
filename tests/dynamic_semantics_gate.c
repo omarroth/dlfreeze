@@ -139,6 +139,22 @@ int main(void)
             fputs("bad dlopen flags classification\n", stderr);
             return 1;
         }
+        if (!dlfrz_dynamic_flags_are_supported(
+                supported_flags, DLFRZ_DF_1_INITFIRST, 0) ||
+            !dlfrz_dynamic_initfirst_is_supported(DLFRZ_DF_1_NOW, NULL) ||
+            !dlfrz_dynamic_initfirst_is_supported(
+                DLFRZ_DF_1_INITFIRST, "libpthread.so.0") ||
+            dlfrz_dynamic_initfirst_is_supported(
+                DLFRZ_DF_1_INITFIRST, NULL) ||
+            dlfrz_dynamic_initfirst_is_supported(
+                DLFRZ_DF_1_INITFIRST, "libpthread.so") ||
+            dlfrz_dynamic_initfirst_is_supported(
+                DLFRZ_DF_1_INITFIRST, "libpthread.so.0.1") ||
+            dlfrz_dynamic_initfirst_is_supported(
+                DLFRZ_DF_1_INITFIRST, "libother.so.0")) {
+            fputs("bad initialize-first classification\n", stderr);
+            return 1;
+        }
     }
     return 0;
 }

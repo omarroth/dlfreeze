@@ -14,6 +14,12 @@
 #define DLFRZ_GNU_PROPERTY_1_NEEDED UINT32_C(0xb0008000)
 #define DLFRZ_GNU_PROPERTY_1_NEEDED_INDIRECT_EXTERN_ACCESS UINT32_C(1)
 
+/* Before 2.36, binutils described individual instruction sets under these
+ * types.  No glibc release acts on them, so neither may direct mode. */
+#define DLFRZ_GNU_PROPERTY_X86_COMPAT_ISA_1_USED UINT32_C(0xc0000000)
+#define DLFRZ_GNU_PROPERTY_X86_COMPAT_ISA_1_NEEDED UINT32_C(0xc0000001)
+#define DLFRZ_GNU_PROPERTY_X86_COMPAT_2_ISA_1_NEEDED UINT32_C(0xc0008000)
+#define DLFRZ_GNU_PROPERTY_X86_COMPAT_2_ISA_1_USED UINT32_C(0xc0010000)
 #define DLFRZ_GNU_PROPERTY_X86_FEATURE_2_NEEDED UINT32_C(0xc0008001)
 #define DLFRZ_GNU_PROPERTY_X86_ISA_1_NEEDED UINT32_C(0xc0008002)
 #define DLFRZ_GNU_PROPERTY_X86_FEATURE_2_USED UINT32_C(0xc0010001)
@@ -236,6 +242,10 @@ static inline int dlfrz_gnu_property_segment_parse(
                 return 0;
             profile.x86_isa_1_needed = value;
         } else if (type == DLFRZ_GNU_PROPERTY_X86_ISA_1_USED ||
+                   type == DLFRZ_GNU_PROPERTY_X86_COMPAT_ISA_1_USED ||
+                   type == DLFRZ_GNU_PROPERTY_X86_COMPAT_ISA_1_NEEDED ||
+                   type == DLFRZ_GNU_PROPERTY_X86_COMPAT_2_ISA_1_NEEDED ||
+                   type == DLFRZ_GNU_PROPERTY_X86_COMPAT_2_ISA_1_USED ||
                    type == DLFRZ_GNU_PROPERTY_X86_FEATURE_2_USED) {
             if (!dlfrz_gnu_property_u32(data, data_size, &value))
                 return 0;

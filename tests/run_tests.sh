@@ -76,6 +76,14 @@ test_compiler_available musl-gcc >/dev/null || true
 # speculative supervisor opt in explicitly at the individual invocation.
 unset DLFREEZE_NO_FORK DLFREEZE_SUPERVISED_FALLBACK
 
+# Before glibc 2.34 the GNU trace helper needs libdl, and -t refuses to add a
+# library which the traced program does not itself load.
+TEST_TRACE_LIBS=()
+if readelf -d "$BUILD/dlfreeze-preload.so" 2>/dev/null |
+        grep -Fq '[libdl.so.2]'; then
+    TEST_TRACE_LIBS=(-Wl,--no-as-needed -ldl -Wl,--as-needed)
+fi
+
 gcc() {
     local attempt=0 tmp rc
 
@@ -3198,7 +3206,7 @@ C
     interp_dir=$(dirname "$(readlink -f "$interp")")
     if ! cp -L "$interp" "$custom" ||
        ! "$cc" -Wl,--dynamic-linker="$(realpath "$custom")" \
-            -Wl,-rpath="$interp_dir" -o "$bin" "$src"; then
+            -Wl,-rpath="$interp_dir" -o "$bin" "$src" "${TEST_TRACE_LIBS[@]}"; then
         fail "$label" "renamed-interpreter fixture compile failed"
         rm -f "$src" "$probe" "$bin" "$custom"
         return
@@ -5414,7 +5422,7 @@ test_glibc_internal_module_loading_direct() {
     glibc_minor=$({ getconf GNU_LIBC_VERSION 2>/dev/null || true; } |
         awk -F. 'NF == 2 && !found { print $2; found = 1 }')
     if [[ "$glibc_minor" =~ ^[0-9]+$ ]] &&
-       [ "$glibc_minor" -ge 34 ]; then
+       { [ "$glibc_minor" -eq 28 ] || [ "$glibc_minor" -ge 34 ]; }; then
         require_bridge=1
     fi
     if ! gcc -O2 -Wall -Wextra -Werror -o "$bin" \
@@ -5845,7 +5853,8 @@ C
             rm -f "$src"
             return
         fi
-    elif ! gcc -o "$bin" "$src"; then
+    elif ! gcc -o "$bin" "$src" \
+            "${TEST_TRACE_LIBS[@]}"; then
         fail "captured files require direct mode" "fixture compile failed"
         rm -rf "$root"
         rm -f "$src"
@@ -6105,7 +6114,7 @@ C
     else
         cc=gcc
     fi
-    if ! "$cc" -fPIE -pie -o "$bin" "$src" ||
+    if ! "$cc" -fPIE -pie -o "$bin" "$src" "${TEST_TRACE_LIBS[@]}" ||
        ! "$cc" -shared -fPIC -o "$preload_so" "$preload_src" ||
        ! gcc -Wall -Wextra -Werror -O2 -o "$fault" "$fault_src"; then
         fail "$label" "fixture compile failed"
@@ -6383,7 +6392,8 @@ C
             rm -f "$src" "$bin" "$out" "$log"
             return
         fi
-    elif ! gcc -o "$bin" "$src"; then
+    elif ! gcc -o "$bin" "$src" \
+            "${TEST_TRACE_LIBS[@]}"; then
         fail "captured-file request identity" "fixture compile failed"
         rm -rf "$root"
         rm -f "$src" "$bin" "$out" "$log"
@@ -6646,7 +6656,8 @@ C
             rm -f "$out" "$log"
             return
         fi
-    elif ! gcc -Wall -Wextra -Werror -o "$bin" "$src"; then
+    elif ! gcc -Wall -Wextra -Werror -o "$bin" "$src" \
+            "${TEST_TRACE_LIBS[@]}"; then
         fail "explicit VFS directory kind" "fixture compile failed"
         rm -rf "$root"
         rm -f "$out" "$log"
@@ -6840,7 +6851,7 @@ test_vfs_dir_handle_registry() {
     printf 'x\n' >"$root/reuse.txt"
 
     if ! gcc -Wall -Wextra -Werror -pthread \
-            -o "$bin" tests/vfs_dir_registry.c; then
+            -o "$bin" tests/vfs_dir_registry.c "${TEST_TRACE_LIBS[@]}"; then
         fail "VFS DIR handle registry" "fixture compile failed"
         rm -rf "$root"
         rm -f "$out" "$log"
@@ -10857,7 +10868,8 @@ C
             rm -rf "$root"
             return
         fi
-    elif ! gcc -o "$bin" "$src"; then
+    elif ! gcc -o "$bin" "$src" \
+            "${TEST_TRACE_LIBS[@]}"; then
         fail "deleted out-of-scope trace file" "fixture compile failed"
         rm -rf "$root"
         return
@@ -13707,7 +13719,8 @@ C
             rm -f "$helper" "$src" "$bin"
             return
         fi
-    elif ! gcc -fPIE -pie -o "$bin" "$src"; then
+    elif ! gcc -fPIE -pie -o "$bin" "$src" \
+            "${TEST_TRACE_LIBS[@]}"; then
         fail "direct metadata validation" "compile failed"
         rm -f "$helper" "$src" "$bin" "$out" "$prelinked" \
               "$early_invalid" "$bad_entry" "$bad_phdr" "$zero_load" "$bad_overlap" "$bad_stack" "$data" \
@@ -17416,7 +17429,8 @@ C
             rm -f "$src" "$bin"
             return
         }
-    elif ! gcc -o "$bin" "$src"; then
+    elif ! gcc -o "$bin" "$src" \
+            "${TEST_TRACE_LIBS[@]}"; then
         fail "high-cardinality captured-file manifest" "fixture compile failed"
         rm -f "$src" "$bin"
         return
@@ -18491,7 +18505,8 @@ C
             rm -rf "$root"
             return
         fi
-    elif ! gcc -o "$bin" "$src"; then
+    elif ! gcc -o "$bin" "$src" \
+            "${TEST_TRACE_LIBS[@]}"; then
         fail "VFS environment and kernel identity" "fixture compile failed"
         rm -rf "$root"
         return
@@ -22780,6 +22795,137 @@ C
         pass "direct dlopen name storage follows object count"
     else
         fail "direct dlopen name-storage scaling" \
+            "exit=$rc expected=$expect actual=$actual"
+    fi
+    rm -rf "$root"
+}
+
+# ===================================================================
+# Test 9b2: a program without threads loads a plugin which starts them
+# ===================================================================
+# Before glibc 2.34 this brings libpthread itself into a running process, and
+# libdl rather than libc defines the dlfcn functions.
+test_direct_dlopen_late_threads() {
+    echo "--- direct dlopen of a threaded plugin ---"
+    local root="$BUILD/dlopen_late_threads"
+    local bin="$root/main" out="$root/main.frozen" log="$root/main.log"
+    local expect="" actual="" freeze_rc=0 rc_e=0 rc=0
+
+    rm -rf "$root"
+    mkdir -p "$root"
+    cat > "$root/plugin.c" <<'C'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <pthread.h>
+#include <string.h>
+
+static __thread long local = 5;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static long total;
+static int constructed;
+
+__attribute__((constructor)) static void construct(void)
+{
+    constructed = pthread_mutex_lock(&lock) == 0 &&
+                  pthread_mutex_unlock(&lock) == 0;
+}
+
+static void *work(void *argument)
+{
+    local += (long)argument;
+    pthread_mutex_lock(&lock);
+    total += local;
+    pthread_mutex_unlock(&lock);
+    return NULL;
+}
+
+long plugin_threads(void)
+{
+    pthread_t threads[8];
+
+    for (long i = 0; i < 8; i++)
+        if (pthread_create(&threads[i], NULL, work, (void *)i) != 0)
+            return -1;
+    for (int i = 0; i < 8; i++)
+        if (pthread_join(threads[i], NULL) != 0)
+            return -2;
+    return constructed && local == 5 ? total : -3;
+}
+
+int plugin_self_handle(void)
+{
+    void *self = dlopen(NULL, RTLD_NOW);
+
+    return self && dlsym(self, "strlen") != NULL;
+}
+C
+    cat > "$root/main.c" <<'C'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+
+int main(int argc, char **argv)
+{
+    void *(*volatile open_address)(const char *, int) = dlopen;
+    long (*threads)(void);
+    int (*self_handle)(void);
+    void *plugin;
+    Dl_info info;
+
+    if (argc != 2)
+        return 2;
+    plugin = dlopen(argv[1], RTLD_NOW);
+    if (!plugin) {
+        printf("dlopen: %s\n", dlerror());
+        return 3;
+    }
+    threads = (long (*)(void))dlsym(plugin, "plugin_threads");
+    self_handle = (int (*)(void))dlsym(plugin, "plugin_self_handle");
+    if (!threads || !self_handle)
+        return 4;
+    printf("threads=%ld again=%ld self=%d", threads(), threads(),
+           self_handle());
+    printf(" missing=%d", dlsym(plugin, "no_such_symbol") == NULL &&
+                          dlerror() != NULL);
+    printf(" dladdr=%d\n", dladdr((void *)open_address, &info) != 0 &&
+                           info.dli_sname &&
+                           strstr(info.dli_sname, "dlopen") != NULL);
+    return 0;
+}
+C
+    if ! gcc -O2 -shared -fPIC -o "$root/plugin.so" "$root/plugin.c" \
+            -pthread -ldl ||
+       ! gcc -O2 -o "$bin" "$root/main.c" -ldl; then
+        fail "direct dlopen of a threaded plugin" "fixture compile failed"
+        rm -rf "$root"
+        return
+    fi
+    capture_output expect "$bin" "$PWD/$root/plugin.so" || rc_e=$?
+    if [ "$rc_e" -ne 0 ]; then
+        fail "direct dlopen of a threaded plugin" \
+            "native control exit=$rc_e output=$expect"
+        rm -rf "$root"
+        return
+    fi
+    freeze_require_direct "direct dlopen of a threaded plugin" "$log" \
+        "$out" "$bin" || freeze_rc=$?
+    if [ "$freeze_rc" -eq 77 ]; then
+        skip "direct dlopen of a threaded plugin" "$DIRECT_FREEZE_REASON"
+        rm -rf "$root"
+        return
+    fi
+    if [ "$freeze_rc" -ne 0 ]; then
+        rm -rf "$root"
+        return
+    fi
+    capture_output actual env DLFREEZE_NO_FORK=1 "$out" \
+        "$PWD/$root/plugin.so" || rc=$?
+    actual=$(printf '%s\n' "$actual" | strip_dlfreeze_warnings)
+    if [ "$rc" -eq 0 ] && [ "$actual" = "$expect" ]; then
+        pass "direct dlopen of a threaded plugin"
+    else
+        fail "direct dlopen of a threaded plugin" \
             "exit=$rc expected=$expect actual=$actual"
     fi
     rm -rf "$root"
@@ -31972,9 +32118,10 @@ int main(void) {
 #else
     const char *valid_version = "GLIBC_2.2.5";
 #endif
-    void *p = dlvsym(RTLD_DEFAULT, "pthread_self", valid_version);
-    void *q = dlsym (RTLD_DEFAULT, "pthread_self");
-    void *bad = dlvsym(RTLD_DEFAULT, "pthread_self", "GLIBC_999.0");
+    /* One provider only: before 2.34 libpthread duplicates some of libc. */
+    void *p = dlvsym(RTLD_DEFAULT, "getppid", valid_version);
+    void *q = dlsym (RTLD_DEFAULT, "getppid");
+    void *bad = dlvsym(RTLD_DEFAULT, "getppid", "GLIBC_999.0");
     if (!p) { fprintf(stderr, "dlvsym returned NULL\n"); return 1; }
     if (p != q) { fprintf(stderr, "dlvsym != dlsym\n"); return 2; }
     if (bad) { fprintf(stderr, "wrong version resolved\n"); return 3; }
@@ -33234,6 +33381,7 @@ test_glibc_layout_gate() {
     local hook_consumer_out="$BUILD/glibc_hook_consumer_mismatched.frozen"
     local tls_dtor_counter_out="$BUILD/glibc_tls_dtor_counter_mismatched.frozen"
     local dtv_descriptor_out="$BUILD/glibc_dtv_descriptor_mismatched.frozen"
+    local split_pthread=0
     local aarch_contract_out=""
     local x86_cpu_contract_out=""
     local bad_service_reloc_out
@@ -33546,7 +33694,13 @@ C
     # Keep the interpreter release and both private-object sizes unchanged,
     # but move libc's encoded _dl_dlfcn_hook field displacement by one slot.
     # The runtime must independently re-prove the consumer before startup.
-    if ! cp "$out" "$hook_consumer_out" ||
+    if [ "${#TEST_TRACE_LIBS[@]}" -ne 0 ]; then
+        split_pthread=1
+    fi
+    if [ "$split_pthread" -eq 1 ]; then
+        skip "stale glibc dlfcn-hook consumer refusal" \
+            "target libc does not use rtld's dlfcn hook"
+    elif ! cp "$out" "$hook_consumer_out" ||
        ! "$helper" --frozen-hook-consumer-mismatch "$hook_consumer_out";
     then
         fail "stale glibc dlfcn-hook consumer refusal" \
@@ -33615,7 +33769,12 @@ C
     # Preserve the target release and pthread size but corrupt the exact
     # thread_db descriptor which locates the TCB's DTV slot.  Both supported
     # architectures must refuse before target code can observe the stale slot.
-    if ! cp "$out" "$dtv_descriptor_out" ||
+    # A separate libpthread names it only in .symtab, which the late-thread
+    # dlopen test covers.
+    if [ "$split_pthread" -eq 1 ]; then
+        skip "glibc DTV descriptor mismatch refusal" \
+            "target libc carries no thread_db descriptors"
+    elif ! cp "$out" "$dtv_descriptor_out" ||
        ! "$helper" --frozen-glibc-dtv-descriptor-mismatch \
             "$dtv_descriptor_out"; then
         fail "glibc DTV descriptor mismatch refusal" \
@@ -33991,6 +34150,7 @@ test_musl_direct_dlopen_head_scope
 test_direct_dlopen_path_delimiters
 test_direct_dlopen_long_search_path
 test_direct_dlopen_name_storage_scaling
+test_direct_dlopen_late_threads
 test_direct_dlopen_missing_needed
 test_direct_dlopen_sibling_scope
 test_direct_dlopen_bfs_scope

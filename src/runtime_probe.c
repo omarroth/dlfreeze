@@ -160,6 +160,7 @@ static int probe_admits_runtime(const struct dlfrz_runtime_image *images,
 
     g_glibc_minor = -1;
     g_glibc_legacy_rtld_active_offset = -1;
+    g_glibc_split_pthread = 0;
     g_glibc_dlfcn_hook_offset = -1;
     g_glibc_find_object_offset = -1;
     g_glibc_readonly_area_offset = -1;

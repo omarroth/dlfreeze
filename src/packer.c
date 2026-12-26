@@ -4797,6 +4797,8 @@ static int pl_parse_dynamic(struct prelink_obj *obj, uint64_t base,
     int have_verdef = 0, have_verdefnum = 0;
     int have_verneed = 0, have_verneednum = 0;
     int have_dynamic_flags = 0, have_dynamic_flags_1 = 0;
+    int have_soname = 0;
+    uint64_t soname_offset = 0;
     int have_dyn_ph = 0;
     int saw_null = 0;
 
@@ -4928,6 +4930,9 @@ static int pl_parse_dynamic(struct prelink_obj *obj, uint64_t base,
         case 37: /* DT_RELRENT */
             PL_SET_DYNAMIC(have_relrent, relr_ent, dyn[i].d_un.d_val);
             break;
+        case DT_SONAME:
+            PL_SET_DYNAMIC(have_soname, soname_offset, dyn[i].d_un.d_val);
+            break;
         case DT_DEPAUDIT:
         case DT_AUDIT:
         case DT_AUXILIARY:
@@ -4987,6 +4992,11 @@ static int pl_parse_dynamic(struct prelink_obj *obj, uint64_t base,
         obj->dynstr_size = (size_t)strsz;
         obj->dynstr_suffixes_bounded = 1;
     }
+    if (!dlfrz_dynamic_initfirst_is_supported(
+            dynamic_flags_1,
+            have_soname && obj->dynstr && soname_offset < obj->dynstr_size
+                ? obj->dynstr + soname_offset : NULL))
+        return PL_ADMISSION_UNSUPPORTED;
 
     if (have_rela) {
         if (rela_sz > SIZE_MAX ||

@@ -4630,6 +4630,24 @@ static int selftest(void)
             DLFRZ_GLIBC_AARCH64_RTLD_672_4520) ||
         !dlfrz_glibc_direct_thread_layout_is_supported(
             DLFRZ_GLIBC_AARCH64_2_40_LEGACY) ||
+        dlfrz_glibc_layout_lookup(EM_X86_64, 688, 4152) !=
+            DLFRZ_GLIBC_X86_RTLD_688_4152 ||
+        !dlfrz_glibc_layout_release_is_supported(DLFRZ_GLIBC_X86_RTLD_688_4152, 28) ||
+        dlfrz_glibc_layout_release_is_supported(DLFRZ_GLIBC_X86_RTLD_688_4152, 27) ||
+        dlfrz_glibc_layout_release_is_supported(DLFRZ_GLIBC_X86_RTLD_688_4152, 29) ||
+        !dlfrz_glibc_direct_thread_layout_is_supported(
+            DLFRZ_GLIBC_X86_RTLD_688_4152) ||
+        !dlfrz_glibc_split_pthread_layout(DLFRZ_GLIBC_X86_RTLD_688_4152) ||
+        dlfrz_glibc_layout_lookup(EM_AARCH64, 584, 4336) !=
+            DLFRZ_GLIBC_AARCH64_RTLD_584_4336 ||
+        !dlfrz_glibc_layout_release_is_supported(DLFRZ_GLIBC_AARCH64_RTLD_584_4336, 28) ||
+        dlfrz_glibc_layout_release_is_supported(DLFRZ_GLIBC_AARCH64_RTLD_584_4336, 27) ||
+        dlfrz_glibc_layout_release_is_supported(DLFRZ_GLIBC_AARCH64_RTLD_584_4336, 29) ||
+        !dlfrz_glibc_direct_thread_layout_is_supported(
+            DLFRZ_GLIBC_AARCH64_RTLD_584_4336) ||
+        !dlfrz_glibc_split_pthread_layout(DLFRZ_GLIBC_AARCH64_RTLD_584_4336) ||
+        dlfrz_glibc_split_pthread_layout(DLFRZ_GLIBC_X86_RTLD_912_4176) ||
+        dlfrz_glibc_split_pthread_layout(DLFRZ_GLIBC_AARCH64_2_43) ||
         dlfrz_glibc_layout_lookup(EM_X86_64, 912, 4176) !=
             DLFRZ_GLIBC_X86_RTLD_912_4176 ||
         !dlfrz_glibc_layout_release_is_supported(DLFRZ_GLIBC_X86_RTLD_912_4176, 34) ||
