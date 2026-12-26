@@ -26570,6 +26570,9 @@ static int glibc_aarch64_cfg_instruction(
     return 1;
 }
 
+/* struct pthread's stackblock_size in the RHEL 8 family's 2.28. */
+#define GLIBC_SPLIT_STACKBLOCK_SIZE_OFF ((size_t)0x498)
+
 /* __libc_alloca_cutoff reads THREAD_SELF->stackblock_size and divides it by
  * four.  Decode that exact target-owned data flow, including the TP-to-self
  * subtraction, instead of trusting the release profile's private offsets. */
@@ -27761,7 +27764,10 @@ static int initialize_glibc_aarch64_private_contract(
             ldr_dbg("[loader] target AArch64 getattr stack contract failed\n");
         return -1;
     }
-    if (getattr_stackblock_size_off != stackblock_size_off) {
+    /* Without libpthread nothing else in the process names this field. */
+    if (getattr_stackblock_size_off != stackblock_size_off ||
+        (g_glibc_split_pthread &&
+         stackblock_size_off != GLIBC_SPLIT_STACKBLOCK_SIZE_OFF)) {
         if (g_debug)
             ldr_dbg("[loader] target AArch64 stack-offset witnesses disagree\n");
         return -1;
@@ -31469,12 +31475,22 @@ static const struct glibc_thread_contract glibc_split_thread_contract = {
 static int glibc_late_libpthread_admitted(const struct loaded_obj *obj)
 {
     struct glibc_thread_contract candidate;
+#if defined(__aarch64__)
+    size_t stackblock_size_off = 0;
+#endif
 
     if (!object_is_target_libpthread(obj))
         return 1;
     /* A libpthread from disk was checked while its file image was mapped. */
     if (!obj->elf)
         return obj->late_libpthread_admitted;
+#if defined(__aarch64__)
+    if (!glibc_aarch64_getattr_stack_size_contract(
+            obj, glibc_split_thread_contract.pthread_size,
+            &stackblock_size_off) ||
+        stackblock_size_off != GLIBC_SPLIT_STACKBLOCK_SIZE_OFF)
+        return 0;
+#endif
     ldr_memset(&candidate, 0, sizeof(candidate));
     return glibc_thread_contract_from_object(obj, &candidate) == 1 &&
            glibc_thread_contract_equal(
@@ -49763,19 +49779,28 @@ static int dladdr_loader_override_match(
     const struct loaded_obj *target_libc =
         vfs_target_libc(g_all_objs, g_nobj);
 
-    if (dladdr_loader_override_match_in(target_libc, table, address, info,
-                                        object_out, symbol_out))
-        return 1;
-    for (int i = 0; g_glibc_split_pthread && i < g_nobj; i++) {
-        const struct loaded_obj *owner = &g_all_objs[i];
-
-        if (owner != target_libc && dl_object_is_visible(owner) &&
-            loader_shim_replaces_owner(owner, target_libc) &&
-            dladdr_loader_override_match_in(owner, table, address, info,
-                                            object_out, symbol_out))
+    /* A startup libpthread precedes libc in the global scope, and both define
+     * names such as open; name the definition which callers were bound to. */
+    for (int late = 0; g_glibc_split_pthread && late < 2; late++) {
+        if (late && dladdr_loader_override_match_in(
+                        target_libc, table, address, info,
+                        object_out, symbol_out))
             return 1;
+        for (int i = 0; i < g_nobj; i++) {
+            const struct loaded_obj *owner = &g_all_objs[i];
+
+            if (owner != target_libc && dl_object_is_visible(owner) &&
+                ((owner->flags & LDR_FLAG_DLOPEN) != 0) == late &&
+                loader_shim_replaces_owner(owner, target_libc) &&
+                dladdr_loader_override_match_in(owner, table, address, info,
+                                                object_out, symbol_out))
+                return 1;
+        }
     }
-    return 0;
+    if (g_glibc_split_pthread)
+        return 0;
+    return dladdr_loader_override_match_in(target_libc, table, address, info,
+                                           object_out, symbol_out);
 }
 
 static int dladdr_loader_override_query(
