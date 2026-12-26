@@ -6918,6 +6918,7 @@ struct loaded_obj {
     uint32_t          gnu_property_feature_1;
     uint64_t          gnu_property_stack_size;
     uint8_t           gnu_property_stack_size_seen;
+    uint32_t          x86_isa_1_needed;
 
     /* TLS */
     struct obj_tls    tls;
@@ -7736,6 +7737,7 @@ static int parse_loaded_gnu_properties(struct loaded_obj *obj)
     obj->gnu_property_feature_1 = 0;
     obj->gnu_property_stack_size = 0;
     obj->gnu_property_stack_size_seen = 0;
+    obj->x86_isa_1_needed = 0;
     if (!obj->phdr || obj->phdr_num == 0)
         return -1;
     phdr_size = (size_t)obj->phdr_num * sizeof(Elf64_Phdr);
@@ -7767,7 +7769,22 @@ static int parse_loaded_gnu_properties(struct loaded_obj *obj)
     obj->gnu_property_feature_1 = profile.feature_1;
     obj->gnu_property_stack_size = profile.stack_size;
     obj->gnu_property_stack_size_seen = profile.stack_size_seen;
+    obj->x86_isa_1_needed = profile.x86_isa_1_needed;
     return 0;
+}
+
+/* glibc refuses to load an object which needs a newer CPU; musl has no such
+ * check.  At startup that ends the program, but later, or for a traced
+ * library which is only mapped early, it fails just that dlopen. */
+static int object_isa_level_supported(const struct loaded_obj *obj)
+{
+#if defined(__x86_64__)
+    return g_is_musl_runtime || obj->x86_isa_1_needed == 0 ||
+           (obj->x86_isa_1_needed & ~x86_host_isa_1()) == 0;
+#else
+    (void)obj;
+    return 1;
+#endif
 }
 
 /* Mapping paths parse properties before granting executable permission, then
@@ -36089,14 +36106,6 @@ static int map_object(const uint8_t *mem, uint64_t mem_foff, int srcfd,
             elf_base, ent->data_size, phdr, meta->phdr_num,
             &property_profile) < 0)
         goto fail;
-#if defined(__x86_64__)
-    /* glibc refuses such an object before running it; musl has no check. */
-    if (!g_is_musl_runtime &&
-        (property_profile.x86_isa_1_needed & ~x86_host_isa_1()) != 0) {
-        ldr_err("CPU ISA level is lower than required by", obj->name);
-        goto fail;
-    }
-#endif
 
     /* These are proof tokens, not requests.  A descriptor is useful only
      * with the exact clean-file contract; fdless page transfer is useful
@@ -41035,7 +41044,8 @@ static int initialize_target_tunable_service(
     if (map_object(mem, mem_foff, srcfd,
                    source_flags & ~DLFRZ_SOURCE_MREMAP_DONTUNMAP,
                    &service_meta, entry, obj, 1) < 0 ||
-        revalidate_loaded_gnu_properties(obj) < 0)
+        revalidate_loaded_gnu_properties(obj) < 0 ||
+        !object_isa_level_supported(obj))
         goto fail;
     obj->map_start = obj->base + page_floor(service_meta.vaddr_lo);
     obj->map_end = obj->base + service_meta.vaddr_hi;
@@ -47006,6 +47016,11 @@ static int dl_activate_dormant_scope(struct loaded_obj *root,
         if (!dl_object_is_visible(obj)) {
             if (!(obj->flags & LDR_FLAG_DLOPEN_EARLY))
                 return -1;
+            if (!object_isa_level_supported(obj)) {
+                dl_set_error(obj->name,
+                             ": CPU ISA level is lower than required");
+                return -1;
+            }
             activated[index] = 1;
         }
         if (publish_global && !dl_global_scope_contains(index))
@@ -47847,6 +47862,13 @@ static struct loaded_obj *load_elf_from_file_fd(
         dl_set_error(path, ": malformed or unsupported GNU property");
         return NULL;
     }
+    if (!object_isa_level_supported(&property_view)) {
+        munmap(reservation, (size_t)reservation_len);
+        release_runtime_dso_headers(phdr_buf, phdr_size);
+        close(fd);
+        dl_set_error(path, ": CPU ISA level is lower than required");
+        return NULL;
+    }
     property_profile.feature_1_seen =
         property_view.gnu_property_feature_1_seen;
     property_profile.feature_1 = property_view.gnu_property_feature_1;
@@ -48156,6 +48178,10 @@ static struct loaded_obj *load_embedded_object(
     if (revalidate_loaded_gnu_properties(obj) < 0 ||
         !late_gnu_properties_admitted(obj)) {
         dl_set_error(ename, ": unsupported GNU property contract");
+        return NULL;
+    }
+    if (!object_isa_level_supported(obj)) {
+        dl_set_error(ename, ": CPU ISA level is lower than required");
         return NULL;
     }
 #if defined(__x86_64__)
@@ -52172,6 +52198,11 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
         }
         if (revalidate_loaded_gnu_properties(&objs[i]) < 0) {
             ldr_err("malformed or unsupported GNU property in",
+                    objs[i].name);
+            RETURN_BEFORE_TARGET_TLS();
+        }
+        if (objs[i].visible && !object_isa_level_supported(&objs[i])) {
+            ldr_err("CPU ISA level is lower than required by",
                     objs[i].name);
             RETURN_BEFORE_TARGET_TLS();
         }

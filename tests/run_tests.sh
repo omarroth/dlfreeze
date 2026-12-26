@@ -9462,6 +9462,79 @@ C
     rm -rf "$root"
 }
 
+# A library which needs a newer x86-64 level than the CPU has fails its own
+# dlopen, whether it is read from disk, captured, or mapped early for its TLS.
+test_direct_isa_level_refusal() {
+    echo "--- direct x86-64 ISA level refusal ---"
+    local root="$BUILD/isa_level" name="x86-64 ISA level refusal"
+    local native="" actual="" rc=0 freeze_rc=0 lib dir
+
+    if [ "$(uname -m)" != x86_64 ] ||
+       ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
+        skip "$name" "requires x86-64 glibc"
+        return
+    fi
+    rm -rf "$root"; mkdir -p "$root/v2" "$root/v4"
+    printf 'int isa_value(void) { return 7; }\n' > "$root/plain.c"
+    printf '%s\n' '__thread int isa_tls = 7;' \
+        'int isa_value(void) { return isa_tls; }' > "$root/tls.c"
+    if ! gcc -O2 -o "$root/main" tests/direct_isa_level.c -ldl; then
+        fail "$name" "fixture compile failed"
+        return
+    fi
+    for lib in v2 v4; do
+        if ! gcc -shared -fPIC "-Wl,-z,x86-64-$lib" \
+                -o "$root/$lib/plain.so" "$root/plain.c" 2>/dev/null ||
+           ! gcc -shared -fPIC -ftls-model=initial-exec \
+                "-Wl,-z,x86-64-$lib" -o "$root/$lib/tls.so" \
+                "$root/tls.c" 2>/dev/null ||
+           ! readelf -nW "$root/$lib/plain.so" 2>/dev/null |
+                grep -Fq "x86-64-$lib"; then
+            skip "$name" "the linker cannot mark ISA levels"
+            rm -rf "$root"
+            return
+        fi
+    done
+    cp "$root/v4/plain.so" "$root/disk.so"
+    dir=$(realpath "$root")
+    capture_output native "$root/main" "$dir/v4/plain.so" \
+        "$dir/v4/tls.so" "$dir/disk.so" || rc=$?
+    if [ "$native" != "1:isa 2:isa 3:isa done" ]; then
+        skip "$name" "native loader accepts x86-64-v4 here: $native"
+        rm -rf "$root"
+        return
+    fi
+    freeze_require_direct "$name" "$root/log" "$root/out" -t -- \
+        "$root/main" "$dir/v2/plain.so" "$dir/v2/tls.so" || freeze_rc=$?
+    if [ "$freeze_rc" -eq 77 ]; then
+        skip "$name" "$DIRECT_FREEZE_REASON"
+        rm -rf "$root"
+        return
+    elif [ "$freeze_rc" -ne 0 ]; then
+        rm -rf "$root"
+        return
+    fi
+    capture_output actual "$root/out" "$dir/v2/plain.so" \
+        "$dir/v2/tls.so" "$dir/disk.so" || rc=$?
+    if [ "$actual" != "1:loaded 2:loaded 3:isa done" ]; then
+        fail "$name" "on-disk library: $actual"
+    elif ! LC_ALL=C perl -0777 -pi -e \
+            's/(\x02\x80\x00\xc0\x04\x00\x00\x00)[\x02\x03]/$1\x08/g' \
+            "$root/out"; then
+        skip "$name" "perl is unavailable"
+    else
+        rc=0
+        capture_output actual "$root/out" "$dir/v2/plain.so" \
+            "$dir/v2/tls.so" "$dir/disk.so" || rc=$?
+        if [ "$rc" -eq 0 ] && [ "$actual" = "$native" ]; then
+            pass "$name"
+        else
+            fail "$name" "exit=$rc output=$actual native=$native"
+        fi
+    fi
+    rm -rf "$root"
+}
+
 # btrfs, and some stacked filesystems, report one device from stat() and
 # another in /proc/self/maps.  The helper must still identify loaded objects.
 test_preload_split_device_identity() {
@@ -9499,7 +9572,7 @@ test_preload_split_device_identity() {
 # load it, and must not make a weak dlopen reference appear defined.
 test_trace_without_libdl() {
     echo "--- tracing without libdl ---"
-    local root="$BUILD/trace_without_libdl" actual="" rc=0
+    local root="$BUILD/trace_without_libdl" actual="" rc=0 lib
 
     if ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
         skip "tracing without libdl" "requires glibc"
@@ -9529,6 +9602,21 @@ test_trace_without_libdl() {
             fail "weak dlopen reference" "a changed program was traced"
         elif grep -Fq 'cannot trace this program faithfully' "$root/log"; then
             pass "weak dlopen reference refused without libdl"
+            # DT_NEEDED may name libdl by path; it is loaded all the same.
+            lib=$(ldconfig -p | awk '/libdl\.so\.2 .*64/ {print $NF; exit}')
+            printf 'void *dlopen(const char *n, int f) { (void)n; (void)f; return 0; }\n' \
+                > "$root/stub.c"
+            if gcc -shared -fPIC "-Wl,-soname,$lib" -o "$root/stub.so" \
+                    "$root/stub.c" &&
+               gcc -fPIC -pie -o "$root/by_path" tests/trace_weak_dlopen.c \
+                    "$root/stub.so" &&
+               readelf -d "$root/by_path" | grep -Fq "[$lib]" &&
+               run_freeze "$DLFREEZE" -t -o "$root/out" -- "$root/by_path" \
+                    >"$root/log" 2>&1; then
+                pass "libdl named by path is recognized"
+            else
+                fail "libdl named by path" "lib=$lib $(cat "$root/log")"
+            fi
         else
             fail "weak dlopen reference" "$(cat "$root/log")"
         fi
@@ -34160,6 +34248,7 @@ test_preload_fortified_open_entrypoints
 test_preload_helper_initialization_race
 test_preload_helper_constructor_order
 test_preload_helper_early_process_order
+test_direct_isa_level_refusal
 test_preload_split_device_identity
 test_trace_without_libdl
 test_trace_helper_symbol_version_compatibility

@@ -1448,13 +1448,13 @@ static const char *trace_exposes_dlopen(const char *exe_path,
         const char *path = i < 0 ? exe_path : deps->libs[i].path;
         int provides = 0;
 
-        if (i >= 0 && deps->libs[i].name &&
-            strcmp(deps->libs[i].name, "libdl.so.2") == 0)
-            return NULL;
         if (!path || elf_parse(path, &info) < 0)
             continue;
-        if (i >= 0 && deps->libs[i].name &&
-            strcmp(deps->libs[i].name, "libc.so.6") == 0)
+        /* A DT_NEEDED entry may spell a pathname, so go by DT_SONAME. */
+        if (i >= 0 && info.soname && strcmp(info.soname, "libdl.so.2") == 0)
+            provides = 1;
+        else if (i >= 0 && info.soname &&
+                 strcmp(info.soname, "libc.so.6") == 0)
             for (size_t j = 0; j < info.version_definition_count; j++)
                 provides |= strcmp(info.version_definitions[j].name,
                                    "GLIBC_2.34") == 0;
