@@ -6336,6 +6336,11 @@ struct loaded_obj {
     const struct loaded_version_name_index *version_name_index;
     const struct loaded_symbol_name_key *symbol_name_keys;
     const struct loaded_symbol_name_index *symbol_name_index;
+    /* Immutable name tables may defer symbol_name_keys until lookups have
+     * spent symbol_name_work_limit bytes of unindexed work. */
+    volatile uint32_t symbol_name_state;
+    volatile uint64_t symbol_name_work;
+    uint64_t          symbol_name_work_limit;
 
     /* Bounded PT_DYNAMIC view, including its terminating DT_NULL entry. */
     const Elf64_Dyn  *dynamic;
@@ -6430,6 +6435,14 @@ struct loaded_obj {
     size_t            runtime_version_mapping_size;
     void             *runtime_symbol_name_mapping;
     size_t            runtime_symbol_name_mapping_size;
+    /* Demand-filled symbol-name keys of an object whose complete index is
+     * deferred.  Written only during single-threaded startup and sealed
+     * read-only before target code runs. */
+    void             *runtime_sparse_name_mapping;
+    size_t            runtime_sparse_name_mapping_size;
+    /* Version-name keys of the same object. */
+    void             *runtime_version_name_mapping;
+    size_t            runtime_version_name_mapping_size;
     void             *runtime_dynamic_semantic_mapping;
     size_t            runtime_dynamic_semantic_mapping_size;
     void             *runtime_relocation_mapping;
@@ -13379,6 +13392,9 @@ static int initialize_musl_target_contract(struct loaded_obj *objs,
 
 /* ---- dlopen support globals ------------------------------------------ */
 
+/* Set while loader_run() owns the only thread and no target code has run. */
+static int g_symbol_name_demand_fill;
+
 /* Global object table — populated by loader_run, extended by my_dlopen. */
 static struct loaded_obj g_all_objs[MAX_TOTAL_OBJS];
 static int g_nobj;
@@ -13826,9 +13842,9 @@ static int dl_append_root_scope_to_order(int root_index, int nobj,
     return 0;
 }
 
-static int dl_build_root_lookup_order(int root_index, int nobj,
-                                      uint16_t *order,
-                                      uint16_t *count_out)
+static int dl_compute_root_lookup_order(int root_index, int nobj,
+                                        uint16_t *order,
+                                        uint16_t *count_out)
 {
     uint8_t object_seen[MAX_TOTAL_OBJS];
     uint16_t count = 0;
@@ -13851,6 +13867,44 @@ static int dl_build_root_lookup_order(int root_index, int nobj,
                                       object_seen) < 0)
         return -1;
     *count_out = count;
+    return 0;
+}
+
+static uint32_t g_cache_epoch;
+
+/* Startup binds thousands of symbols of one object in a row, all through the
+ * same order.  Remember it while loader_run() is the only thread.  Every
+ * scope change advances the resolution-cache epoch. */
+static int dl_build_root_lookup_order(int root_index, int nobj,
+                                      uint16_t *order,
+                                      uint16_t *count_out)
+{
+    static uint16_t saved_order[MAX_TOTAL_OBJS];
+    static uint16_t saved_count;
+    static uint32_t saved_epoch;
+    static int saved_root = -1;
+    static int saved_nobj;
+    static uint16_t saved_global_count;
+
+    if (!g_symbol_name_demand_fill)
+        return dl_compute_root_lookup_order(
+            root_index, nobj, order, count_out);
+    if (saved_root != root_index || saved_nobj != nobj ||
+        saved_epoch != g_cache_epoch ||
+        saved_global_count != g_global_scope_count) {
+        saved_root = -1;
+        if (dl_compute_root_lookup_order(
+                root_index, nobj, saved_order, &saved_count) < 0) {
+            *count_out = 0;
+            return -1;
+        }
+        saved_root = root_index;
+        saved_nobj = nobj;
+        saved_epoch = g_cache_epoch;
+        saved_global_count = g_global_scope_count;
+    }
+    ldr_memcpy(order, saved_order, saved_count * sizeof(*order));
+    *count_out = saved_count;
     return 0;
 }
 
@@ -15365,6 +15419,9 @@ static enum runtime_loader_phase runtime_loader_phase(void)
     return (enum runtime_loader_phase)phase;
 }
 
+static struct loaded_obj g_target_tunable_service;
+static int loaded_symbol_names_seal(struct loaded_obj *objs, int nobj);
+
 /* All startup graph fields consumed by dlfcn are complete before this call.
  * The release store is the sole publication point visible to resolver-time
  * callbacks (including callbacks reached on another thread). */
@@ -15390,6 +15447,9 @@ static void runtime_loader_publish_startup_graph(
     g_envp = envp;
     runtime_loader_lock_initialize();
     dl_refresh_public_link_maps();
+    if (loaded_symbol_names_seal(g_all_objs, nobj) < 0 ||
+        loaded_symbol_names_seal(&g_target_tunable_service, 1) < 0)
+        loader_exit(127);
     runtime_atomic_store32(&g_runtime_loader_phase,
                            RUNTIME_LOADER_PHASE_STARTUP_READONLY);
 }
@@ -22719,6 +22779,219 @@ out:
     return result;
 }
 
+enum {
+    LOADED_SYMBOL_NAMES_EAGER = 0,
+    LOADED_SYMBOL_NAMES_DEFERRED,
+    /* One caller claimed the build.  Until it publishes, and forever if it
+     * fails, lookups keep using individually computed keys. */
+    LOADED_SYMBOL_NAMES_CLAIMED,
+};
+
+/* Below this size the index costs less than deciding whether to build it. */
+#define LOADED_SYMBOL_NAMES_DEFER_MIN 512U
+/* Comparing one name costs far less than hashing it. */
+#define LOADED_SYMBOL_NAME_COMPARE_SHIFT 3U
+#define LOADED_SYMBOL_NAME_WORK_OVERHEAD 8U
+
+static const struct loaded_symbol_name_key *loaded_symbol_name_keys(
+    const struct loaded_obj *obj)
+{
+    return __atomic_load_n(&obj->symbol_name_keys, __ATOMIC_ACQUIRE);
+}
+
+static int loaded_symbol_names_deferred(const struct loaded_obj *obj)
+{
+    return runtime_atomic_load32(&obj->symbol_name_state) !=
+           LOADED_SYMBOL_NAMES_EAGER;
+}
+
+/* Admit the symbol and version names of one object.
+ *
+ * Hashing every exported name dominates startup for large C++ libraries,
+ * yet relocation processing consults keys only for the names an object
+ * references.  When all name metadata is immutable, startup validates every
+ * record now and computes each key once, on first use.  That work is
+ * metered: once it reaches the size of the string table, the complete index
+ * is built instead.  Total work thus stays within a constant factor of the
+ * eager build, including for hostile collision chains and overlapping
+ * suffixes. */
+static int admit_loaded_symbol_names(struct loaded_obj *obj)
+{
+    size_t dynsym_size;
+    size_t versym_size;
+    size_t sparse_size;
+    void *sparse;
+    uint32_t previous_version = UINT32_MAX;
+
+    if (!g_symbol_name_demand_fill ||
+        obj->dynsym_count < LOADED_SYMBOL_NAMES_DEFER_MIN ||
+        !obj->dynstr || obj->dynstr_size == 0 ||
+        obj->dynstr[obj->dynstr_size - 1U] != '\0' ||
+        obj->dynsym_admitted_count != obj->dynsym_count ||
+        !g_symbol_name_fingerprint_key_ready || obj->symbol_name_keys ||
+        obj->version_name_index || obj->runtime_symbol_name_mapping ||
+        obj->runtime_version_name_mapping ||
+        obj->runtime_sparse_name_mapping ||
+        (obj->versym &&
+         obj->versym_admitted_count != obj->dynsym_count) ||
+        __builtin_mul_overflow((size_t)obj->dynsym_count,
+                               sizeof(Elf64_Sym), &dynsym_size) ||
+        __builtin_mul_overflow((size_t)obj->dynsym_count,
+                               sizeof(uint16_t), &versym_size) ||
+        __builtin_mul_overflow((size_t)obj->dynsym_count,
+                               sizeof(struct loaded_symbol_name_key),
+                               &sparse_size) ||
+        !loaded_obj_range_declared_readonly(
+            obj, obj->dynstr, obj->dynstr_size) ||
+        !loaded_obj_range_declared_readonly(
+            obj, obj->dynsym, dynsym_size) ||
+        (obj->versym && !loaded_obj_range_declared_readonly(
+                            obj, obj->versym, versym_size)))
+        return build_loaded_symbol_name_keys(obj);
+
+    for (uint32_t i = 0; i < obj->dynsym_count; i++) {
+        if (obj->dynsym[i].st_name >= obj->dynstr_size)
+            return -1;
+        if (!obj->versym || obj->versym[i] == previous_version)
+            continue;
+        previous_version = obj->versym[i];
+        if (!loaded_symbol_version_value_is_admitted(
+                obj, obj->versym[i]))
+            return -1;
+    }
+    if (obj->version_index) {
+        struct loaded_obj versions;
+
+        /* The builder requires a symbol table; the reserved null symbol
+         * satisfies it without hashing any exported name. */
+        ldr_memcpy(&versions, obj, sizeof(versions));
+        versions.dynsym_count = 1;
+        versions.dynsym_admitted_count = 1;
+        versions.versym = NULL;
+        versions.versym_admitted_count = 0;
+        if (build_loaded_symbol_name_keys(&versions) < 0)
+            return -1;
+        obj->version_name_index = versions.version_name_index;
+        obj->runtime_version_name_mapping =
+            versions.runtime_symbol_name_mapping;
+        obj->runtime_version_name_mapping_size =
+            versions.runtime_symbol_name_mapping_size;
+    }
+    /* Untouched pages stay unallocated.  Without the table every key is
+     * computed at each use until the work limit selects the index. */
+    sparse = mmap(NULL, sparse_size, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (sparse != MAP_FAILED) {
+        obj->runtime_sparse_name_mapping = sparse;
+        obj->runtime_sparse_name_mapping_size = sparse_size;
+    }
+    obj->dynstr_readonly = 1;
+    obj->dynsym_readonly = 1;
+    obj->versym_readonly = obj->versym ? 1 : 0;
+    obj->symbol_name_work = 0;
+    obj->symbol_name_work_limit = obj->dynstr_size;
+    obj->symbol_name_state = LOADED_SYMBOL_NAMES_DEFERRED;
+    return 0;
+}
+
+/* Build and publish deferred symbol-name keys.  Lookups can run on several
+ * threads, so one caller claims the build and publishes only complete,
+ * read-only data; the others continue without it. */
+static void loaded_symbol_names_index(const struct loaded_obj *const_obj)
+{
+    struct loaded_obj *obj = (struct loaded_obj *)(uintptr_t)const_obj;
+    struct loaded_obj symbols;
+
+    if (runtime_atomic_load32(&obj->symbol_name_state) !=
+            LOADED_SYMBOL_NAMES_DEFERRED ||
+        runtime_atomic_compare_exchange32(
+            &obj->symbol_name_state, LOADED_SYMBOL_NAMES_DEFERRED,
+            LOADED_SYMBOL_NAMES_CLAIMED) != LOADED_SYMBOL_NAMES_DEFERRED)
+        return;
+    ldr_memcpy(&symbols, obj, sizeof(symbols));
+    /* Versions were already admitted and keyed. */
+    symbols.versym = NULL;
+    symbols.versym_admitted_count = 0;
+    symbols.version_index = NULL;
+    symbols.version_name_index = NULL;
+    symbols.runtime_symbol_name_mapping = NULL;
+    if (build_loaded_symbol_name_keys(&symbols) < 0)
+        return;
+    obj->runtime_symbol_name_mapping_size =
+        symbols.runtime_symbol_name_mapping_size;
+    obj->runtime_symbol_name_mapping = symbols.runtime_symbol_name_mapping;
+    __atomic_store_n(&obj->symbol_name_keys, symbols.symbol_name_keys,
+                     __ATOMIC_RELEASE);
+    __atomic_store_n(&obj->symbol_name_index, symbols.symbol_name_index,
+                     __ATOMIC_RELEASE);
+}
+
+/* End demand filling before the first target instruction.  From here on the
+ * tables are read-only and may be consulted by any thread. */
+static int loaded_symbol_names_seal(struct loaded_obj *objs, int nobj)
+{
+    g_symbol_name_demand_fill = 0;
+    for (int i = 0; i < nobj; i++)
+        if (objs[i].runtime_sparse_name_mapping &&
+            mprotect(objs[i].runtime_sparse_name_mapping,
+                     objs[i].runtime_sparse_name_mapping_size,
+                     PROT_READ) < 0)
+            return -1;
+    return 0;
+}
+
+/* Racing updates may lose a charge.  That only delays the index slightly. */
+static void loaded_symbol_name_work_charge(const struct loaded_obj *const_obj,
+                                           size_t bytes)
+{
+    struct loaded_obj *obj = (struct loaded_obj *)(uintptr_t)const_obj;
+    uint64_t work;
+
+    if (runtime_atomic_load32(&obj->symbol_name_state) !=
+        LOADED_SYMBOL_NAMES_DEFERRED)
+        return;
+    work = __atomic_load_n(&obj->symbol_name_work, __ATOMIC_RELAXED);
+    work += (uint64_t)bytes + LOADED_SYMBOL_NAME_WORK_OVERHEAD;
+    __atomic_store_n(&obj->symbol_name_work, work, __ATOMIC_RELAXED);
+    if (work >= obj->symbol_name_work_limit)
+        loaded_symbol_names_index(obj);
+}
+
+/* Return the admitted key of one symbol of an object whose string and symbol
+ * tables are immutable, computing it in *scratch while keys are deferred.
+ * NULL means that the object has no admitted key. */
+static const struct loaded_symbol_name_key *loaded_symbol_name_key_at(
+    const struct loaded_obj *obj, uint32_t symbol_index,
+    struct loaded_symbol_name_key *scratch)
+{
+    const struct loaded_symbol_name_key *keys = loaded_symbol_name_keys(obj);
+    struct loaded_symbol_name_key *sparse;
+    size_t work_budget;
+
+    if (keys)
+        return &keys[symbol_index];
+    if (!loaded_symbol_names_deferred(obj))
+        return NULL;
+    sparse = (struct loaded_symbol_name_key *)
+        obj->runtime_sparse_name_mapping;
+    if (sparse) {
+        sparse += symbol_index;
+        /* Zero marks an absent entry.  A name which really hashes to zero is
+         * merely recomputed. */
+        if (sparse->gnu_hash != 0)
+            return sparse;
+    }
+    work_budget = obj->dynstr_size;
+    if (loaded_symbol_name_key_direct(
+            obj, obj->dynsym[symbol_index].st_name, scratch,
+            &work_budget) != 1)
+        return NULL;
+    if (sparse && g_symbol_name_demand_fill)
+        *sparse = *scratch;
+    loaded_symbol_name_work_charge(obj, scratch->length);
+    return scratch;
+}
+
 static int loaded_object_name_capacity(const struct loaded_obj *obj,
                                        const char *name,
                                        size_t *capacity_out)
@@ -22764,22 +23037,29 @@ static int loaded_object_name_query_init(
 {
     uintptr_t key_address;
     uintptr_t mapping_address;
+    size_t mapping_size;
     uintptr_t name_address;
     uintptr_t table_address;
     size_t key_offset;
     size_t name_offset;
     size_t remaining;
 
-    if (!obj || !key || !query || !obj->runtime_symbol_name_mapping ||
-        obj->runtime_symbol_name_mapping_size < sizeof(*key) ||
-        !loaded_object_name_capacity(obj, name, &remaining))
+    if (!obj || !key || !query)
         return 0;
     key_address = (uintptr_t)key;
-    mapping_address = (uintptr_t)obj->runtime_symbol_name_mapping;
-    if (key_address < mapping_address)
+    mapping_address = (uintptr_t)obj->runtime_version_name_mapping;
+    mapping_size = obj->runtime_version_name_mapping_size;
+    if (mapping_address == 0 || key_address < mapping_address ||
+        key_address - mapping_address >= mapping_size) {
+        mapping_address = (uintptr_t)obj->runtime_symbol_name_mapping;
+        mapping_size = obj->runtime_symbol_name_mapping_size;
+    }
+    if (mapping_address == 0 || mapping_size < sizeof(*key) ||
+        !loaded_object_name_capacity(obj, name, &remaining) ||
+        key_address < mapping_address)
         return 0;
     key_offset = (size_t)(key_address - mapping_address);
-    if (key_offset > obj->runtime_symbol_name_mapping_size - sizeof(*key))
+    if (key_offset > mapping_size - sizeof(*key))
         return 0;
     table_address = (uintptr_t)obj->dynstr;
     name_address = (uintptr_t)name;
@@ -22850,6 +23130,7 @@ static int symbol_lookup_query_init_dynsym(
     struct symbol_lookup_query *query)
 {
     const struct loaded_symbol_name_key *key = NULL;
+    struct loaded_symbol_name_key scratch;
     const Elf64_Sym *symbol;
     const char *name;
 
@@ -22860,9 +23141,9 @@ static int symbol_lookup_query_init_dynsym(
         !(symbol = loaded_dynsym(obj, symbol_index)) ||
         !(name = loaded_symbol_name(obj, symbol)))
         return 0;
-    if (obj->symbol_name_keys && obj->dynstr_readonly &&
-        obj->dynsym_readonly) {
-        key = &obj->symbol_name_keys[symbol_index];
+    if (obj->dynstr_readonly && obj->dynsym_readonly &&
+        (key = loaded_symbol_name_key_at(
+             obj, symbol_index, &scratch)) != NULL) {
         loaded_object_name_query_from_admitted_key(name, key, query);
         return 1;
     }
@@ -22928,13 +23209,25 @@ static int loaded_symbol_name_eq_query(
 #ifdef DLFREEZE_SYMBOL_LOOKUP_COMPLEXITY_GATE
     g_symbol_name_candidate_checks++;
 #endif
-    if (obj->dynstr_readonly && obj->dynsym_readonly &&
-        obj->symbol_name_keys &&
-        loaded_symbol_table_index(obj, sym, &index)) {
-        const struct loaded_symbol_name_key *key =
-            &obj->symbol_name_keys[index];
+    if (obj->dynstr_readonly && obj->dynsym_readonly) {
+        const struct loaded_symbol_name_key *keys =
+            loaded_symbol_name_keys(obj);
 
-        return loaded_object_name_eq_query(obj, value, key, query);
+        if (keys && loaded_symbol_table_index(obj, sym, &index))
+            return loaded_object_name_eq_query(
+                obj, value, &keys[index], query);
+        if (!keys && loaded_symbol_names_deferred(obj)) {
+            size_t capacity;
+
+            /* Immutable bytes need no fingerprint: compare them directly
+             * and charge the longest prefix this can have read. */
+            if (!loaded_object_name_capacity(obj, value, &capacity) ||
+                query->key.length >= capacity)
+                return 0;
+            loaded_symbol_name_work_charge(
+                obj, query->key.length >> LOADED_SYMBOL_NAME_COMPARE_SHIFT);
+            return memcmp(value, query->name, query->key.length + 1) == 0;
+        }
     }
     return loaded_object_name_eq_query(obj, value, NULL, query);
 }
@@ -23701,7 +23994,7 @@ static int loaded_symbol_name_index_view_init(
     if (!obj || !view)
         return -1;
     memset(view, 0, sizeof(*view));
-    index = obj->symbol_name_index;
+    index = __atomic_load_n(&obj->symbol_name_index, __ATOMIC_ACQUIRE);
     if (!index)
         return 0;
     if (!obj->dynstr_readonly || !obj->dynsym_readonly ||
@@ -23783,6 +24076,9 @@ static int unique_default_exported_symbol(
         !symbol_lookup_query_init(name, &query))
         return UNIQUE_DEFAULT_SYMBOL_MALFORMED;
 
+    /* This query inspects the whole table, so a deferred index pays off at
+     * once.  Without it the scan below remains complete. */
+    loaded_symbol_names_index(obj);
     index_status = loaded_symbol_name_index_view_init(obj, &index_view);
     if (index_status < 0)
         return UNIQUE_DEFAULT_SYMBOL_MALFORMED;
@@ -32046,6 +32342,9 @@ static int relocation_definition_requires_native_glibc_gmon(
 {
     struct symbol_lookup_query query;
 
+    /* Only the admitted target libc can supply the affected definitions. */
+    if (g_target_glibc_libc_obj && owner != g_target_glibc_libc_obj)
+        return 0;
     return !symbol_lookup_query_init_dynsym(
                 requester, sym_index, objs, nobj, &query) ||
            selected_definition_requires_native_glibc_gmon(owner, &query);
@@ -32610,6 +32909,7 @@ static int validate_relocation_record(struct loaded_obj *obj,
         return -1;
     if (name_query_out && sidx != 0) {
         const struct loaded_symbol_name_key *key = NULL;
+        struct loaded_symbol_name_key scratch;
         const char *name;
 
         /* The core rechecked st_name against the live DT_STRTAB extent.
@@ -32617,8 +32917,8 @@ static int validate_relocation_record(struct loaded_obj *obj,
          * writable tables deliberately rebuild from their current bytes. */
         name = obj->dynstr + reference->st_name;
         if (obj->dynstr_readonly && obj->dynsym_readonly &&
-            obj->symbol_name_keys) {
-            key = &obj->symbol_name_keys[sidx];
+            (key = loaded_symbol_name_key_at(
+                 obj, sidx, &scratch)) != NULL) {
             loaded_object_name_query_from_admitted_key(
                 name, key, &name_query);
         } else if (!symbol_lookup_query_init_object_name(
@@ -32662,6 +32962,7 @@ static int admitted_prelinked_relocation_record(
     sidx = ELF64_R_SYM(rel->r_info);
     if (sidx != 0) {
         const struct loaded_symbol_name_key *key = NULL;
+        struct loaded_symbol_name_key scratch;
         const char *name;
 
         if (!symbol_lookup_metadata_declared_immutable(obj) ||
@@ -32671,8 +32972,8 @@ static int admitted_prelinked_relocation_record(
         reference = &obj->dynsym[sidx];
         name = obj->dynstr + reference->st_name;
         if (name_query_out) {
-            if (obj->symbol_name_keys) {
-                key = &obj->symbol_name_keys[sidx];
+            key = loaded_symbol_name_key_at(obj, sidx, &scratch);
+            if (key) {
                 loaded_object_name_query_from_admitted_key(
                     name, key, &name_query);
             } else if (!symbol_lookup_query_init_object_name(
@@ -33132,6 +33433,19 @@ static int apply_prelinked_runtime_reloc_with_value(
             }
             return 0;
         }
+    }
+
+    /* The plan's binding needs only the destination.  Skip rebuilding the
+     * name query, which the common path below consumes for diagnostics. */
+    if (ordinary_value && phase_proven && !g_debug && symbolic_candidate &&
+        !symbolic_ifunc &&
+        admitted_prelinked_relocation_record(
+            obj, rel, NULL, NULL, &relocation_slot)) {
+        relocation_store_u64(
+            relocation_slot,
+            type == ARCH_RELOC_ABS ? *ordinary_value + rel->r_addend
+                                   : *ordinary_value);
+        return 0;
     }
 
     if ((!phase_proven ||
@@ -35722,7 +36036,7 @@ static int parse_dynamic(struct loaded_obj *obj,
     }
     if (build_loaded_version_index(obj) < 0)
         return -1;
-    if (obj->dynsym && build_loaded_symbol_name_keys(obj) < 0)
+    if (obj->dynsym && admit_loaded_symbol_names(obj) < 0)
         return -1;
 
 #define SET_DYNAMIC_ARRAY(have_ptr, address, have_size, byte_size, field, count_field) do { \
@@ -36522,6 +36836,13 @@ static int loaded_object_requires_native_glibc_gmon(
         if (!symbol || symbol->st_shndx != SHN_UNDEF)
             continue;
         name = loaded_symbol_name(obj, symbol);
+        /* Immutable bytes can be compared before they are hashed. */
+        if (name && loaded_symbol_names_deferred(obj) &&
+            !elf_strtab_name_eq(obj->dynstr, obj->dynstr_size,
+                                symbol->st_name, names[0]) &&
+            !elf_strtab_name_eq(obj->dynstr, obj->dynstr_size,
+                                symbol->st_name, names[1]))
+            continue;
         if (!name || !loaded_object_name_query_current(
                          obj, name, &name_query))
             return 1;
@@ -44617,6 +44938,14 @@ static void dl_release_runtime_mapping(struct loaded_obj *obj)
         obj->runtime_symbol_name_mapping_size)
         munmap(obj->runtime_symbol_name_mapping,
                obj->runtime_symbol_name_mapping_size);
+    if (obj && obj->runtime_sparse_name_mapping &&
+        obj->runtime_sparse_name_mapping_size)
+        munmap(obj->runtime_sparse_name_mapping,
+               obj->runtime_sparse_name_mapping_size);
+    if (obj && obj->runtime_version_name_mapping &&
+        obj->runtime_version_name_mapping_size)
+        munmap(obj->runtime_version_name_mapping,
+               obj->runtime_version_name_mapping_size);
     if (obj && obj->runtime_dynamic_semantic_mapping &&
         obj->runtime_dynamic_semantic_mapping_size)
         munmap(obj->runtime_dynamic_semantic_mapping,
@@ -44636,6 +44965,13 @@ static void dl_release_runtime_mapping(struct loaded_obj *obj)
         obj->version_index = NULL;
         obj->runtime_symbol_name_mapping = NULL;
         obj->runtime_symbol_name_mapping_size = 0;
+        obj->runtime_sparse_name_mapping = NULL;
+        obj->runtime_sparse_name_mapping_size = 0;
+        obj->runtime_version_name_mapping = NULL;
+        obj->runtime_version_name_mapping_size = 0;
+        obj->symbol_name_state = LOADED_SYMBOL_NAMES_EAGER;
+        obj->symbol_name_work = 0;
+        obj->symbol_name_work_limit = 0;
         obj->symbol_name_keys = NULL;
         obj->symbol_name_index = NULL;
         obj->version_name_index = NULL;
@@ -50379,6 +50715,7 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
 
     /* 3. Parse PT_DYNAMIC for each object */
     ldr_dbg("[loader] parsing dynamic sections...\n");
+    g_symbol_name_demand_fill = 1;
     for (int i = 0; i < nobj; i++) {
         if (parse_dynamic(&objs[i], &metas[idx_map[i]]) < 0) {
             ldr_err("malformed dynamic metadata in", objs[i].name);

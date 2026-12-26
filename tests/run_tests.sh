@@ -7211,6 +7211,32 @@ test_runtime_probe_gate() {
     rm -rf "$root" "$src" "$helper"
 }
 
+# Startup computes symbol-name keys on demand for large immutable tables.
+# Every lookup must agree with the eagerly built index.
+test_symbol_name_demand_gate() {
+    echo "--- demand-computed symbol-name keys ---"
+    local helper="$BUILD/symbol_name_demand_gate" libc
+
+    if ! gcc -Wall -Wextra -Werror -O1 -D_GNU_SOURCE -Iinclude \
+            -fno-stack-protector -ffunction-sections -fdata-sections \
+            -Wl,--gc-sections -o "$helper" tests/symbol_name_demand_gate.c \
+            src/lazy_trampoline.S -ldl -pthread; then
+        fail "demand-computed symbol-name keys" "gate compile failed"
+        return
+    fi
+    libc=$(ldd "$helper" 2>/dev/null |
+        awk '$1 ~ /^libc\./ && $3 ~ /^\// { print $3 }')
+    if [ ! -r "$libc" ]; then
+        skip "demand-computed symbol-name keys" "cannot locate the native libc"
+    elif run_with_timeout_seconds 60 "$helper" "$libc"; then
+        pass "demand-computed symbol-name keys match the complete index"
+    else
+        fail "demand-computed symbol-name keys" \
+            "lookups differ, a sealed table changed, or work was unbounded"
+    fi
+    rm -f "$helper"
+}
+
 # POSIX record locks are process-associated: exec preserves them, while fork
 # does not transfer ownership to the child.  The default direct path must
 # therefore enter the target in the caller-assigned process.  Also exercise
@@ -33666,6 +33692,7 @@ test_vfs_dir_handle_registry
 test_direct_handoff_once
 test_direct_fortify_readonly_area
 test_runtime_probe_gate
+test_symbol_name_demand_gate
 test_direct_inherited_posix_lock
 test_supervisor_signal_forwarding
 test_supervisor_inherited_sigchld
