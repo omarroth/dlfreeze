@@ -9234,6 +9234,7 @@ static enum dlfrz_glibc_layout_id elf_glibc_layout(const char *path,
         goto out;
     layout = dlfrz_glibc_layout_lookup(
         identity.machine, identity.global_ro_size, identity.global_size);
+    minor = dlfrz_glibc_interp_release_minor(layout, minor);
     {
         if (minor < 0 ||
             !dlfrz_glibc_layout_release_is_supported(layout, minor) ||
@@ -9416,8 +9417,9 @@ static int direct_runtime_supported(
                  opts->deps->libs[i].path, hook_offset)) &&
             elf_defines_symbol(opts->deps->libs[i].path,
                                "gnu_get_libc_version") &&
-            elf_defines_symbol(opts->deps->libs[i].path,
-                               "__libc_early_init"))
+            (dlfrz_glibc_2_31_layout(glibc_layout) ||
+             elf_defines_symbol(opts->deps->libs[i].path,
+                                "__libc_early_init")))
             return packed_runtime_passes_loader_validation(
                 opts, source_plan);
     }

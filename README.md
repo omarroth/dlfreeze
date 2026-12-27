@@ -78,7 +78,7 @@ stdlib=$(python3 -I -c 'import sysconfig; print(sysconfig.get_path("stdlib"))')
 1. **Dependency resolution** — For interpreter-bearing targets, a BFS walk over `DT_NEEDED` entries applies ABI validation, content-based target-libc identification, bounded GNU legacy/compatibility/version-1.1 cache lookup, exact musl prefix/path-file replacement semantics, and target-specific `$ORIGIN`/`DT_RPATH`/`DT_RUNPATH` ordering. A fully static target has an empty closure. An unknown interpreter is extraction-only and admitted solely when both it and the main executable have empty `DT_NEEDED` closures, so no unknown search policy is inferred. No distribution library directories are guessed; missing or incompatible required libraries, cache misses that require private GNU defaults, and other unknown loader search ABIs are fatal.
 2. **Dynamic-load and resource tracing** (`-t`) — Runs the program under an `LD_PRELOAD` shim that records successful and failed `dlopen()`/`dlmopen()` calls, including their modes and resolved object identities. With `-f`, parent-owned ptrace observation augments the shim at libc's syscall boundary so private, directly-bound opens are captured without application- or pathname-specific rules. Restricted kernels which deny ptrace retain the preload path and report the incomplete low-level coverage under `-v`. The shim needs only libc, so tracing does not add `libdl` to a program which does not load it.
 3. **Packing** — Concatenates the statically-linked bootstrap stub, every collected object (page-aligned), a string table, a manifest, and a 64-byte footer (`DLFREEZ` magic) into a single ELF.
-4. **Runtime — direct load (default)** — For admitted glibc 2.34–2.44, the RHEL 8 family's glibc 2.28, and target-validated musl 1.2.2–1.2.6 shapes, the bootstrap invokes an in-process ELF loader in the original process; it maps segments, resolves relocations, builds runtime state, and serves captured DATA. Validated libc open entry points, including directly-bound private aliases, are routed through the same manifest VFS before target constructors run. An extraction-representable manifest uses early runtime fallback only when `DLFREEZE_SUPERVISED_FALLBACK=1` explicitly enables the speculative supervisor, and never retries after target code runs.
+4. **Runtime — direct load (default)** — For admitted glibc 2.34–2.44, glibc 2.31, the RHEL 8 family's glibc 2.28, and target-validated musl 1.2.2–1.2.6 shapes, the bootstrap invokes an in-process ELF loader in the original process; it maps segments, resolves relocations, builds runtime state, and serves captured DATA. Validated libc open entry points, including directly-bound private aliases, are routed through the same manifest VFS before target constructors run. An extraction-representable manifest uses early runtime fallback only when `DLFREEZE_SUPERVISED_FALLBACK=1` explicitly enables the speculative supervisor, and never retries after target code runs.
 5. **Runtime — extraction compatibility** (`-x`, a fully static target, or an unsupported default target) — The bootstrap extracts files to a private tmpdir. It executes a static target directly, uses normal kernel `PT_INTERP` startup when the installed interpreter is byte-identical, and otherwise invokes a recognized bundled interpreter. A dependency-free unknown interpreter requires the byte-identical original path and is never invoked through a guessed loader CLI. Captured DATA and path identities which extraction cannot reproduce remain direct-only.
 
 While packing, the same validators which the loader applies at startup check
@@ -109,7 +109,7 @@ arm64. CI runs the test suite on many of them, not all:
 
 | Family | Releases |
 |---|---|
-| Debian, Ubuntu | Debian 12, 13 and testing; Ubuntu 22.04, 24.04, 25.04 and 25.10 |
+| Debian, Ubuntu | Debian 11–13 and testing; Ubuntu 20.04, 22.04, 24.04, 25.04 and 25.10 |
 | RHEL | AlmaLinux 8–10; Rocky Linux and Oracle Linux 8–9 |
 | Fedora, Amazon | Fedora 40–43; Amazon Linux 2023 |
 | Alpine | 3.14, 3.16, 3.18, 3.20–3.22 and edge |
@@ -117,8 +117,8 @@ arm64. CI runs the test suite on many of them, not all:
 
 These use extraction instead:
 
-- Debian 11, Ubuntu 18.04 and 20.04, CentOS 7, and Amazon Linux 2, whose
-  glibc is older than 2.34 (the RHEL 8 family's 2.28 is supported separately).
+- Ubuntu 18.04, CentOS 7, and Amazon Linux 2, whose glibc is too old. Below
+  2.34, only 2.31 and the RHEL 8 family's 2.28 are supported.
 - Fedora Rawhide, because development snapshots of glibc are refused.
 - openSUSE Tumbleweed on x86-64, whose shadow-stack startup code is not
   validated.

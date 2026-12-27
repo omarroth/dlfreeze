@@ -842,6 +842,13 @@ elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
     fetch_upx_from_github || true
 elif [ -f /etc/debian_version ]; then
     export DEBIAN_FRONTEND=noninteractive
+    if grep -q '^VERSION_CODENAME=bullseye$' /etc/os-release; then
+        # Past support, its mirrors no longer match their own index.  The
+        # image names the snapshot which it was built from in comments.
+        sed -i '/^deb /d; s/^# deb http/deb http/' /etc/apt/sources.list
+        echo 'Acquire::Check-Valid-Until "false";' \
+            >/etc/apt/apt.conf.d/99snapshot
+    fi
     if ! apt-get update -qq 2>/dev/null; then
         # Older Ubuntu releases may have moved to old-releases.ubuntu.com
         sed -i 's|archive.ubuntu.com|old-releases.ubuntu.com|g' /etc/apt/sources.list

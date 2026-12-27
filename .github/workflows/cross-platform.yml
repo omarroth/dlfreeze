@@ -29,6 +29,7 @@ on:
           - alpine-3.18
           - alpine-3.20
           - alpine-edge
+          - debian-11
           - debian-12
           - debian-trixie
           - fedora-41
@@ -65,7 +66,7 @@ jobs:
         include:
           # x86_64
           - { env: ubuntu-18.04,   image: "ubuntu:18.04",            arch: amd64, direct: "0" }
-          - { env: ubuntu-20.04,   image: "ubuntu:20.04",            arch: amd64, direct: "0" }
+          - { env: ubuntu-20.04,   image: "ubuntu:20.04",            arch: amd64, direct: "1" }
           - { env: ubuntu-22.04,   image: "ubuntu:22.04",            arch: amd64, direct: "1" }
           - { env: ubuntu-24.04,   image: "ubuntu:24.04",            arch: amd64, direct: "1" }
           - { env: ubuntu-25.10,   image: "ubuntu:25.10",            arch: amd64, direct: "1" }
@@ -73,6 +74,7 @@ jobs:
           - { env: alpine-3.18,    image: "alpine:3.18",             arch: amd64, direct: "1" }
           - { env: alpine-3.20,    image: "alpine:3.20",             arch: amd64, direct: "1" }
           - { env: alpine-edge,    image: "alpine:edge",             arch: amd64, direct: "1" }
+          - { env: debian-11,      image: "debian:11",               arch: amd64, direct: "1" }
           - { env: debian-12,      image: "debian:12",               arch: amd64, direct: "1" }
           - { env: debian-trixie,  image: "debian:trixie",           arch: amd64, direct: "1" }
           - { env: fedora-41,      image: "fedora:41",               arch: amd64, direct: "1" }
@@ -84,7 +86,7 @@ jobs:
           - { env: arch-latest,    image: "archlinux:latest",        arch: amd64, direct: "1" }
           # aarch64 (native GitHub-hosted arm64 runner)
           - { env: ubuntu-18.04,   image: "ubuntu:18.04",            arch: arm64, direct: "0" }
-          - { env: ubuntu-20.04,   image: "ubuntu:20.04",            arch: arm64, direct: "0" }
+          - { env: ubuntu-20.04,   image: "ubuntu:20.04",            arch: arm64, direct: "1" }
           - { env: ubuntu-22.04,   image: "ubuntu:22.04",            arch: arm64, direct: "1" }
           - { env: ubuntu-24.04,   image: "ubuntu:24.04",            arch: arm64, direct: "1" }
           - { env: ubuntu-25.10,   image: "ubuntu:25.10",            arch: arm64, direct: "1" }
@@ -92,6 +94,7 @@ jobs:
           - { env: alpine-3.18,    image: "alpine:3.18",             arch: arm64, direct: "1" }
           - { env: alpine-3.20,    image: "alpine:3.20",             arch: arm64, direct: "1" }
           - { env: alpine-edge,    image: "alpine:edge",             arch: arm64, direct: "1" }
+          - { env: debian-11,      image: "debian:11",               arch: arm64, direct: "1" }
           - { env: debian-12,      image: "debian:12",               arch: arm64, direct: "1" }
           - { env: debian-trixie,  image: "debian:trixie",           arch: arm64, direct: "1" }
           - { env: fedora-41,      image: "fedora:41",               arch: arm64, direct: "1" }
@@ -170,7 +173,7 @@ jobs:
         include:
           # x86_64
           - { env: ubuntu-18.04,   image: "ubuntu:18.04",            arch: amd64, direct: "0" }
-          - { env: ubuntu-20.04,   image: "ubuntu:20.04",            arch: amd64, direct: "0" }
+          - { env: ubuntu-20.04,   image: "ubuntu:20.04",            arch: amd64, direct: "1" }
           - { env: ubuntu-22.04,   image: "ubuntu:22.04",            arch: amd64, direct: "1" }
           - { env: ubuntu-24.04,   image: "ubuntu:24.04",            arch: amd64, direct: "1" }
           - { env: ubuntu-25.10,   image: "ubuntu:25.10",            arch: amd64, direct: "1" }
@@ -178,6 +181,7 @@ jobs:
           - { env: alpine-3.18,    image: "alpine:3.18",             arch: amd64, direct: "1" }
           - { env: alpine-3.20,    image: "alpine:3.20",             arch: amd64, direct: "1" }
           - { env: alpine-edge,    image: "alpine:edge",             arch: amd64, direct: "1" }
+          - { env: debian-11,      image: "debian:11",               arch: amd64, direct: "1" }
           - { env: debian-12,      image: "debian:12",               arch: amd64, direct: "1" }
           - { env: debian-trixie,  image: "debian:trixie",           arch: amd64, direct: "1" }
           - { env: fedora-41,      image: "fedora:41",               arch: amd64, direct: "1" }
@@ -189,7 +193,7 @@ jobs:
           - { env: arch-latest,    image: "archlinux:latest",        arch: amd64, direct: "1" }
           # aarch64
           - { env: ubuntu-18.04,   image: "ubuntu:18.04",            arch: arm64, direct: "0" }
-          - { env: ubuntu-20.04,   image: "ubuntu:20.04",            arch: arm64, direct: "0" }
+          - { env: ubuntu-20.04,   image: "ubuntu:20.04",            arch: arm64, direct: "1" }
           - { env: ubuntu-22.04,   image: "ubuntu:22.04",            arch: arm64, direct: "1" }
           - { env: ubuntu-24.04,   image: "ubuntu:24.04",            arch: arm64, direct: "1" }
           - { env: ubuntu-25.10,   image: "ubuntu:25.10",            arch: arm64, direct: "1" }
@@ -197,6 +201,7 @@ jobs:
           - { env: alpine-3.18,    image: "alpine:3.18",             arch: arm64, direct: "1" }
           - { env: alpine-3.20,    image: "alpine:3.20",             arch: arm64, direct: "1" }
           - { env: alpine-edge,    image: "alpine:edge",             arch: arm64, direct: "1" }
+          - { env: debian-11,      image: "debian:11",               arch: arm64, direct: "1" }
           - { env: debian-12,      image: "debian:12",               arch: arm64, direct: "1" }
           - { env: debian-trixie,  image: "debian:trixie",           arch: arm64, direct: "1" }
           - { env: fedora-41,      image: "fedora:41",               arch: arm64, direct: "1" }

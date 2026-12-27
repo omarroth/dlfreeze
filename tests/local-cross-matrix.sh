@@ -171,6 +171,7 @@ ENVS=(
     "alpine-3.20|alpine:3.20"
     "alpine-3.22|alpine:3.22"
     "alpine-edge|alpine:edge"
+    "debian-11|debian:11"
     "debian-12|debian:12"
     "debian-trixie|debian:trixie"
     "fedora-41|fedora:41"

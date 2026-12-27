@@ -2332,25 +2332,16 @@ static int install_crash_handlers(struct crash_handler_state *state)
 #define GLRO_SIZE        8192
 #define GL_SIZE          8192
 
-/* Offsets in _rtld_global_ro, stable across 2.34–2.44.  2.28 has no
- * _dl_minsigstacksize, so every later member sits one word lower there. */
+/* Offsets in _rtld_global_ro, stable across 2.34–2.44.  2.28 and 2.31 have
+ * no _dl_minsigstacksize, so every later member sits one word lower there. */
 #define GLRO_DL_PAGESIZE_OFF    24           /* offset 0x18             */
 #define GLRO_DL_MINSIGSTKSZ_OFF 32           /* _dl_minsigstacksize     */
-static int g_glibc_split_pthread;            /* RHEL 8's 2.28 is admitted */
+static int g_glibc_split_pthread;            /* RHEL 8's 2.28, or 2.31 */
+static int g_glibc_2_31;                     /* upstream 2.31 */
 #define GLRO_DL_SHIFT           (g_glibc_split_pthread ? 8 : 0)
 #define GLRO_DL_CLKTCK_OFF      (64 - GLRO_DL_SHIFT)
 #define GLRO_DL_FPU_CONTROL_OFF (0x58 - GLRO_DL_SHIFT)
 #define GLRO_DL_AUXV_OFF        (104 - GLRO_DL_SHIFT)
-/* 2.28 only: its libc finds vDSO functions and internal modules through
- * these two members, once _dl_profile_output says that rtld is active. */
-#if defined(__aarch64__)
-#define GLRO_2_28_SYSINFO_MAP_OFF   480
-#define GLRO_2_28_LOOKUP_SYMBOL_OFF 512
-#else
-#define GLRO_2_28_SYSINFO_MAP_OFF   584
-#define GLRO_2_28_LOOKUP_SYMBOL_OFF 616
-#endif
-
 /* Version-dependent offset profile for glibc _rtld_global{,_ro}.
  * Fields set to -1 are absent in that glibc version and skipped. */
 struct glibc_ver_offsets {
@@ -2374,6 +2365,10 @@ struct glibc_ver_offsets {
     int gl_rtld_lock_recursive;   /* -1 if removed (glibc ≥ 2.34) */
     int gl_rtld_unlock_recursive;
     int gl_make_stack_executable; /* -1 if absent or unused */
+    /* Split libpthread only: libc finds vDSO functions and internal modules
+     * through these two _rtld_global_ro members. */
+    int glro_sysinfo_map;
+    int glro_lookup_symbol;
 };
 
 /* glibc 2.17–2.28 (x86-64): _rtld_global_ro=440B, _rtld_global=3960B
@@ -2422,7 +2417,9 @@ static const struct glibc_ver_offsets glibc_2_29 = {
     .gl_stack_cache        = -1,
     .gl_rtld_lock_recursive   = 3848,  /* 0xf08 */
     .gl_rtld_unlock_recursive = 3856,  /* 0xf10 */
-    .gl_make_stack_executable = -1,
+    .gl_make_stack_executable = 3888,
+    .glro_sysinfo_map      = 408,
+    .glro_lookup_symbol    = 480,
 };
 
 /* glibc 2.31 x86-64 544/4000 rtld shape.  Relative to the 536/3992
@@ -2448,7 +2445,9 @@ static const struct glibc_ver_offsets glibc_x86_rtld_544_4000 = {
     .gl_stack_cache        = -1,
     .gl_rtld_lock_recursive   = 3848,  /* 0xf08 */
     .gl_rtld_unlock_recursive = 3856,  /* 0xf10 */
-    .gl_make_stack_executable = -1,
+    .gl_make_stack_executable = 3888,
+    .glro_sysinfo_map      = 416,
+    .glro_lookup_symbol    = 488,
 };
 
 /* glibc 2.27 (AArch64): _rtld_global_ro=520B, _rtld_global=4088B
@@ -2478,35 +2477,57 @@ static const struct glibc_ver_offsets glibc_aarch64_2_27 = {
     .gl_make_stack_executable = 0xf90,
 };
 
-/* glibc 2.31 AArch64 624/4152 rtld shape.  This older startup shape expects
- * recursive rtld lock callbacks plus _dl_make_stack_executable in
- * _rtld_global.  It differs from both x86-64 and the glibc 2.27 AArch64
- * shape, so the target ld.so sizes nominate it explicitly.
- * Fixture provenance: Ubuntu 20.04 arm64. */
+/* glibc 2.31 AArch64: Ubuntu 20.04's 624/4152 rtld shape, and Debian 11's,
+ * which has one more word in both objects. */
 static const struct glibc_ver_offsets glibc_aarch64_2_31 = {
     .glro_tls_static_size  = -1,
     .glro_tls_static_align = -1,
-    .glro_debug_printf     = -1,
-    .glro_mcount           = -1,
-    .glro_open             = -1,
-    .glro_close            = -1,
+    .glro_debug_printf     = 552,
+    .glro_mcount           = 560,
+    .glro_open             = 576,
+    .glro_close            = 584,
     .glro_catch_error      = -1,
     .glro_error_free       = -1,
     .glro_find_object      = -1,
-    .gl_tls_static_size    = -1,
-    .gl_tls_static_align   = -1,
-    .gl_stack_flags        = -1,
+    .gl_tls_static_size    = 4088,
+    .gl_tls_static_align   = 4104,
+    .gl_stack_flags        = 4056,
     .gl_stack_used         = -1,
     .gl_stack_user         = -1,
     .gl_stack_cache        = -1,
-    .gl_rtld_lock_recursive   = 0xfc0,
-    .gl_rtld_unlock_recursive = 0xfc8,
-    .gl_make_stack_executable = 0xfd0,
+    .gl_rtld_lock_recursive   = 4032,
+    .gl_rtld_unlock_recursive = 4040,
+    .gl_make_stack_executable = 4048,
+    .glro_sysinfo_map      = 512,
+    .glro_lookup_symbol    = 568,
 };
 
-/* RHEL 8 family (glibc 2.28): TLS geometry lives in _rtld_global with
- * _dl_tls_static_used between size and alignment, and libpthread keeps its
- * stack lists to itself.  The callbacks below are the ones ld.so publishes
+static const struct glibc_ver_offsets glibc_aarch64_rtld_632_4160 = {
+    .glro_tls_static_size  = -1,
+    .glro_tls_static_align = -1,
+    .glro_debug_printf     = 560,
+    .glro_mcount           = 568,
+    .glro_open             = 584,
+    .glro_close            = 592,
+    .glro_catch_error      = -1,
+    .glro_error_free       = -1,
+    .glro_find_object      = -1,
+    .gl_tls_static_size    = 4088,
+    .gl_tls_static_align   = 4104,
+    .gl_stack_flags        = 4056,
+    .gl_stack_used         = -1,
+    .gl_stack_user         = -1,
+    .gl_stack_cache        = -1,
+    .gl_rtld_lock_recursive   = 4032,
+    .gl_rtld_unlock_recursive = 4040,
+    .gl_make_stack_executable = 4048,
+    .glro_sysinfo_map      = 520,
+    .glro_lookup_symbol    = 576,
+};
+
+/* The RHEL 8 family's 2.28, and 2.31: TLS geometry lives in _rtld_global
+ * with _dl_tls_static_used between size and alignment, and libpthread keeps
+ * its stack lists to itself.  The callbacks below are the ones ld.so publishes
  * before libpthread replaces some of them. */
 static const struct glibc_ver_offsets glibc_x86_rtld_688_4152 = {
     .glro_tls_static_size  = -1,
@@ -2527,6 +2548,8 @@ static const struct glibc_ver_offsets glibc_x86_rtld_688_4152 = {
     .gl_rtld_lock_recursive   = 4016,
     .gl_rtld_unlock_recursive = 4024,
     .gl_make_stack_executable = 4040,
+    .glro_sysinfo_map      = 584,
+    .glro_lookup_symbol    = 616,
 };
 
 static const struct glibc_ver_offsets glibc_aarch64_rtld_584_4336 = {
@@ -2548,6 +2571,8 @@ static const struct glibc_ver_offsets glibc_aarch64_rtld_584_4336 = {
     .gl_rtld_lock_recursive   = 4208,
     .gl_rtld_unlock_recursive = 4216,
     .gl_make_stack_executable = 4224,
+    .glro_sysinfo_map      = 480,
+    .glro_lookup_symbol    = 512,
 };
 
 /* glibc 2.35 AArch64 704/4488 rtld shape.
@@ -4304,7 +4329,7 @@ static void *glro_dl_open(const char *name, int mode, const void *caller,
 /* _dl_close — no-op */
 static void glro_dl_close(void *map) { (void)map; }
 
-/* The RHEL 8 family's libc has no dlfcn hook for the case where rtld is
+/* The libc of 2.28 and 2.31 has no dlfcn hook for the case where rtld is
  * active.  It calls these rtld entry points instead, treating the returned
  * map as an opaque handle (implemented next to the dlfcn hook). */
 static int glibc_split_catch_error(const char **objname,
@@ -5228,14 +5253,15 @@ static void fixup_rtld_for_glibc(const struct glibc_ver_offsets *o)
             (void *)glibc_split_dl_open;
         *(void **)(g_fake_rtld_global_ro + o->glro_close) =
             (void *)glibc_split_dl_close;
-        *(void **)(g_fake_rtld_global_ro + o->glro_catch_error) =
-            (void *)glibc_split_catch_error;
-        *(void **)(g_fake_rtld_global_ro + GLRO_2_28_LOOKUP_SYMBOL_OFF) =
+        if (o->glro_catch_error >= 0)
+            *(void **)(g_fake_rtld_global_ro + o->glro_catch_error) =
+                (void *)glibc_split_catch_error;
+        *(void **)(g_fake_rtld_global_ro + o->glro_lookup_symbol) =
             (void *)glibc_split_lookup_symbol;
         /* Any map but the vDSO's reaches the callback as a dlopen handle,
          * so the empty namespace head can stand for the vDSO. */
         if (g_kernel_sysinfo_ehdr)
-            *(void **)(g_fake_rtld_global_ro + GLRO_2_28_SYSINFO_MAP_OFF) =
+            *(void **)(g_fake_rtld_global_ro + o->glro_sysinfo_map) =
                 g_fake_link_map;
         g_fake_dl_starting_up = 1;
     }
@@ -5295,6 +5321,8 @@ glibc_offsets_for_layout(enum dlfrz_glibc_layout_id layout, int glibc_minor)
         return &glibc_x86_rtld_544_4000;
     case DLFRZ_GLIBC_AARCH64_2_31:
         return &glibc_aarch64_2_31;
+    case DLFRZ_GLIBC_AARCH64_RTLD_632_4160:
+        return &glibc_aarch64_rtld_632_4160;
     case DLFRZ_GLIBC_AARCH64_2_35_LARGE:
         return &glibc_aarch64_2_35_large_pthread;
     case DLFRZ_GLIBC_AARCH64_RTLD_672_4520:
@@ -5417,8 +5445,8 @@ static int scan_glibc_2_minor(const char *buf, size_t len)
     return max_minor;
 }
 
-/* 2.28 keeps the static TLS size and alignment in _rtld_global, on either
- * side of _dl_tls_static_used.  ld.so's own exported accessor names both. */
+/* 2.28 and 2.31 keep the static TLS size and alignment in _rtld_global, on
+ * either side of _dl_tls_static_used.  ld.so's own exported accessor names both. */
 static int glibc_split_tls_geometry_valid(
     const struct dlfrz_elf64_dyn_view *view,
     const struct dlfrz_glibc_rtld_identity *identity,
@@ -5586,6 +5614,8 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
         /* A highest GLIBC_2.* symbol version is only an ABI floor.  It must
          * never substitute for a positive runtime release identity, even in
          * a stale or post-packaging-mutated direct artifact. */
+        release_minor =
+            dlfrz_glibc_interp_release_minor(layout, release_minor);
         if (release_minor < 0) {
             ldr_dbg("[loader] missing stable glibc release identity\n");
             return NULL;
@@ -5610,6 +5640,7 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
         glibc_offsets_for_layout(layout, glibc_minor);
 
     g_glibc_split_pthread = dlfrz_glibc_split_pthread_layout(layout);
+    g_glibc_2_31 = dlfrz_glibc_2_31_layout(layout);
     if (!offsets) {
         ldr_dbg("[loader] unsupported glibc private rtld layout\n");
         ldr_dbg_hex("[loader]   _rtld_global_ro size=0x", glro_size);
@@ -5660,6 +5691,14 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
         return NULL;
     }
     if (g_glibc_split_pthread &&
+        (!glibc_private_field_fits(
+             offsets->glro_sysinfo_map, sizeof(void *), glro_size) ||
+         !glibc_private_field_fits(
+             offsets->glro_lookup_symbol, sizeof(void *), glro_size))) {
+        ldr_dbg("[loader] glibc private rtld field exceeds identity\n");
+        return NULL;
+    }
+    if (g_glibc_split_pthread &&
         !glibc_split_tls_geometry_valid(&view, &identity, offsets)) {
         ldr_dbg("[loader] target rtld TLS geometry accessor disagrees\n");
         return NULL;
@@ -5683,7 +5722,9 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
         ldr_dbg("[loader] missing exact target x86 CPU-feature contract\n");
         return NULL;
     }
-    if (!x86_cet_target_contract_valid(
+    /* 2.31 only knows a shadow-stack interface which never reached a released
+     * kernel, so it always runs without one: the contract stays empty. */
+    if (!g_glibc_2_31 && !x86_cet_target_contract_valid(
             elf, elf_size, &identity, &g_glibc_x86_cpu_contract,
             &g_x86_cet_contract)) {
         ldr_dbg("[loader] ambiguous target x86 CET startup contract\n");
@@ -5778,7 +5819,7 @@ static int embedded_glibc_libc_release_matches(
     const struct dlfrz_lib_meta *metas,
     uint32_t num_entries, int interpreter_minor)
 {
-    int found = 0;
+    const struct dlfrz_entry *found = NULL;
 #if defined(__x86_64__) || defined(__aarch64__)
     struct dlfrz_glibc_getauxval_contract aux_contract;
     struct dlfrz_glibc_rtld_identity interp_identity;
@@ -5842,6 +5883,10 @@ static int embedded_glibc_libc_release_matches(
                  (size_t)view.soname_offset;
         if (strcmp(soname, "libc.so.6") != 0)
             continue;
+        /* One libc may be needed both by name and by path. */
+        if (found && entry->data_offset == found->data_offset &&
+            entry->data_size == found->data_size)
+            continue;
         if (!dlfrz_glibc_elf_release_profile(
                 elf, (size_t)entry->data_size,
                 &libc_minor, &development_release) ||
@@ -5865,7 +5910,7 @@ static int embedded_glibc_libc_release_matches(
 #endif
             )
             return 0;
-        found = 1;
+        found = entry;
     }
 #if defined(__x86_64__)
     if (!found || !g_glibc_x86_cpu_contract_ready ||
@@ -5903,7 +5948,7 @@ static int embedded_glibc_libc_release_matches(
     g_glibc_getauxval_contract = aux_contract;
     g_glibc_getauxval_contract_ready = 1;
 #endif
-    return found;
+    return found != NULL;
 }
 
 static const struct dlfrz_musl_layout *
@@ -7773,13 +7818,14 @@ static int parse_loaded_gnu_properties(struct loaded_obj *obj)
     return 0;
 }
 
-/* glibc refuses to load an object which needs a newer CPU; musl has no such
- * check.  At startup that ends the program, but later, or for a traced
+/* Since 2.33 glibc refuses to load an object which needs a newer CPU; musl
+ * has no such check.  At startup that ends the program, but later, or for a traced
  * library which is only mapped early, it fails just that dlopen. */
 static int object_isa_level_supported(const struct loaded_obj *obj)
 {
 #if defined(__x86_64__)
-    return g_is_musl_runtime || obj->x86_isa_1_needed == 0 ||
+    return g_is_musl_runtime || g_glibc_minor < 33 ||
+           obj->x86_isa_1_needed == 0 ||
            (obj->x86_isa_1_needed & ~x86_host_isa_1()) == 0;
 #else
     (void)obj;
@@ -25196,7 +25242,7 @@ static int loader_shim_replaces_owner(const struct loaded_obj *owner,
             strcmp(owner->admitted_soname, "libdl.so.2") == 0);
 }
 
-/* Only 2.28 may pass no provider: a process without libpthread has a single
+/* Only a split glibc may pass no provider: a process without libpthread has a single
  * thread, for which the loader's static dlerror state is exact. */
 static int bind_target_pthread_key_functions(
     const struct loaded_obj *provider)
@@ -25216,7 +25262,7 @@ static int bind_target_pthread_key_functions(
            g_target_pthread_setspecific ? 0 : -1;
 }
 
-/* 2.28's libpthread replaces the rtld lock callbacks with its own mutex
+/* A separate libpthread replaces the rtld lock callbacks with its own mutex
  * functions on a lock this loader does not use.  Take them back, so that
  * libc keeps excluding concurrent dlopen and dlclose. */
 static void target_object_initialized(const struct loaded_obj *obj)
@@ -25289,9 +25335,10 @@ static int initialize_target_libc_helpers(struct loaded_obj *objs, int nobj)
          * Bind the exact admitted libc object here as well: a global lookup
          * could select an executable/preload definition with an incompatible
          * implementation after the target thread-pointer handoff. */
-        g_target_libc_early_init =
-            (void (*)(bool))required_libc_function(
-                libc_obj, "__libc_early_init");
+        if (!g_glibc_2_31)
+            g_target_libc_early_init =
+                (void (*)(bool))required_libc_function(
+                    libc_obj, "__libc_early_init");
         /* glibc's cached-stack path frees dynamic DTV allocations
          * internally.  Resolve the matching generation-specific allocator
          * and free from the admitted libc object itself, never through an
@@ -25303,7 +25350,8 @@ static int initialize_target_libc_helpers(struct loaded_obj *objs, int nobj)
         g_target_malloc = (void *(*)(size_t))required_libc_function(
             libc_obj, "malloc");
         if (!g_target_tunable_get_val || !g_target_glibc_start_main ||
-            !g_target_libc_early_init || !g_target_free ||
+            (!g_glibc_2_31 && !g_target_libc_early_init) ||
+            !g_target_free ||
             !g_target_malloc)
             return -1;
     }
@@ -26365,7 +26413,7 @@ static int glibc_thread_contract_from_object(
     states[GLIBC_THREAD_LOOKUP_STACK_USER] = glibc_thread_db_field_read(
         &lookups[GLIBC_THREAD_LOOKUP_STACK_USER],
         2 * sizeof(uintptr_t) * CHAR_BIT, &stack_user);
-    /* 2.28's libpthread keeps both stack lists to itself. */
+    /* A separate libpthread keeps both stack lists to itself. */
     descriptors = g_glibc_split_pthread
         ? GLIBC_THREAD_LOOKUP_STACK_USED : GLIBC_THREAD_LOOKUP_COUNT;
     for (int i = 0; i < GLIBC_THREAD_LOOKUP_COUNT; i++) {
@@ -26587,7 +26635,7 @@ static int glibc_aarch64_cfg_instruction(
     return 1;
 }
 
-/* struct pthread's stackblock_size in the RHEL 8 family's 2.28. */
+/* struct pthread's stackblock_size in 2.28 and 2.31. */
 #define GLIBC_SPLIT_STACKBLOCK_SIZE_OFF ((size_t)0x498)
 
 /* __libc_alloca_cutoff reads THREAD_SELF->stackblock_size and divides it by
@@ -27924,9 +27972,12 @@ static int glibc_x86_tcb_contract(const struct loaded_obj *libc_obj)
             64, 512, &code, &length) ||
         !glibc_x86_unique_fs_absolute_disp(
             code, length, 0x8b, 1, &stack_load_offset) ||
-        !glibc_x86_unique_fs_absolute_disp(
-            code, length, g_glibc_split_pthread ? 0x33 : 0x2b, 1,
-            &stack_check_offset) ||
+        /* Older compilers check with xor instead of sub. */
+        (!glibc_x86_unique_fs_absolute_disp(
+             code, length, 0x2b, 1, &stack_check_offset) &&
+         (!g_glibc_split_pthread ||
+          !glibc_x86_unique_fs_absolute_disp(
+              code, length, 0x33, 1, &stack_check_offset))) ||
         stack_load_offset != stack_check_offset)
         return 0;
 
@@ -30322,7 +30373,7 @@ static int glibc_x86_fpu_control_contract(
         unsigned int control_register;
         unsigned int glro_register;
 
-        /* 2.28 still names it _init and enters it through DT_INIT. */
+        /* 2.28 and 2.31 still name it _init and enter it through DT_INIT. */
         if (g_glibc_split_pthread)
             raw = (uintptr_t)libc_obj->init_func;
         else
@@ -30570,7 +30621,36 @@ static int glibc_split_lock_callback_witness(
 #endif
 }
 
-/* The RHEL 8 family's counterpart of glibc_private_rtld_contract().  Its
+/* The vDSO is an optional kernel accelerator rather than correctness
+ * state.  Publish it only when both sides of the private ABI are exact:
+ * libc uniquely identifies its GLRO slot and the kernel image uniquely
+ * exports the architecture's executable clock entry point. */
+static void glibc_vdso_clock_contract(const struct loaded_obj *libc_obj)
+{
+    size_t vdso_clock_offset;
+
+    g_glibc_vdso_clock_offset = -1;
+    g_glibc_vdso_clock = NULL;
+    if (glibc_vdso_clock_field_offset(
+            libc_obj, g_glibc_rtld_global_ro_size,
+            &vdso_clock_offset)) {
+        void *vdso_clock = kernel_vdso_function(
+#if defined(__x86_64__)
+            "__vdso_clock_gettime");
+#elif defined(__aarch64__)
+            "__kernel_clock_gettime");
+#else
+            "");
+#endif
+
+        if (vdso_clock && vdso_clock_offset <= INT_MAX) {
+            g_glibc_vdso_clock_offset = (int)vdso_clock_offset;
+            g_glibc_vdso_clock = vdso_clock;
+        }
+    }
+}
+
+/* The counterpart of glibc_private_rtld_contract() for 2.28 and 2.31.  Its
  * static TLS geometry was already proved from ld.so, and libpthread is the
  * only consumer of the stack flags. */
 static int glibc_split_private_rtld_contract(
@@ -30593,19 +30673,19 @@ static int glibc_split_private_rtld_contract(
         !glibc_target_rtld_field_access(
             libc_obj, "__libc_start_main", 64, 1024,
             "_rtld_global", 0, sizeof(void *))) {
-        ldr_dbg("[loader] glibc 2.28 scalar rtld witness failed\n");
+        ldr_dbg("[loader] split glibc scalar rtld witness failed\n");
         return 0;
     }
     if (!glibc_split_lock_callback_witness(
             libc_obj, o->gl_rtld_lock_recursive) ||
         !glibc_split_lock_callback_witness(
             libc_obj, o->gl_rtld_unlock_recursive)) {
-        ldr_dbg("[loader] glibc 2.28 rtld lock witness failed\n");
+        ldr_dbg("[loader] split glibc rtld lock witness failed\n");
         return 0;
     }
 #if defined(__x86_64__)
     if (!glibc_x86_fpu_control_contract(libc_obj, &target_fpu_control)) {
-        ldr_dbg("[loader] glibc 2.28 FPU control witness failed\n");
+        ldr_dbg("[loader] split glibc FPU control witness failed\n");
         return 0;
     }
 #endif
@@ -30613,13 +30693,16 @@ static int glibc_split_private_rtld_contract(
         if (object_is_target_libpthread(&objs[i]) &&
             !glibc_target_pthread_rtld_field(
                 &objs[i], (size_t)o->gl_stack_flags, sizeof(int))) {
-            ldr_dbg("[loader] glibc 2.28 stack flags witness failed\n");
+            ldr_dbg("[loader] split glibc stack flags witness failed\n");
             return 0;
         }
     }
 #if defined(__x86_64__)
     g_glibc_target_fpu_control = target_fpu_control;
 #endif
+    /* 2.28's libc looks the clock up by itself. */
+    if (g_glibc_2_31)
+        glibc_vdso_clock_contract(libc_obj);
     return 1;
 }
 
@@ -30636,7 +30719,6 @@ static int glibc_private_rtld_contract(
 #if defined(__x86_64__)
     uint16_t target_fpu_control;
 #endif
-    size_t vdso_clock_offset;
 #define GLIBC_RTLD_REQUIRE(expr_, diagnostic_)                              \
     do {                                                                    \
         if (!(expr_)) {                                                     \
@@ -30709,29 +30791,7 @@ static int glibc_private_rtld_contract(
 
 #endif
 
-    /* The vDSO is an optional kernel accelerator rather than correctness
-     * state.  Publish it only when both sides of the private ABI are exact:
-     * libc uniquely identifies its GLRO slot and the kernel image uniquely
-     * exports the architecture's executable clock entry point. */
-    g_glibc_vdso_clock_offset = -1;
-    g_glibc_vdso_clock = NULL;
-    if (glibc_vdso_clock_field_offset(
-            libc_obj, g_glibc_rtld_global_ro_size,
-            &vdso_clock_offset)) {
-        void *vdso_clock = kernel_vdso_function(
-#if defined(__x86_64__)
-            "__vdso_clock_gettime");
-#elif defined(__aarch64__)
-            "__kernel_clock_gettime");
-#else
-            "");
-#endif
-
-        if (vdso_clock && vdso_clock_offset <= INT_MAX) {
-            g_glibc_vdso_clock_offset = (int)vdso_clock_offset;
-            g_glibc_vdso_clock = vdso_clock;
-        }
-    }
+    glibc_vdso_clock_contract(libc_obj);
 
     /* The target-published thread_db descriptors above are the semantic
      * contract for the debugger-visible used/user list heads.  Keep code
@@ -31467,8 +31527,8 @@ static int glibc_x86_rseq_contract(const struct loaded_obj *libc_obj,
 }
 #endif
 
-/* 2.28's libc carries no thread_db descriptors, and a single-threaded
- * program does not load the libpthread which does.  The admitted rtld
+/* The libc of 2.28 and 2.31 carries no thread_db descriptors, and a
+ * single-threaded program does not load the libpthread which does.  The admitted rtld
  * layout, release and libc witnesses select these values; every libpthread
  * which is or becomes part of the process has to publish the same ones. */
 static const struct glibc_thread_contract glibc_split_thread_contract = {
@@ -39968,6 +40028,8 @@ static int init_libc_process_state(struct loaded_obj *objs, int nobj,
 
     /* initialize_target_libc_helpers already required and bound this exact
      * function from the ABI-identified libc before installing target TLS. */
+    if (g_glibc_2_31)
+        return 0; /* Its constructors do all of this. */
     ldr_dbg("[loader] calling __libc_early_init...\n");
     g_target_libc_early_init(true);
     ldr_dbg("[loader] __libc_early_init done\n");
@@ -40898,6 +40960,8 @@ static int initialize_target_x86_cpu_service_contract(
     void *wrapper_file = NULL;
     uint64_t cpu_end;
 
+    if (g_glibc_2_31)
+        return 0; /* There is no initializer to call. */
     if (!obj || !obj->phdr || !g_glibc_x86_cpu_contract_ready ||
         !g_glibc_getauxval_contract_ready ||
         g_glibc_x86_cpu_contract.published_prefix_size == 0 ||
@@ -41408,6 +41472,303 @@ static void target_x86_cpu_probe_child(int result_fd, int result_read_fd,
     target_x86_cpu_probe_child_exit(0);
 }
 
+/* Repeat 2.31's init_cpu_features() for its struct cpu_features.  The result
+ * selects libc's string functions and bounds its feature-specific code, so it
+ * has to match what that ld.so would have stored. */
+enum {
+    CPU_2_31_LEAF_1 = 0,
+    CPU_2_31_LEAF_7 = 1,
+    CPU_2_31_LEAF_80000001 = 2,
+    CPU_2_31_LEAF_D_1 = 3,
+    CPU_2_31_LEAF_80000007 = 4,
+    CPU_2_31_LEAF_80000008 = 5,
+
+    CPU_2_31_AVX_USABLE = 1 << 0,
+    CPU_2_31_AVX2_USABLE = 1 << 1,
+    CPU_2_31_AVX512F_USABLE = 1 << 2,
+    CPU_2_31_FMA_USABLE = 1 << 17,
+    CPU_2_31_FMA4_USABLE = 1 << 18,
+    CPU_2_31_XSAVEC_USABLE = 1 << 22,
+
+    CPU_2_31_I586 = 1 << 0,
+    CPU_2_31_I686 = 1 << 1,
+    CPU_2_31_FAST_REP_STRING = 1 << 2,
+    CPU_2_31_FAST_COPY_BACKWARD = 1 << 3,
+    CPU_2_31_FAST_UNALIGNED_LOAD = 1 << 4,
+    CPU_2_31_FAST_UNALIGNED_COPY = 1 << 5,
+    CPU_2_31_SLOW_BSF = 1 << 6,
+    CPU_2_31_SLOW_SSE4_2 = 1 << 7,
+    CPU_2_31_AVX_FAST_UNALIGNED_LOAD = 1 << 8,
+    CPU_2_31_PREFER_PMINUB = 1 << 10,
+    CPU_2_31_PREFER_NO_VZEROUPPER = 1 << 11,
+    CPU_2_31_PREFER_NO_AVX512 = 1 << 14,
+    CPU_2_31_PREFER_AVX2_STRCMP = 1 << 16, /* Debian */
+
+    CPU_2_31_KIND_INTEL = 1,
+    CPU_2_31_KIND_AMD = 2,
+    CPU_2_31_KIND_OTHER = 3
+};
+
+struct cpu_features_2_31 {
+    uint32_t cpuid[6][4]; /* eax, ebx, ecx, edx */
+    uint32_t feature[2];
+    uint32_t kind;
+    int32_t max_cpuid;
+    uint32_t family;
+    uint32_t model;
+    uint32_t stepping;
+    uint64_t xsave_state_size;
+    uint32_t xsave_state_full_size;
+    uint64_t data_cache_size;
+    uint64_t shared_cache_size;
+    uint64_t non_temporal_threshold;
+};
+_Static_assert(sizeof(struct cpu_features_2_31) ==
+                   DLFRZ_GLIBC_2_31_CPU_FEATURES_SIZE,
+               "glibc 2.31 cpu_features size");
+
+static void x86_2_31_leaf(uint32_t words[4], uint32_t leaf, uint32_t subleaf)
+{
+    x86_cpuid_count(leaf, subleaf, &words[0], &words[1], &words[2],
+                    &words[3]);
+}
+
+/* The usable vector extensions, given the state which the kernel saves. */
+static uint32_t x86_2_31_usable(const struct cpu_features_2_31 *cpu,
+                                uint32_t xcr0)
+{
+    /* { register, cpuid bit, usable bit } of leaf 7 */
+    static const uint8_t avx512[][3] = {
+        { 1, 28, 3 },  { 1, 27, 4 },  { 1, 26, 5 },  { 1, 31, 6 },
+        { 1, 17, 7 },  { 1, 30, 8 },  { 3, 3, 9 },   { 3, 2, 10 },
+        { 2, 12, 11 }, { 1, 21, 12 }, { 2, 1, 13 },  { 2, 6, 14 },
+        { 2, 11, 15 }, { 2, 14, 16 }
+    };
+    const uint32_t *leaf7 = cpu->cpuid[CPU_2_31_LEAF_7];
+    uint32_t leaf1_ecx = cpu->cpuid[CPU_2_31_LEAF_1][2];
+    uint32_t usable = 0;
+
+    if ((xcr0 & 0x6) != 0x6)
+        return 0;
+    if (leaf1_ecx & (1U << 28)) {
+        usable |= CPU_2_31_AVX_USABLE;
+        if (leaf7[1] & (1U << 5))
+            usable |= CPU_2_31_AVX2_USABLE;
+        if (leaf1_ecx & (1U << 12))
+            usable |= CPU_2_31_FMA_USABLE;
+        if (leaf7[2] & (1U << 9))
+            usable |= 1U << 19; /* VAES */
+        if (leaf7[2] & (1U << 10))
+            usable |= 1U << 20; /* VPCLMULQDQ */
+        /* XOP: leaf 0x80000001 is read only after this point, so 2.31
+         * never finds it. */
+    }
+    if ((xcr0 & 0xe0) == 0xe0 && (leaf7[1] & (1U << 16))) {
+        usable |= CPU_2_31_AVX512F_USABLE;
+        for (size_t i = 0; i < sizeof(avx512) / sizeof(avx512[0]); i++)
+            if (leaf7[avx512[i][0]] & (1U << avx512[i][1]))
+                usable |= 1U << avx512[i][2];
+    }
+    return usable;
+}
+
+/* The area which _dl_runtime_resolve saves around symbol lookup. */
+static void x86_2_31_xsave_size(struct cpu_features_2_31 *cpu)
+{
+    const uint32_t save_mask = 0xee;
+    uint32_t words[4];
+    uint32_t offset = 576;
+    uint32_t size = 0;
+
+    x86_2_31_leaf(words, 0xd, 0);
+    if (words[1] == 0)
+        return;
+    cpu->xsave_state_full_size = (words[1] + 64 + 63) & ~63U;
+    cpu->xsave_state_size = cpu->xsave_state_full_size;
+    if (!(cpu->cpuid[CPU_2_31_LEAF_D_1][0] & (1U << 1)))
+        return;
+    for (uint32_t i = 2; i < 32; i++) {
+        uint32_t next = 0;
+
+        words[2] = 0;
+        if (save_mask & (1U << i)) {
+            x86_2_31_leaf(words, 0xd, i);
+            next = words[0];
+        }
+        if (i > 2) {
+            offset += size;
+            if (words[2] & (1U << 1))
+                offset = (offset + 63) & ~63U;
+        }
+        size = next;
+    }
+    cpu->xsave_state_size = (offset + size + 64 + 63) & ~63U;
+    cpu->feature[0] |= CPU_2_31_XSAVEC_USABLE;
+}
+
+/* DEBIAN selects the later upstream rules which Debian 11 backported: TSX is
+ * off on more models, and string functions avoid VZEROUPPER where a
+ * transaction could contain it. */
+static void x86_2_31_intel_preferences(struct cpu_features_2_31 *cpu,
+                                       int debian)
+{
+    uint32_t *leaf7 = cpu->cpuid[CPU_2_31_LEAF_7];
+    const uint32_t unaligned = CPU_2_31_FAST_UNALIGNED_LOAD |
+                               CPU_2_31_FAST_UNALIGNED_COPY |
+                               CPU_2_31_PREFER_PMINUB;
+
+    if (cpu->family == 6) {
+        switch (cpu->model) {
+        case 0x1c: case 0x26:
+            cpu->feature[1] |= CPU_2_31_SLOW_BSF;
+            break;
+        case 0x57: case 0x5c: case 0x5f: case 0x4c: case 0x37:
+        case 0x4a: case 0x4d: case 0x5a: case 0x5d:
+            cpu->feature[1] |= unaligned | CPU_2_31_SLOW_SSE4_2;
+            break;
+        default:
+            if (!(cpu->cpuid[CPU_2_31_LEAF_1][2] & (1U << 28)))
+                break;
+            /* fall through */
+        case 0x1a: case 0x1e: case 0x1f: case 0x25: case 0x2c:
+        case 0x2e: case 0x2f:
+            cpu->feature[1] |= unaligned | CPU_2_31_FAST_REP_STRING;
+            break;
+        }
+        /* Haswell's transactional memory is broken. */
+        if ((cpu->model == 0x3f && cpu->stepping < 4) ||
+            cpu->model == 0x3c || cpu->model == 0x45 || cpu->model == 0x46)
+            leaf7[1] &= ~(1U << 11);
+        if (debian &&
+            (cpu->model == 0x4e || cpu->model == 0x5e ||
+             (cpu->model == 0x55 && cpu->stepping <= 5) ||
+             ((cpu->model == 0x8e || cpu->model == 0x9e) &&
+              cpu->stepping <= 0xc))) {
+            leaf7[1] &= ~((1U << 4) | (1U << 11)); /* HLE, RTM */
+            leaf7[3] |= 1U << 11; /* RTM_ALWAYS_ABORT */
+        }
+    }
+    if (debian && (leaf7[3] & (1U << 11)))
+        leaf7[1] &= ~(1U << 11);
+    if (leaf7[1] & (1U << 27)) {
+        cpu->feature[1] |= CPU_2_31_PREFER_NO_VZEROUPPER;
+        return;
+    }
+    cpu->feature[1] |= CPU_2_31_PREFER_NO_AVX512;
+    if (debian && (leaf7[1] & (1U << 11)))
+        cpu->feature[1] |= CPU_2_31_PREFER_NO_VZEROUPPER;
+    if (debian && (cpu->feature[0] & CPU_2_31_AVX2_USABLE))
+        cpu->feature[1] |= CPU_2_31_PREFER_AVX2_STRCMP;
+}
+
+static void x86_2_31_detect(struct cpu_features_2_31 *cpu, uint64_t *hwcap,
+                            int debian)
+{
+    static const uint32_t extended[][2] = {
+        { UINT32_C(0x80000001), CPU_2_31_LEAF_80000001 },
+        { UINT32_C(0x80000007), CPU_2_31_LEAF_80000007 },
+        { UINT32_C(0x80000008), CPU_2_31_LEAF_80000008 }
+    };
+    uint32_t vendor[4];
+    uint32_t words[4];
+    uint32_t eax;
+
+    memset(cpu, 0, sizeof(*cpu));
+    x86_2_31_leaf(vendor, 0, 0);
+    cpu->max_cpuid = (int32_t)vendor[0];
+    if (vendor[1] == UINT32_C(0x756e6547) &&
+        vendor[2] == UINT32_C(0x6c65746e) &&
+        vendor[3] == UINT32_C(0x49656e69))
+        cpu->kind = CPU_2_31_KIND_INTEL;
+    else if ((vendor[1] == UINT32_C(0x68747541) &&
+              vendor[2] == UINT32_C(0x444d4163) &&
+              vendor[3] == UINT32_C(0x69746e65)) ||
+             (vendor[1] == UINT32_C(0x6f677948) &&
+              vendor[2] == UINT32_C(0x656e6975) &&
+              vendor[3] == UINT32_C(0x6e65476e)))
+        cpu->kind = CPU_2_31_KIND_AMD;
+    else
+        cpu->kind = CPU_2_31_KIND_OTHER;
+
+    /* Another vendor's leaf 1 is not even read. */
+    if (cpu->kind != CPU_2_31_KIND_OTHER) {
+        x86_2_31_leaf(cpu->cpuid[CPU_2_31_LEAF_1], 1, 0);
+        eax = cpu->cpuid[CPU_2_31_LEAF_1][0];
+        cpu->family = (eax >> 8) & 0xf;
+        cpu->model = (eax >> 4) & 0xf;
+        cpu->stepping = eax & 0xf;
+        if (cpu->family == 0xf) {
+            cpu->family += (eax >> 20) & 0xff;
+            cpu->model += (eax >> 12) & 0xf0;
+        } else if (cpu->kind == CPU_2_31_KIND_INTEL && cpu->family == 6) {
+            cpu->model += (eax >> 12) & 0xf0;
+        }
+    }
+    if (cpu->max_cpuid >= 7)
+        x86_2_31_leaf(cpu->cpuid[CPU_2_31_LEAF_7], 7, 0);
+    if (cpu->max_cpuid >= 0xd)
+        x86_2_31_leaf(cpu->cpuid[CPU_2_31_LEAF_D_1], 0xd, 1);
+    if (cpu->cpuid[CPU_2_31_LEAF_1][2] & (1U << 27)) {
+        cpu->feature[0] = x86_2_31_usable(cpu, (uint32_t)x86_xgetbv0());
+        if (cpu->feature[0] & CPU_2_31_AVX2_USABLE)
+            cpu->feature[1] |= CPU_2_31_AVX_FAST_UNALIGNED_LOAD;
+        if (cpu->max_cpuid >= 0xd)
+            x86_2_31_xsave_size(cpu);
+    }
+    if (cpu->kind != CPU_2_31_KIND_OTHER) {
+        x86_2_31_leaf(words, UINT32_C(0x80000000), 0);
+        for (size_t i = 0; i < sizeof(extended) / sizeof(extended[0]); i++)
+            if (words[0] >= extended[i][0])
+                x86_2_31_leaf(cpu->cpuid[extended[i][1]], extended[i][0], 0);
+    }
+    if (cpu->kind == CPU_2_31_KIND_INTEL) {
+        x86_2_31_intel_preferences(cpu, debian);
+    } else if (cpu->kind == CPU_2_31_KIND_AMD) {
+        if ((cpu->feature[0] & CPU_2_31_AVX_USABLE) &&
+            (cpu->cpuid[CPU_2_31_LEAF_80000001][2] & (1U << 16)))
+            cpu->feature[0] |= CPU_2_31_FMA4_USABLE;
+        if (cpu->family == 0x15 && cpu->model >= 0x60 &&
+            cpu->model <= 0x7f) {
+            cpu->feature[1] |= CPU_2_31_FAST_UNALIGNED_LOAD |
+                               CPU_2_31_FAST_COPY_BACKWARD;
+            cpu->feature[1] &= ~(uint32_t)CPU_2_31_AVX_FAST_UNALIGNED_LOAD;
+        }
+    }
+    if (cpu->cpuid[CPU_2_31_LEAF_1][3] & (1U << 8))
+        cpu->feature[1] |= CPU_2_31_I586;
+    if (cpu->cpuid[CPU_2_31_LEAF_1][3] & (1U << 15))
+        cpu->feature[1] |= CPU_2_31_I686;
+
+    /* AT_HWCAP becomes HWCAP_X86_64, and HWCAP_X86_AVX512_1 on Intel. */
+    *hwcap = 2;
+    if (cpu->kind == CPU_2_31_KIND_INTEL &&
+        (cpu->feature[0] & CPU_2_31_AVX512F_USABLE) &&
+        (cpu->cpuid[CPU_2_31_LEAF_7][1] & UINT32_C(0xd8020000)) ==
+            UINT32_C(0xd0020000))
+        *hwcap |= 4;
+}
+
+static int initialize_2_31_x86_cpu_features(void)
+{
+    struct cpu_features_2_31 cpu;
+    uint64_t hwcap;
+
+    if (!g_glibc_getauxval_contract_ready ||
+        !x86_cpuf_offset_ok(0, sizeof(cpu)))
+        return TARGET_X86_CPU_PROBE_UNAVAILABLE;
+    x86_2_31_detect(&cpu, &hwcap, g_glibc_rtld_global_ro_size == 544);
+    ldr_memcpy(g_fake_rtld_global_ro +
+                   (size_t)g_glibc_x86_cpu_contract.cpu_features_offset,
+               &cpu, sizeof(cpu));
+    ldr_memcpy(g_fake_rtld_global_ro +
+                   (size_t)g_glibc_getauxval_contract.hwcap_offset,
+               &hwcap, sizeof(hwcap));
+    ldr_memcpy(g_fake_rtld_global_ro +
+                   (size_t)g_glibc_getauxval_contract.hwcap2_offset,
+               &g_kernel_hwcap2, sizeof(g_kernel_hwcap2));
+    return 0;
+}
+
 static int initialize_target_x86_cpu_features(int handoff_fd)
 {
     struct target_x86_cpu_probe_result result;
@@ -41427,6 +41788,8 @@ static int initialize_target_x86_cpu_features(int handoff_fd)
     short events = 0;
     int failure = TARGET_X86_CPU_PROBE_FAILED;
 
+    if (g_glibc_2_31)
+        return initialize_2_31_x86_cpu_features();
     if (!g_target_x86_service_glro || !g_target_x86_service_glro_size ||
         !g_target_x86_cpu_wrapper || !g_glibc_x86_cpu_contract_ready ||
         !g_glibc_getauxval_contract_ready ||
@@ -41549,7 +41912,7 @@ static int initialize_target_x86_cpu_features(int handoff_fd)
         result.kind > g_glibc_x86_cpu_contract.generic_kind ||
         result.reserved != 0)
         goto validate_parent;
-    /* 2.28 predates the ISA level word and never consults it. */
+    /* Before 2.33 glibc knows no ISA level and never consults it. */
     if (g_glibc_x86_cpu_contract.layout.isa_1 < 0)
         target_isa_1 = x86_host_isa_1();
     else
@@ -43976,10 +44339,10 @@ static size_t dl_gnu_hwcaps_subdir_count(void)
 {
 #if defined(__x86_64__)
     /* Built-in glibc-hwcaps directory names were introduced in glibc 2.33,
-     * and backported unchanged to the RHEL 8 family's 2.28.
+     * and backported unchanged to the RHEL 8 family's 2.28, not to 2.31.
      * Every admitted later x86 target uses this fixed descending order.
      * Nonempty tunable and legacy-mask overrides are rejected at handoff. */
-    if (g_glibc_minor >= 33 || g_glibc_split_pthread)
+    if (g_glibc_minor >= 33 || (g_glibc_split_pthread && !g_glibc_2_31))
         return sizeof(dl_gnu_hwcaps_subdirs) /
                sizeof(dl_gnu_hwcaps_subdirs[0]);
 #endif
@@ -51875,6 +52238,7 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
 #endif
     g_glibc_legacy_rtld_active_offset = -1;
     g_glibc_split_pthread = 0;
+    g_glibc_2_31 = 0;
     g_glibc_dlfcn_hook_offset = -1;
     g_glibc_find_object_offset = -1;
     g_glibc_readonly_area_offset = -1;

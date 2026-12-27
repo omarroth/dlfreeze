@@ -7877,6 +7877,34 @@ test_direct_cpu_probe_seccomp_fallback() {
         done
         return
     fi
+    # The loader detects the CPU itself for 2.31, without running target code.
+    if [ "$(getconf GNU_LIBC_VERSION)" = "glibc 2.31" ]; then
+        skip "contained CPU probe seccomp fallback" \
+            "glibc 2.31 needs no CPU probe"
+        skip "contained CPU probe seccomp strict refusal" \
+            "glibc 2.31 needs no CPU probe"
+        skip "supervised exact-file probe seccomp fallback" \
+            "glibc 2.31 needs no CPU probe"
+        skip "fallback avoids optional filesystem metadata probes" \
+            "glibc 2.31 needs no CPU probe"
+        skip "strict direct skips exact-file probe" \
+            "glibc 2.31 needs no CPU probe"
+        skip "contained CPU probe result-write refusal" \
+            "glibc 2.31 needs no CPU probe"
+        skip "contained CPU probe reap containment refusal" \
+            "glibc 2.31 needs no CPU probe"
+        skip "contained CPU post-wrapper failure is terminal" \
+            "glibc 2.31 needs no CPU probe"
+        skip "terminal loader exit survives marker denial" \
+            "glibc 2.31 needs no CPU probe"
+        skip "application exit 126 survives handoff" \
+            "glibc 2.31 needs no CPU probe"
+        for retry_label in "${retry_labels[@]}"; do
+            skip "$retry_label" \
+                "glibc 2.31 needs no CPU probe"
+        done
+        return
+    fi
     cat > "$target_src" <<'C'
 #include <stdlib.h>
 #include <stdio.h>
@@ -9462,6 +9490,39 @@ C
     rm -rf "$root"
 }
 
+# glibc 2.31's ld.so detects the CPU inline, so the direct loader repeats it.
+test_glibc_2_31_cpu_features() {
+    echo "--- glibc 2.31 CPU detection ---"
+    local root="$BUILD/cpu_2_31" name="glibc 2.31 CPU detection"
+    local native="" actual="" rc=0 freeze_rc=0
+
+    if [ "$(uname -m)" != x86_64 ] ||
+       [ "$(getconf GNU_LIBC_VERSION 2>/dev/null)" != "glibc 2.31" ]; then
+        skip "$name" "requires x86-64 glibc 2.31"
+        return
+    fi
+    rm -rf "$root"; mkdir -p "$root"
+    if ! gcc -O2 -fPIC -o "$root/main" tests/glibc_2_31_cpu.c ||
+       ! capture_output native "$root/main"; then
+        fail "$name" "fixture failed"
+        rm -rf "$root"
+        return
+    fi
+    freeze_require_direct "$name" "$root/log" "$root/out" -- \
+        "$root/main" || freeze_rc=$?
+    if [ "$freeze_rc" -eq 77 ]; then
+        skip "$name" "$DIRECT_FREEZE_REASON"
+    elif [ "$freeze_rc" -eq 0 ]; then
+        capture_output actual "$root/out" || rc=$?
+        if [ "$rc" -eq 0 ] && [ "$actual" = "$native" ]; then
+            pass "$name"
+        else
+            fail "$name" "exit=$rc $actual native=$native"
+        fi
+    fi
+    rm -rf "$root"
+}
+
 # A library which needs a newer x86-64 level than the CPU has fails its own
 # dlopen, whether it is read from disk, captured, or mapped early for its TLS.
 test_direct_isa_level_refusal() {
@@ -9608,8 +9669,8 @@ test_trace_without_libdl() {
                 > "$root/stub.c"
             if gcc -shared -fPIC "-Wl,-soname,$lib" -o "$root/stub.so" \
                     "$root/stub.c" &&
-               gcc -fPIC -pie -o "$root/by_path" tests/trace_weak_dlopen.c \
-                    "$root/stub.so" &&
+               gcc -fPIC -pie -Wl,--no-as-needed -o "$root/by_path" \
+                    tests/trace_weak_dlopen.c "$root/stub.so" &&
                readelf -d "$root/by_path" | grep -Fq "[$lib]" &&
                run_freeze "$DLFREEZE" -t -o "$root/out" -- "$root/by_path" \
                     >"$root/log" 2>&1; then
@@ -16850,7 +16911,7 @@ test_pathful_glibc_direct_admission() {
     local main="$root/main" out="$root/main.frozen"
     local gate="$root/dep-gate" log="$root/resolver.log"
     local freeze_log="$root/freeze.log" libc_path dynamic
-    local expected actual rc=0 freeze_rc=0
+    local expected actual rc=0 freeze_rc=0 cet=()
 
     if ! command -v patchelf >/dev/null 2>&1; then
         skip "pathful glibc direct admission" "patchelf not installed"
@@ -16862,7 +16923,10 @@ test_pathful_glibc_direct_admission() {
 #include <stdio.h>
 int main(void) { puts("pathful-glibc-ok"); return 0; }
 C
-    if ! gcc -o "$main" "$root/main.c" -Wl,--no-as-needed -ldl; then
+    # patchelf 0.10 overwrites a GNU property note, so build without one.
+    [ "$(uname -m)" != x86_64 ] || cet=(-fcf-protection=none)
+    if ! gcc "${cet[@]}" -o "$main" "$root/main.c" \
+            -Wl,--no-as-needed -ldl; then
         fail "pathful glibc direct admission" "fixture compile failed"
         rm -rf "$root"
         return
@@ -33829,6 +33893,12 @@ C
     # code, rather than trusting the packer's earlier admission.
     if [ "$(uname -m)" = x86_64 ]; then
         for mode in accessor layout kind-root end; do
+            if [ "$mode" != accessor ] &&
+               [ "$(getconf GNU_LIBC_VERSION)" = "glibc 2.31" ]; then
+                skip "glibc x86 CPU $mode contract refusal" \
+                    "glibc 2.31 has no separate CPU initializer"
+                continue
+            fi
             x86_cpu_contract_out="$BUILD/glibc_x86_cpu_${mode//-/_}_mismatched.frozen"
             if ! cp "$out" "$x86_cpu_contract_out" ||
                ! "$helper" "--frozen-x86-cpu-$mode-mismatch" \
@@ -34102,7 +34172,10 @@ C
 
     # A stale artifact must not substitute its highest GLIBC_2.* ABI symbol
     # version for the positive stable-release identity used at pack time.
-    if ! cp "$out" "$missing_release_out" ||
+    if [ "$(getconf GNU_LIBC_VERSION)" = "glibc 2.31" ]; then
+        skip "missing glibc release identity refusal" \
+            "ld.so of glibc 2.31 does not state its release"
+    elif ! cp "$out" "$missing_release_out" ||
        ! "$helper" --frozen-release-missing "$missing_release_out"; then
         fail "missing glibc release identity refusal" \
             "could not remove the embedded stable-release identity"
@@ -34248,6 +34321,7 @@ test_preload_fortified_open_entrypoints
 test_preload_helper_initialization_race
 test_preload_helper_constructor_order
 test_preload_helper_early_process_order
+test_glibc_2_31_cpu_features
 test_direct_isa_level_refusal
 test_preload_split_device_identity
 test_trace_without_libdl

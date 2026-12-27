@@ -602,7 +602,8 @@ static int patch_x86_cpu_contract(uint8_t *elf, size_t elf_size,
         return -1;
     layout = dlfrz_glibc_layout_lookup(
         identity.machine, identity.global_ro_size, identity.global_size);
-    minor = dlfrz_glibc_stable_release_minor(elf, elf_size);
+    minor = dlfrz_glibc_interp_release_minor(
+        layout, dlfrz_glibc_stable_release_minor(elf, elf_size));
     if (minor < 0 || !dlfrz_glibc_x86_cpu_contract_valid(
             elf, elf_size, layout, minor, identity.global_ro_vaddr,
             identity.global_ro_size, NULL, &evidence))
@@ -660,6 +661,8 @@ static int patch_x86_cpu_contract(uint8_t *elf, size_t elf_size,
         }
         return 0;
     }
+    if (operation != 18 && dlfrz_glibc_2_31_layout(layout))
+        return -1;
     displacement_offset = operation == 18 ?
         evidence.accessor_displacement_file_offset :
         evidence.layout_write_displacement_file_offset;
@@ -4411,6 +4414,46 @@ out:
     return valid ? 0 : 1;
 }
 
+/* 2.31's ld.so has no banner: its layout nominates the release. */
+static int glibc_2_31_layouts_valid(void)
+{
+    static const struct {
+        enum dlfrz_glibc_layout_id layout;
+        uint16_t machine;
+        uint64_t glro_size;
+        uint64_t gl_size;
+        int active;
+    } rows[] = {
+        { DLFRZ_GLIBC_X86_2_29, EM_X86_64, 536, 3992, 392 },
+        { DLFRZ_GLIBC_X86_RTLD_544_4000, EM_X86_64, 544, 4000, 400 },
+        { DLFRZ_GLIBC_AARCH64_2_31, EM_AARCH64, 624, 4152, 496 },
+        { DLFRZ_GLIBC_AARCH64_RTLD_632_4160, EM_AARCH64, 632, 4160, 504 }
+    };
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        enum dlfrz_glibc_layout_id layout = rows[i].layout;
+
+        if (dlfrz_glibc_layout_lookup(rows[i].machine, rows[i].glro_size,
+                                      rows[i].gl_size) != layout ||
+            !dlfrz_glibc_2_31_layout(layout) ||
+            !dlfrz_glibc_split_pthread_layout(layout) ||
+            !dlfrz_glibc_direct_thread_layout_is_supported(layout) ||
+            !dlfrz_glibc_layout_release_is_supported(layout, 31) ||
+            dlfrz_glibc_layout_release_is_supported(layout, 30) ||
+            dlfrz_glibc_layout_release_is_supported(layout, 32) ||
+            dlfrz_glibc_interp_release_minor(layout, -1) != 31 ||
+            dlfrz_glibc_interp_release_minor(layout, 32) != 32 ||
+            dlfrz_glibc_legacy_rtld_active_offset(layout, 31) !=
+                rows[i].active)
+            return 0;
+    }
+    return !dlfrz_glibc_2_31_layout(DLFRZ_GLIBC_X86_RTLD_688_4152) &&
+           dlfrz_glibc_interp_release_minor(
+               DLFRZ_GLIBC_X86_2_17, -1) == -1 &&
+           dlfrz_glibc_interp_release_minor(
+               DLFRZ_GLIBC_LAYOUT_UNKNOWN, -1) == -1;
+}
+
 static int selftest(void)
 {
     static const unsigned char endbr_nops[8] = {
@@ -4614,8 +4657,7 @@ static int selftest(void)
             DLFRZ_GLIBC_AARCH64_2_43, 44) != -1 ||
         dlfrz_glibc_find_object_offset(
             DLFRZ_GLIBC_AARCH64_2_44, 44) != 360 ||
-        dlfrz_glibc_direct_thread_layout_is_supported(
-            DLFRZ_GLIBC_AARCH64_2_31) ||
+        !glibc_2_31_layouts_valid() ||
         !dlfrz_glibc_direct_thread_layout_is_supported(
             DLFRZ_GLIBC_AARCH64_2_35) ||
         !dlfrz_glibc_direct_thread_layout_is_supported(
@@ -4711,10 +4753,6 @@ static int selftest(void)
             DLFRZ_GLIBC_AARCH64_2_43) ||
         dlfrz_glibc_direct_thread_layout_is_supported(
             DLFRZ_GLIBC_X86_2_17) ||
-        dlfrz_glibc_direct_thread_layout_is_supported(
-            DLFRZ_GLIBC_X86_2_29) ||
-        dlfrz_glibc_direct_thread_layout_is_supported(
-            DLFRZ_GLIBC_X86_RTLD_544_4000) ||
         !dlfrz_glibc_direct_thread_layout_is_supported(
             DLFRZ_GLIBC_X86_2_34) ||
         !dlfrz_glibc_direct_thread_layout_is_supported(
