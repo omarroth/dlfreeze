@@ -668,8 +668,24 @@ static int test_tunable_scalar_control_flow(void)
         return 0;
     }
 
+    /* X2 is an ordinary register in an accessor which never calls back. */
+    saved = code[4];
+    code[4] = (code[4] & ~UINT32_C(31)) | UINT32_C(2);
+    if (!tunable_scalar_stream_decodes(
+            code, sizeof(code) / sizeof(code[0]))) {
+        fprintf(stderr, "X2 reuse without a callback was rejected\n");
+        return 0;
+    }
+    code[4] = saved;
+
     /* Each newly admitted arithmetic class still reports Rd precisely;
-     * overwriting callback argument X2 must fail closed. */
+     * overwriting X2 before branching to it must fail closed. */
+    code[8] = UINT32_C(0xd61f0040); /* br x2 */
+    if (!tunable_scalar_stream_decodes(
+            code, sizeof(code) / sizeof(code[0]))) {
+        fprintf(stderr, "direct callback branch was rejected\n");
+        return 0;
+    }
     saved = code[4];
     code[4] = (code[4] & ~UINT32_C(31)) | UINT32_C(2);
     if (tunable_scalar_stream_decodes(

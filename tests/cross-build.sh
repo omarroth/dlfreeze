@@ -835,6 +835,7 @@ elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
     fi
     tail -3 "$pkg_log"
     "$PKG" install -y -q strace 2>/dev/null || true
+    "$PKG" install -y -q libubsan 2>/dev/null || true
     "$PKG" install -y -q ruby 2>/dev/null || true
     "$PKG" install -y -q zig 2>/dev/null || true
     # Fedora exposes a real musl compiler wrapper in current releases.  Use it
