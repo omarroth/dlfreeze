@@ -304,7 +304,7 @@ enum candidate_search_context {
 static enum library_lookup_result candidate_elf_identity(
     int fd, const struct dep_list *deps)
 {
-    unsigned char prefix[offsetof(Elf64_Ehdr, e_version)];
+    unsigned char prefix[offsetof(ElfW(Ehdr), e_version)];
     size_t offset = 0;
 
     while (offset < sizeof(prefix)) {
@@ -328,7 +328,7 @@ static enum library_lookup_result candidate_elf_identity(
     {
         uint16_t machine;
 
-        memcpy(&machine, prefix + offsetof(Elf64_Ehdr, e_machine),
+        memcpy(&machine, prefix + offsetof(ElfW(Ehdr), e_machine),
                sizeof(machine));
         if (machine != deps->target_e_machine)
             return LIBRARY_LOOKUP_INCOMPATIBLE;
@@ -633,7 +633,7 @@ _Static_assert(sizeof(struct gnu_cache_old_entry) == 12,
 static int gnu_cache_required_id(const struct dep_list *deps,
                                  uint32_t *id_out)
 {
-    if (!deps || deps->target_ei_class != ELFCLASS64 || !id_out)
+    if (!deps || deps->target_ei_class != DLFRZ_ELF_CLASS || !id_out)
         return -1;
     if (deps->target_e_machine == EM_X86_64)
         *id_out = GNU_CACHE_ID_X86_64;

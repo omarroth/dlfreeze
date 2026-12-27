@@ -23,7 +23,7 @@
 #define STO_AARCH64_VARIANT_PCS 0x80
 #endif
 #include <stdint.h>
-#include <elf.h>
+#include "elf_class.h"
 #include <errno.h>
 #include <limits.h>
 #include <fcntl.h>
@@ -69,11 +69,9 @@ extern int dlfreeze_packer_transaction_gate_after_private_rename(
 #define DLFRZ_FLAG_DATA_DIRECTORY 0x4000
 #endif
 
-/* Fallback for musl libc which lacks Elf64_Relr */
+/* Fallback for musl libc which lacks ElfW(Relr) */
 #ifndef ELF_RELR_DEFINED
-#ifdef __LP64__
-typedef Elf64_Xword Elf64_Relr;
-#endif
+typedef ElfW(Addr) ElfW(Relr);
 #endif
 
 /* Fallback for pre-4.17 kernel headers */
@@ -173,7 +171,7 @@ static int u64_align_up_checked(uint64_t value, uint64_t align,
  * callers work with aligned local copies and stores use memcpy. */
 static int packer_phdr_read(const uint8_t *table, size_t table_size,
                             size_t index, size_t stride,
-                            Elf64_Phdr *header_out)
+                            ElfW(Phdr) *header_out)
 {
     size_t offset;
 
@@ -189,7 +187,7 @@ static int packer_phdr_read(const uint8_t *table, size_t table_size,
 
 static int packer_phdr_write(uint8_t *table, size_t table_size,
                              size_t index, size_t stride,
-                             const Elf64_Phdr *header)
+                             const ElfW(Phdr) *header)
 {
     size_t offset;
 
@@ -906,7 +904,7 @@ static int validate_copied_elf(FILE *output, const char *path,
                               int expected_class, uint16_t expected_machine,
                               uint32_t entry_flags, int static_bootstrap)
 {
-    Elf64_Ehdr header;
+    ElfW(Ehdr) header;
     struct elf_info info;
     int fd;
     int valid;
@@ -2452,7 +2450,7 @@ struct bounded_elf_sections {
     int fd;
     size_t file_size;
     size_t count;
-    Elf64_Shdr *items;
+    ElfW(Shdr) *items;
 };
 
 static int packer_file_range_valid(uint64_t offset, uint64_t length,
@@ -2634,10 +2632,10 @@ static void bounded_elf_sections_close(struct bounded_elf_sections *table)
 /* Load and validate the on-disk section table once.  A fully stripped ELF
  * (e_shoff == e_shnum == 0) is valid and produces an empty table.  Extended
  * section counts and string-table indices are accepted through section zero. */
-static int bounded_elf_sections_open(FILE *file, const Elf64_Ehdr *ehdr,
+static int bounded_elf_sections_open(FILE *file, const ElfW(Ehdr) *ehdr,
                                      struct bounded_elf_sections *table)
 {
-    Elf64_Shdr section_zero;
+    ElfW(Shdr) section_zero;
     struct stat st;
     size_t count;
     size_t bytes;
@@ -2652,7 +2650,7 @@ static int bounded_elf_sections_open(FILE *file, const Elf64_Ehdr *ehdr,
     if (ehdr->e_shoff == 0)
         return ehdr->e_shnum == 0 && ehdr->e_shstrndx == SHN_UNDEF
             ? 0 : -1;
-    if (ehdr->e_shentsize != sizeof(Elf64_Shdr) ||
+    if (ehdr->e_shentsize != sizeof(ElfW(Shdr)) ||
         !packer_file_range_valid(ehdr->e_shoff, sizeof(section_zero),
                                  table->file_size) ||
         packer_pread_exact(table->fd, &section_zero, sizeof(section_zero),
@@ -2668,9 +2666,9 @@ static int bounded_elf_sections_open(FILE *file, const Elf64_Ehdr *ehdr,
             return -1;
         count = (size_t)section_zero.sh_size;
     }
-    if (count > SIZE_MAX / sizeof(Elf64_Shdr))
+    if (count > SIZE_MAX / sizeof(ElfW(Shdr)))
         return -1;
-    bytes = count * sizeof(Elf64_Shdr);
+    bytes = count * sizeof(ElfW(Shdr));
     if (!packer_file_range_valid(ehdr->e_shoff, bytes, table->file_size))
         return -1;
 
@@ -2699,7 +2697,7 @@ static int bounded_elf_sections_open(FILE *file, const Elf64_Ehdr *ehdr,
     }
 
     for (size_t i = 1; i < count; i++) {
-        const Elf64_Shdr *section = &table->items[i];
+        const ElfW(Shdr) *section = &table->items[i];
 
         if (section->sh_type == SHT_NOBITS) {
             if (section->sh_offset > table->file_size)
@@ -2712,21 +2710,21 @@ static int bounded_elf_sections_open(FILE *file, const Elf64_Ehdr *ehdr,
 
         if (section->sh_type == SHT_SYMTAB ||
             section->sh_type == SHT_DYNSYM) {
-            if (section->sh_entsize != sizeof(Elf64_Sym) ||
-                section->sh_size % sizeof(Elf64_Sym) != 0 ||
+            if (section->sh_entsize != sizeof(ElfW(Sym)) ||
+                section->sh_size % sizeof(ElfW(Sym)) != 0 ||
                 section->sh_link >= count ||
                 table->items[section->sh_link].sh_type != SHT_STRTAB)
                 goto fail;
         } else if (section->sh_type == SHT_RELA) {
-            if (section->sh_entsize != sizeof(Elf64_Rela) ||
-                section->sh_size % sizeof(Elf64_Rela) != 0 ||
+            if (section->sh_entsize != sizeof(ElfW(Rela)) ||
+                section->sh_size % sizeof(ElfW(Rela)) != 0 ||
                 section->sh_link >= count ||
                 (table->items[section->sh_link].sh_type != SHT_SYMTAB &&
                  table->items[section->sh_link].sh_type != SHT_DYNSYM))
                 goto fail;
         } else if (section->sh_type == SHT_REL) {
-            if (section->sh_entsize != sizeof(Elf64_Rel) ||
-                section->sh_size % sizeof(Elf64_Rel) != 0 ||
+            if (section->sh_entsize != sizeof(ElfW(Rel)) ||
+                section->sh_size % sizeof(ElfW(Rel)) != 0 ||
                 section->sh_link >= count ||
                 (table->items[section->sh_link].sh_type != SHT_SYMTAB &&
                  table->items[section->sh_link].sh_type != SHT_DYNSYM))
@@ -2744,7 +2742,7 @@ static int bounded_elf_section_read(const struct bounded_elf_sections *table,
                                     size_t index, void **data_out,
                                     size_t *size_out)
 {
-    const Elf64_Shdr *section;
+    const ElfW(Shdr) *section;
     void *data;
     size_t size;
 
@@ -2779,7 +2777,7 @@ static int bounded_elf_section_read(const struct bounded_elf_sections *table,
 }
 
 /* Returns 1 when found, 0 when absent, and -1 for malformed/I/O input. */
-static int find_named_symbol(FILE *file, const Elf64_Ehdr *ehdr,
+static int find_named_symbol(FILE *file, const ElfW(Ehdr) *ehdr,
                              const char *target, uint64_t *value_out)
 {
     struct bounded_elf_sections table;
@@ -2790,8 +2788,8 @@ static int find_named_symbol(FILE *file, const Elf64_Ehdr *ehdr,
         return -1;
     result = 0;
     for (size_t i = 0; i < table.count; i++) {
-        const Elf64_Shdr *sym_section = &table.items[i];
-        Elf64_Sym *symbols = NULL;
+        const ElfW(Shdr) *sym_section = &table.items[i];
+        ElfW(Sym) *symbols = NULL;
         char *strings = NULL;
         void *symbols_data = NULL;
         void *strings_data = NULL;
@@ -2815,7 +2813,7 @@ static int find_named_symbol(FILE *file, const Elf64_Ehdr *ehdr,
 
         size_t symbol_count = symbols_size / sizeof(*symbols);
         for (size_t j = 0; j < symbol_count; j++) {
-            const Elf64_Sym *symbol = &symbols[j];
+            const ElfW(Sym) *symbol = &symbols[j];
             const char *name;
 
             if (symbol->st_name >= strings_size) {
@@ -2843,7 +2841,7 @@ out:
 
 /* Check if an ELF imports _rtld_global or _rtld_global_ro (undefined refs).
  * Returns -1 for malformed section/symbol metadata. */
-static int has_rtld_import(FILE *file, const Elf64_Ehdr *ehdr)
+static int has_rtld_import(FILE *file, const ElfW(Ehdr) *ehdr)
 {
     struct bounded_elf_sections table;
     int result = -1;
@@ -2852,8 +2850,8 @@ static int has_rtld_import(FILE *file, const Elf64_Ehdr *ehdr)
         return -1;
     result = 0;
     for (size_t i = 0; i < table.count && result == 0; i++) {
-        const Elf64_Shdr *sym_section = &table.items[i];
-        Elf64_Sym *symbols = NULL;
+        const ElfW(Shdr) *sym_section = &table.items[i];
+        ElfW(Sym) *symbols = NULL;
         char *strings = NULL;
         void *symbols_data = NULL;
         void *strings_data = NULL;
@@ -2876,7 +2874,7 @@ static int has_rtld_import(FILE *file, const Elf64_Ehdr *ehdr)
 
         size_t symbol_count = symbols_size / sizeof(*symbols);
         for (size_t j = 0; j < symbol_count; j++) {
-            const Elf64_Sym *symbol = &symbols[j];
+            const ElfW(Sym) *symbol = &symbols[j];
             const char *name;
 
             if (symbol->st_name >= strings_size) {
@@ -2904,11 +2902,11 @@ out:
  * Do not infer loader-owned symbols from spelling conventions.  Any symbolic
  * GOT/PLT relocation can depend on runtime scope, symbol versions, interposed
  * loader services, or IFUNC selection, so retain the generic runtime pass. */
-static int needs_runtime_reloc_scan(FILE *f, const Elf64_Ehdr *ehdr)
+static int needs_runtime_reloc_scan(FILE *f, const ElfW(Ehdr) *ehdr)
 {
     struct bounded_elf_sections table;
     size_t dynsym_index = SIZE_MAX;
-    Elf64_Sym *syms = NULL;
+    ElfW(Sym) *syms = NULL;
     char *strtab = NULL;
     void *syms_data = NULL;
     void *strtab_data = NULL;
@@ -2947,8 +2945,8 @@ static int needs_runtime_reloc_scan(FILE *f, const Elf64_Ehdr *ehdr)
 
     size_t nsyms = symtab_size / sizeof(*syms);
     for (size_t i = 0; i < table.count && !needs_scan; i++) {
-        const Elf64_Shdr *sh = &table.items[i];
-        Elf64_Rela *rels = NULL;
+        const ElfW(Shdr) *sh = &table.items[i];
+        ElfW(Rela) *rels = NULL;
         void *relocation_data = NULL;
         size_t relasz = 0;
 
@@ -2967,9 +2965,9 @@ static int needs_runtime_reloc_scan(FILE *f, const Elf64_Ehdr *ehdr)
         }
         rels = relocation_data;
 
-        size_t nrels = relasz / sizeof(Elf64_Rela);
+        size_t nrels = relasz / sizeof(ElfW(Rela));
         for (size_t j = 0; j < nrels; j++) {
-            uint32_t type = ELF64_R_TYPE(rels[j].r_info);
+            uint32_t type = ELFW(R_TYPE)(rels[j].r_info);
             if (type == ARCH_RELOC_IRELATIVE) {
                 needs_scan = 1;
                 break;
@@ -2977,7 +2975,7 @@ static int needs_runtime_reloc_scan(FILE *f, const Elf64_Ehdr *ehdr)
             if (type != ARCH_RELOC_GLOB_DAT && type != ARCH_RELOC_JUMP_SLOT)
                 continue;
 
-            uint32_t sidx = ELF64_R_SYM(rels[j].r_info);
+            uint32_t sidx = ELFW(R_SYM)(rels[j].r_info);
             if (sidx >= nsyms) {
                 needs_scan = -1;
                 break;
@@ -3018,17 +3016,17 @@ static int compute_lib_meta(const char *path,
         errno = ESTALE;
         fclose(f); return -1;
     }
-    if (st.st_size < (off_t)sizeof(Elf64_Ehdr)) {
+    if (st.st_size < (off_t)sizeof(ElfW(Ehdr))) {
         errno = EINVAL;
         fclose(f); return -1;
     }
 
-    Elf64_Ehdr ehdr;
+    ElfW(Ehdr) ehdr;
     if (fread(&ehdr, 1, sizeof(ehdr), f) != sizeof(ehdr)) {
         fclose(f); return -1;
     }
     if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_CLASS] != DLFRZ_ELF_CLASS ||
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
         (ehdr.e_ident[EI_OSABI] != ELFOSABI_NONE &&
@@ -3039,8 +3037,8 @@ static int compute_lib_meta(const char *path,
         (ehdr.e_type != ET_DYN && ehdr.e_type != ET_EXEC) ||
         (ehdr.e_type == ET_EXEC &&
          (flags & DLFRZ_FLAG_MAIN_EXE) == 0) ||
-        ehdr.e_ehsize != sizeof(Elf64_Ehdr) ||
-        ehdr.e_phentsize != sizeof(Elf64_Phdr)) {
+        ehdr.e_ehsize != sizeof(ElfW(Ehdr)) ||
+        ehdr.e_phentsize != sizeof(ElfW(Phdr))) {
         fprintf(stderr, "dlfreeze: %s: unsupported or malformed ELF\n", path);
         fclose(f); return -1;
     }
@@ -3099,11 +3097,11 @@ static int compute_lib_meta(const char *path,
     if (ehdr.e_phnum == 0 || ehdr.e_phnum == PN_XNUM ||
         ehdr.e_phoff > (uint64_t)st.st_size ||
         (uint64_t)ehdr.e_phnum >
-            ((uint64_t)st.st_size - ehdr.e_phoff) / sizeof(Elf64_Phdr) ||
+            ((uint64_t)st.st_size - ehdr.e_phoff) / sizeof(ElfW(Phdr)) ||
         ehdr.e_phoff > (uint64_t)LONG_MAX) {
         fclose(f); return -1;
     }
-    size_t phsz = (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
+    size_t phsz = (size_t)ehdr.e_phnum * sizeof(ElfW(Phdr));
     uint8_t *phdrs = malloc(phsz);
     if (!phdrs) { fclose(f); return -1; }
     if (fseek(f, (long)ehdr.e_phoff, SEEK_SET) != 0 ||
@@ -3124,16 +3122,16 @@ static int compute_lib_meta(const char *path,
     int saw_load_header = 0;
     int executable_stack = 0;
     struct dlfrz_gnu_property_profile gnu_property_profile = {0};
-    Elf64_Phdr tls_phdr = {0};
-    Elf64_Phdr dynamic_phdr = {0};
-    Elf64_Phdr gnu_property_phdr = {0};
-    Elf64_Phdr self_phdr = {0};
+    ElfW(Phdr) tls_phdr = {0};
+    ElfW(Phdr) dynamic_phdr = {0};
+    ElfW(Phdr) gnu_property_phdr = {0};
+    ElfW(Phdr) self_phdr = {0};
     int have_tls_phdr = 0;
     int have_dynamic_phdr = 0;
     int gnu_property_invalid = 0;
     int have_self_phdr = 0;
     for (int i = 0; i < ehdr.e_phnum; i++) {
-        Elf64_Phdr ph;
+        ElfW(Phdr) ph;
 
         if (!packer_phdr_read(phdrs, phsz, (size_t)i,
                               ehdr.e_phentsize, &ph)) {
@@ -3334,7 +3332,7 @@ static int compute_lib_meta(const char *path,
             int template_contained = 0;
 
             for (int i = 0; i < ehdr.e_phnum; i++) {
-                Elf64_Phdr load;
+                ElfW(Phdr) load;
                 uint64_t delta;
 
                 if (!packer_phdr_read(phdrs, phsz, (size_t)i,
@@ -3379,7 +3377,7 @@ static int compute_lib_meta(const char *path,
     int phdr_has_canonical_mapping =
         phdr_vaddr != UINT64_MAX && phdr_translation_readable &&
         phdr_vaddr < DLFRZ_PHDR_EXTERNAL &&
-        phdr_vaddr % _Alignof(Elf64_Phdr) == 0;
+        phdr_vaddr % _Alignof(ElfW(Phdr)) == 0;
     if (have_self_phdr &&
         (!phdr_has_canonical_mapping ||
          self_phdr.p_offset != ehdr.e_phoff ||
@@ -3520,16 +3518,16 @@ struct prelink_obj {
     const uint8_t    *phdr_base;
     uint16_t          phdr_num;
     uint16_t          phdr_entsz;
-    const Elf64_Sym  *dynsym;
+    const ElfW(Sym)  *dynsym;
     const char       *dynstr;
     size_t            dynstr_size;
     uint8_t           dynstr_suffixes_bounded;
     uint32_t          dynsym_count;
-    const Elf64_Rela *rela;
+    const ElfW(Rela) *rela;
     size_t            rela_count;
-    const Elf64_Rela *jmprel;
+    const ElfW(Rela) *jmprel;
     size_t            jmprel_count;
-    const Elf64_Relr *relr;
+    const ElfW(Relr) *relr;
     size_t            relr_count;
 
     struct pl_relocation_source_range relocation_sources[3];
@@ -3589,7 +3587,7 @@ static void pl_relocation_store_u64(void *address, uint64_t value)
 }
 
 static int pl_phdr_read(const struct prelink_obj *obj, uint16_t index,
-                        Elf64_Phdr *header_out)
+                        ElfW(Phdr) *header_out)
 {
     size_t table_size;
 
@@ -3608,7 +3606,7 @@ static int pl_vaddr_pointer(const struct prelink_obj *obj, uint64_t vaddr,
     uintptr_t pointer;
     uint64_t file_offset;
 
-    if (!obj || !obj->phdr_base || obj->phdr_entsz != sizeof(Elf64_Phdr) ||
+    if (!obj || !obj->phdr_base || obj->phdr_entsz != sizeof(ElfW(Phdr)) ||
         vaddr > UINTPTR_MAX || obj->base > UINTPTR_MAX - vaddr)
         return 0;
     pointer = (uintptr_t)(obj->base + vaddr);
@@ -3616,7 +3614,7 @@ static int pl_vaddr_pointer(const struct prelink_obj *obj, uint64_t vaddr,
         return 0;
 
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        Elf64_Phdr ph;
+        ElfW(Phdr) ph;
         uint64_t limit;
         uint64_t delta;
 
@@ -3719,7 +3717,7 @@ static int pl_vaddr_file_range(const struct prelink_obj *obj,
     if (!obj || !file_offset_out || size == 0)
         return 0;
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        Elf64_Phdr ph;
+        ElfW(Phdr) ph;
         uint64_t delta;
         uint64_t candidate;
 
@@ -3839,7 +3837,7 @@ static int pl_control_authority_admit(
         if (!pl_u64_add(range->file_offset, range->size, &range_end))
             goto fail;
         for (uint16_t i = 0; i < obj->phdr_num; i++) {
-            Elf64_Phdr ph;
+            ElfW(Phdr) ph;
             uint64_t ph_end;
             uint64_t start;
             uint64_t end;
@@ -3892,7 +3890,7 @@ static int pl_control_authority_admit(
                 goto fail;
             for (uint16_t i = 0; i < obj->phdr_num; i++) {
                 struct pl_control_writable_view *view;
-                Elf64_Phdr ph;
+                ElfW(Phdr) ph;
                 uint64_t ph_end;
                 uint64_t start;
                 uint64_t end;
@@ -3997,7 +3995,7 @@ static int pl_vaddr_range_overlaps_writable_load(
         return 0;
     *overlap_out = 0;
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        Elf64_Phdr ph;
+        ElfW(Phdr) ph;
         uint64_t ph_end;
 
         if (!pl_phdr_read(obj, i, &ph))
@@ -4202,13 +4200,13 @@ static int pl_relocation_sources_admit(
     for (size_t i = 0; i < source_count; i++) {
         switch (ranges[i].kind) {
         case PL_RELOCATION_TABLE_RELA:
-            obj->rela = (const Elf64_Rela *)ranges[i].authority;
+            obj->rela = (const ElfW(Rela) *)ranges[i].authority;
             break;
         case PL_RELOCATION_TABLE_JMPREL:
-            obj->jmprel = (const Elf64_Rela *)ranges[i].authority;
+            obj->jmprel = (const ElfW(Rela) *)ranges[i].authority;
             break;
         case PL_RELOCATION_TABLE_RELR:
-            obj->relr = (const Elf64_Relr *)ranges[i].authority;
+            obj->relr = (const ElfW(Relr) *)ranges[i].authority;
             break;
         }
     }
@@ -4229,13 +4227,13 @@ static void pl_relocation_sources_release(struct prelink_obj *obj)
 
         switch (range->kind) {
         case PL_RELOCATION_TABLE_RELA:
-            obj->rela = (const Elf64_Rela *)range->live;
+            obj->rela = (const ElfW(Rela) *)range->live;
             break;
         case PL_RELOCATION_TABLE_JMPREL:
-            obj->jmprel = (const Elf64_Rela *)range->live;
+            obj->jmprel = (const ElfW(Rela) *)range->live;
             break;
         case PL_RELOCATION_TABLE_RELR:
-            obj->relr = (const Elf64_Relr *)range->live;
+            obj->relr = (const ElfW(Relr) *)range->live;
             break;
         }
     }
@@ -4275,7 +4273,7 @@ static int pl_relocation_destination_overlaps_admitted_metadata(
      * containing mapping.  Check every persisted translation.  A store which
      * straddles p_filesz checks only its serialized prefix. */
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        Elf64_Phdr ph;
+        ElfW(Phdr) ph;
         uint64_t delta;
         uint64_t persisted;
         uint64_t file_offset;
@@ -4329,7 +4327,7 @@ static int pl_relocation_sources_unchanged(const struct prelink_obj *obj)
     return 1;
 }
 
-static const Elf64_Sym *pl_dynsym(const struct prelink_obj *obj,
+static const ElfW(Sym) *pl_dynsym(const struct prelink_obj *obj,
                                   uint32_t index)
 {
     if (!obj || !obj->dynsym || index >= obj->dynsym_count)
@@ -4363,7 +4361,7 @@ static const char *pl_dynstr(const struct prelink_obj *obj, uint32_t offset)
 }
 
 static const char *pl_symbol_name(const struct prelink_obj *obj,
-                                  const Elf64_Sym *symbol)
+                                  const ElfW(Sym) *symbol)
 {
     return symbol ? pl_dynstr(obj, symbol->st_name) : NULL;
 }
@@ -4372,10 +4370,10 @@ static int pl_file_bytes_available(const struct prelink_obj *obj,
                                    uint64_t vaddr, size_t *available_out)
 {
     if (!obj || !available_out || !obj->phdr_base ||
-        obj->phdr_entsz != sizeof(Elf64_Phdr))
+        obj->phdr_entsz != sizeof(ElfW(Phdr)))
         return 0;
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        Elf64_Phdr ph;
+        ElfW(Phdr) ph;
         uint64_t delta;
         uint64_t available;
         uint64_t file_offset;
@@ -4590,7 +4588,7 @@ static int pl_version_file_budgets(const struct prelink_obj *obj,
     if (!obj || !record_bytes || !auxiliary_budget)
         return 0;
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        Elf64_Phdr ph;
+        ElfW(Phdr) ph;
 
         if (!pl_phdr_read(obj, i, &ph))
             return 0;
@@ -4602,7 +4600,7 @@ static int pl_version_file_budgets(const struct prelink_obj *obj,
         bytes += (size_t)ph.p_filesz;
     }
     *record_bytes = bytes;
-    *auxiliary_budget = bytes / sizeof(Elf64_Verdaux);
+    *auxiliary_budget = bytes / sizeof(ElfW(Verdaux));
     return 1;
 }
 
@@ -4615,15 +4613,15 @@ static int pl_add_verdef_control_ranges(
     int have_base = 0;
 
     if (!obj || !builder || !auxiliary_budget || count == 0 ||
-        count > record_bytes / sizeof(Elf64_Verdef))
+        count > record_bytes / sizeof(ElfW(Verdef)))
         return 0;
     for (uint32_t i = 0; i < count; i++) {
-        Elf64_Verdef definition;
+        ElfW(Verdef) definition;
         uint64_t auxiliary_address;
         void *pointer;
         uint16_t version;
 
-        if ((cursor & (_Alignof(Elf64_Verdef) - 1)) != 0 ||
+        if ((cursor & (_Alignof(ElfW(Verdef)) - 1)) != 0 ||
             !pl_vaddr_pointer(obj, cursor, sizeof(definition), 1, PF_R,
                               &pointer))
             return 0;
@@ -4653,13 +4651,13 @@ static int pl_add_verdef_control_ranges(
             have_base = 1;
 
         for (uint16_t a = 0; a < definition.vd_cnt; a++) {
-            Elf64_Verdaux auxiliary;
+            ElfW(Verdaux) auxiliary;
             const char *name;
             size_t name_length;
 
             if (*auxiliary_budget == 0 ||
                 (auxiliary_address &
-                 (_Alignof(Elf64_Verdaux) - 1)) != 0 ||
+                 (_Alignof(ElfW(Verdaux)) - 1)) != 0 ||
                 !pl_vaddr_pointer(obj, auxiliary_address,
                                   sizeof(auxiliary), 1, PF_R, &pointer))
                 return 0;
@@ -4701,16 +4699,16 @@ static int pl_add_verneed_control_ranges(
     uint64_t cursor = address;
 
     if (!obj || !builder || !auxiliary_budget || count == 0 ||
-        count > record_bytes / sizeof(Elf64_Verneed))
+        count > record_bytes / sizeof(ElfW(Verneed)))
         return 0;
     for (uint32_t i = 0; i < count; i++) {
-        Elf64_Verneed need;
+        ElfW(Verneed) need;
         uint64_t auxiliary_address;
         const char *provider;
         size_t provider_length;
         void *pointer;
 
-        if ((cursor & (_Alignof(Elf64_Verneed) - 1)) != 0 ||
+        if ((cursor & (_Alignof(ElfW(Verneed)) - 1)) != 0 ||
             !pl_vaddr_pointer(obj, cursor, sizeof(need), 1, PF_R,
                               &pointer))
             return 0;
@@ -4728,13 +4726,13 @@ static int pl_add_verneed_control_ranges(
             return 0;
 
         for (uint16_t a = 0; a < need.vn_cnt; a++) {
-            Elf64_Vernaux auxiliary;
+            ElfW(Vernaux) auxiliary;
             const char *name;
             size_t name_length;
 
             if (*auxiliary_budget == 0 ||
                 (auxiliary_address &
-                 (_Alignof(Elf64_Vernaux) - 1)) != 0 ||
+                 (_Alignof(ElfW(Vernaux)) - 1)) != 0 ||
                 !pl_vaddr_pointer(obj, auxiliary_address,
                                   sizeof(auxiliary), 1, PF_R, &pointer))
                 return 0;
@@ -4773,8 +4771,8 @@ static int pl_parse_dynamic(struct prelink_obj *obj, uint64_t base,
                             uint16_t phdr_num, uint16_t phdr_entsz,
                             struct pl_control_range_builder *control_builder)
 {
-    Elf64_Phdr dyn_ph = {0};
-    const Elf64_Dyn *dyn;
+    ElfW(Phdr) dyn_ph = {0};
+    const ElfW(Dyn) *dyn;
     size_t dyn_count;
     void *pointer;
     uint64_t symtab = 0, strtab = 0, strsz = 0, syment = 0;
@@ -4808,10 +4806,10 @@ static int pl_parse_dynamic(struct prelink_obj *obj, uint64_t base,
     obj->phdr_base = phdr_base;
     obj->phdr_num = phdr_num;
     obj->phdr_entsz = phdr_entsz;
-    if (phdr_entsz != sizeof(Elf64_Phdr) || !phdr_base)
+    if (phdr_entsz != sizeof(ElfW(Phdr)) || !phdr_base)
         return -1;
     for (int i = 0; i < phdr_num; i++) {
-        Elf64_Phdr ph;
+        ElfW(Phdr) ph;
 
         if (!pl_phdr_read(obj, (uint16_t)i, &ph))
             return -1;
@@ -4826,13 +4824,13 @@ static int pl_parse_dynamic(struct prelink_obj *obj, uint64_t base,
         return pl_control_authority_admit(obj, control_builder);
     if (dyn_ph.p_filesz == 0 || dyn_ph.p_filesz > dyn_ph.p_memsz ||
         dyn_ph.p_filesz > SIZE_MAX ||
-        (dyn_ph.p_vaddr & (_Alignof(Elf64_Dyn) - 1)) != 0 ||
-        dyn_ph.p_filesz % sizeof(Elf64_Dyn) != 0 ||
+        (dyn_ph.p_vaddr & (_Alignof(ElfW(Dyn)) - 1)) != 0 ||
+        dyn_ph.p_filesz % sizeof(ElfW(Dyn)) != 0 ||
         !pl_vaddr_pointer(obj, dyn_ph.p_vaddr,
                           (size_t)dyn_ph.p_filesz, 1, PF_R, &pointer))
         return -1;
-    dyn = (const Elf64_Dyn *)pointer;
-    dyn_count = (size_t)dyn_ph.p_filesz / sizeof(Elf64_Dyn);
+    dyn = (const ElfW(Dyn) *)pointer;
+    dyn_count = (size_t)dyn_ph.p_filesz / sizeof(ElfW(Dyn));
     if (!pl_control_range_builder_add_file(
             obj, control_builder, dyn_ph.p_offset,
             (size_t)dyn_ph.p_filesz, PL_CONTROL_DYNAMIC) ||
@@ -4954,18 +4952,18 @@ static int pl_parse_dynamic(struct prelink_obj *obj, uint64_t base,
         have_strtab != have_symtab || have_strtab != have_strsz ||
         have_symtab != have_syment ||
         (have_symtab && (symtab == 0 || strtab == 0 || strsz == 0 ||
-                         syment != sizeof(Elf64_Sym))) ||
+                         syment != sizeof(ElfW(Sym)))) ||
         ((have_rela || have_relasz) &&
          (!have_rela || !have_relasz || !have_relaent || v_rela == 0 ||
-          rela_sz % sizeof(Elf64_Rela) != 0)) ||
-        (have_relaent && rela_ent != sizeof(Elf64_Rela)) ||
+          rela_sz % sizeof(ElfW(Rela)) != 0)) ||
+        (have_relaent && rela_ent != sizeof(ElfW(Rela))) ||
         ((have_jmprel || have_pltrelsz) &&
          (!have_jmprel || !have_pltrelsz || !have_pltrel || jmprel == 0 ||
-          pltrel != DT_RELA || pltrelsz % sizeof(Elf64_Rela) != 0)) ||
+          pltrel != DT_RELA || pltrelsz % sizeof(ElfW(Rela)) != 0)) ||
         ((have_relr || have_relrsz) &&
          (!have_relr || !have_relrsz || !have_relrent || v_relr == 0 ||
-          relr_sz % sizeof(Elf64_Relr) != 0)) ||
-        (have_relrent && relr_ent != sizeof(Elf64_Relr)) ||
+          relr_sz % sizeof(ElfW(Relr)) != 0)) ||
+        (have_relrent && relr_ent != sizeof(ElfW(Relr))) ||
         (have_gnu_hash && gnu_hash_addr == 0) ||
         (have_sysv_hash && sysv_hash_addr == 0) ||
         (have_versym && versym_addr == 0) ||
@@ -5000,37 +4998,37 @@ static int pl_parse_dynamic(struct prelink_obj *obj, uint64_t base,
 
     if (have_rela) {
         if (rela_sz > SIZE_MAX ||
-            (v_rela & (_Alignof(Elf64_Rela) - 1)) != 0 ||
+            (v_rela & (_Alignof(ElfW(Rela)) - 1)) != 0 ||
             !pl_vaddr_pointer(obj, v_rela, (size_t)rela_sz, 1, PF_R,
                               &pointer))
             return -1;
-        obj->rela = (const Elf64_Rela *)pointer;
-        obj->rela_count = (size_t)rela_sz / sizeof(Elf64_Rela);
+        obj->rela = (const ElfW(Rela) *)pointer;
+        obj->rela_count = (size_t)rela_sz / sizeof(ElfW(Rela));
     }
     if (have_jmprel) {
         if (pltrelsz > SIZE_MAX ||
-            (jmprel & (_Alignof(Elf64_Rela) - 1)) != 0 ||
+            (jmprel & (_Alignof(ElfW(Rela)) - 1)) != 0 ||
             !pl_vaddr_pointer(obj, jmprel, (size_t)pltrelsz, 1, PF_R,
                               &pointer))
             return -1;
-        obj->jmprel = (const Elf64_Rela *)pointer;
-        obj->jmprel_count = (size_t)pltrelsz / sizeof(Elf64_Rela);
+        obj->jmprel = (const ElfW(Rela) *)pointer;
+        obj->jmprel_count = (size_t)pltrelsz / sizeof(ElfW(Rela));
     }
 
     /* Relocation references provide a proven lower bound even when GNU hash
      * omits undefined imports.  The final table range check below turns this
      * lower bound into a safe dynsym view. */
     {
-        const Elf64_Rela *tables[] = { obj->rela, obj->jmprel };
+        const ElfW(Rela) *tables[] = { obj->rela, obj->jmprel };
         size_t counts[] = { obj->rela_count, obj->jmprel_count };
 
         for (size_t table = 0; table < 2; table++) {
             for (size_t i = 0; i < counts[table]; i++) {
-                Elf64_Rela relocation;
+                ElfW(Rela) relocation;
                 uint32_t index;
 
                 memcpy(&relocation, &tables[table][i], sizeof(relocation));
-                index = ELF64_R_SYM(relocation.r_info);
+                index = ELFW(R_SYM)(relocation.r_info);
 
                 if (index == UINT32_MAX)
                     return -1;
@@ -5067,11 +5065,11 @@ static int pl_parse_dynamic(struct prelink_obj *obj, uint64_t base,
         uint64_t span = 0;
         size_t bytes;
 
-        if ((symtab & (_Alignof(Elf64_Sym) - 1)) != 0)
+        if ((symtab & (_Alignof(ElfW(Sym)) - 1)) != 0)
             return -1;
         if (strtab > symtab &&
-            (strtab - symtab) % sizeof(Elf64_Sym) == 0) {
-            span = (strtab - symtab) / sizeof(Elf64_Sym);
+            (strtab - symtab) % sizeof(ElfW(Sym)) == 0) {
+            span = (strtab - symtab) / sizeof(ElfW(Sym));
             if (span == 0 || span > UINT32_MAX)
                 return -1;
             if (!have_gnu_hash && !have_sysv_hash)
@@ -5083,13 +5081,13 @@ static int pl_parse_dynamic(struct prelink_obj *obj, uint64_t base,
         }
         if (obj->dynsym_count == 0)
             return -1;
-        bytes = (size_t)obj->dynsym_count * sizeof(Elf64_Sym);
+        bytes = (size_t)obj->dynsym_count * sizeof(ElfW(Sym));
         if (!pl_vaddr_pointer(obj, symtab, bytes, 1, PF_R, &pointer))
             return -1;
-        obj->dynsym = (const Elf64_Sym *)pointer;
+        obj->dynsym = (const ElfW(Sym) *)pointer;
         dynsym_size = bytes;
         for (uint32_t i = 0; i < obj->dynsym_count; i++) {
-            const Elf64_Sym *symbol = pl_dynsym(obj, i);
+            const ElfW(Sym) *symbol = pl_dynsym(obj, i);
 
             if (!symbol || !pl_symbol_name(obj, symbol))
                 return -1;
@@ -5113,12 +5111,12 @@ static int pl_parse_dynamic(struct prelink_obj *obj, uint64_t base,
 
     if (have_relr) {
         if (relr_sz > SIZE_MAX ||
-            (v_relr & (_Alignof(Elf64_Relr) - 1)) != 0 ||
+            (v_relr & (_Alignof(ElfW(Relr)) - 1)) != 0 ||
             !pl_vaddr_pointer(obj, v_relr, (size_t)relr_sz, 1, PF_R,
                               &pointer))
             return -1;
-        obj->relr = (const Elf64_Relr *)pointer;
-        obj->relr_count = (size_t)relr_sz / sizeof(Elf64_Relr);
+        obj->relr = (const ElfW(Relr) *)pointer;
+        obj->relr_count = (size_t)relr_sz / sizeof(ElfW(Relr));
     }
 
     {
@@ -5219,7 +5217,7 @@ static int pl_persisted_relative_destinations(
     const struct prelink_obj *obj, uint64_t **destinations_out,
     size_t *destination_count_out)
 {
-    const Elf64_Rela *tables[2];
+    const ElfW(Rela) *tables[2];
     size_t counts[2];
     uint64_t *destinations = NULL;
     size_t capacity;
@@ -5249,12 +5247,12 @@ static int pl_persisted_relative_destinations(
             return -1;
         }
         for (size_t i = 0; i < counts[table]; i++) {
-            Elf64_Rela relocation;
+            ElfW(Rela) relocation;
 
             memcpy(&relocation, &tables[table][i], sizeof(relocation));
-            if (ELF64_R_TYPE(relocation.r_info) != ARCH_RELOC_RELATIVE)
+            if (ELFW(R_TYPE)(relocation.r_info) != ARCH_RELOC_RELATIVE)
                 continue;
-            if (ELF64_R_SYM(relocation.r_info) != 0) {
+            if (ELFW(R_SYM)(relocation.r_info) != 0) {
                 free(destinations);
                 return -1;
             }
@@ -5278,7 +5276,7 @@ static int pl_persisted_relative_destinations(
 
 static int pl_apply_relr(struct prelink_obj *obj)
 {
-    const Elf64_Relr *relr;
+    const ElfW(Relr) *relr;
     size_t count;
     uint64_t *persisted_relative_destinations = NULL;
     size_t persisted_relative_count = 0;
@@ -5304,7 +5302,7 @@ static int pl_apply_relr(struct prelink_obj *obj)
     }
 
     for (size_t i = 0; i < count; i++) {
-        Elf64_Relr entry;
+        ElfW(Relr) entry;
 
         memcpy(&entry, &relr[i], sizeof(entry));
         if ((entry & 1) == 0) {
@@ -5368,7 +5366,7 @@ static int pl_validate_runtime_relr(const struct prelink_obj *obj)
     if (!obj || (obj->relr_count != 0 && !obj->relr))
         return PL_ADMISSION_INVALID;
     for (size_t i = 0; i < obj->relr_count; i++) {
-        Elf64_Relr entry;
+        ElfW(Relr) entry;
 
         memcpy(&entry, &obj->relr[i], sizeof(entry));
         if ((entry & 1) == 0) {
@@ -5430,7 +5428,7 @@ static int pl_signed_offset_pointer(const struct prelink_obj *obj,
         return 0;
 
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        Elf64_Phdr ph;
+        ElfW(Phdr) ph;
         uintptr_t start;
         size_t within;
 
@@ -5453,11 +5451,11 @@ static int pl_signed_offset_pointer(const struct prelink_obj *obj,
 }
 
 static int pl_validate_rela_record(const struct prelink_obj *obj,
-                                   const Elf64_Rela *rel, void **slot_out)
+                                   const ElfW(Rela) *rel, void **slot_out)
 {
-    uint32_t type = ELF64_R_TYPE(rel->r_info);
-    uint32_t symbol_index = ELF64_R_SYM(rel->r_info);
-    const Elf64_Sym *symbol = NULL;
+    uint32_t type = ELFW(R_TYPE)(rel->r_info);
+    uint32_t symbol_index = ELFW(R_SYM)(rel->r_info);
+    const ElfW(Sym) *symbol = NULL;
     size_t width = sizeof(uint64_t);
     void *slot = NULL;
 
@@ -5528,20 +5526,20 @@ static int pl_validate_rela_record(const struct prelink_obj *obj,
 }
 
 static int pl_apply_rela(struct prelink_obj *obj,
-                         const Elf64_Rela *rtab, size_t count)
+                         const ElfW(Rela) *rtab, size_t count)
 {
     uint64_t base = obj->base;
 
     if (count != 0 && !rtab)
         return -1;
     for (size_t i = 0; i < count; i++) {
-        Elf64_Rela relocation;
-        const Elf64_Rela *r = &relocation;
+        ElfW(Rela) relocation;
+        const ElfW(Rela) *r = &relocation;
         void *slot = NULL;
         uint32_t type;
 
         memcpy(&relocation, &rtab[i], sizeof(relocation));
-        type = ELF64_R_TYPE(r->r_info);
+        type = ELFW(R_TYPE)(r->r_info);
 
         {
             int admission = pl_validate_rela_record(obj, r, &slot);
@@ -5598,12 +5596,12 @@ static int pl_apply_rela(struct prelink_obj *obj,
 }
 
 static int pl_validate_runtime_rela(const struct prelink_obj *obj,
-                                    const Elf64_Rela *table, size_t count)
+                                    const ElfW(Rela) *table, size_t count)
 {
     if (!obj || (count != 0 && !table))
         return PL_ADMISSION_INVALID;
     for (size_t i = 0; i < count; i++) {
-        Elf64_Rela relocation;
+        ElfW(Rela) relocation;
         int admission;
 
         memcpy(&relocation, &table[i], sizeof(relocation));
@@ -5625,7 +5623,7 @@ static int prelink_obj_collect_runtime_fixups(const struct prelink_obj *obj,
                                               uint32_t *out_off,
                                               uint32_t *out_count)
 {
-    const Elf64_Rela *tabs[] = { obj->rela, obj->jmprel };
+    const ElfW(Rela) *tabs[] = { obj->rela, obj->jmprel };
     size_t counts[] = { obj->rela_count, obj->jmprel_count };
 
     if (*fixup_count > UINT32_MAX)
@@ -5636,13 +5634,13 @@ static int prelink_obj_collect_runtime_fixups(const struct prelink_obj *obj,
 
     for (int t = 0; t < 2; t++) {
         for (size_t i = 0; i < counts[t]; i++) {
-            Elf64_Rela relocation;
-            const Elf64_Rela *rel = &relocation;
+            ElfW(Rela) relocation;
+            const ElfW(Rela) *rel = &relocation;
             uint32_t type;
             int needs_fixup = 0;
 
             memcpy(&relocation, &tabs[t][i], sizeof(relocation));
-            type = ELF64_R_TYPE(rel->r_info);
+            type = ELFW(R_TYPE)(rel->r_info);
 
             if (type == ARCH_RELOC_RELATIVE) {
                 /* A zero-fill destination is not persisted by the prelink
@@ -5657,7 +5655,7 @@ static int prelink_obj_collect_runtime_fixups(const struct prelink_obj *obj,
                 type == ARCH_RELOC_DTPMOD ||
                 type == ARCH_RELOC_DTPOFF) {
                 if (type == ARCH_RELOC_ABS) {
-                    uint32_t sidx = ELF64_R_SYM(rel->r_info);
+                    uint32_t sidx = ELFW(R_SYM)(rel->r_info);
 
                     /* Runtime lookup is authoritative for every imported
                      * ABS relocation (weak references included).  STN_UNDEF
@@ -5671,7 +5669,7 @@ static int prelink_obj_collect_runtime_fixups(const struct prelink_obj *obj,
                 needs_fixup = 1;
             } else if (type == ARCH_RELOC_GLOB_DAT ||
                        type == ARCH_RELOC_JUMP_SLOT) {
-                uint32_t sidx = ELF64_R_SYM(rel->r_info);
+                uint32_t sidx = ELFW(R_SYM)(rel->r_info);
 
                 /* Object-table discovery is depth-first, while ELF symbol
                  * lookup is breadth-first over DT_NEEDED.  Keep every
@@ -5716,7 +5714,7 @@ static int prelink_obj_collect_runtime_fixups(const struct prelink_obj *obj,
 }
 
 static int prelink_embedded_header_valid(
-    const Elf64_Ehdr *ehdr, const struct dlfrz_entry *entry,
+    const ElfW(Ehdr) *ehdr, const struct dlfrz_entry *entry,
     const struct dlfrz_lib_meta *meta, size_t output_size,
     size_t *phdr_size_out)
 {
@@ -5727,7 +5725,7 @@ static int prelink_embedded_header_valid(
         entry->data_size > output_size - entry->data_offset ||
         entry->data_size < sizeof(*ehdr) ||
         memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr->e_ident[EI_CLASS] != DLFRZ_ELF_CLASS ||
         ehdr->e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr->e_ident[EI_VERSION] != EV_CURRENT ||
         (ehdr->e_ident[EI_OSABI] != ELFOSABI_NONE &&
@@ -5738,7 +5736,7 @@ static int prelink_embedded_header_valid(
         ehdr->e_ehsize != sizeof(*ehdr) ||
         ehdr->e_phnum == 0 || ehdr->e_phnum == PN_XNUM ||
         ehdr->e_phnum != meta->phdr_num ||
-        ehdr->e_phentsize != sizeof(Elf64_Phdr) ||
+        ehdr->e_phentsize != sizeof(ElfW(Phdr)) ||
         ehdr->e_phentsize != meta->phdr_entsz)
         return 0;
 #if defined(__x86_64__)
@@ -5753,7 +5751,7 @@ static int prelink_embedded_header_valid(
     for (size_t i = EI_PAD; i < EI_NIDENT; i++)
         if (ehdr->e_ident[i] != 0)
             return 0;
-    phdr_size = (size_t)ehdr->e_phnum * sizeof(Elf64_Phdr);
+    phdr_size = (size_t)ehdr->e_phnum * sizeof(ElfW(Phdr));
     if (ehdr->e_phoff > entry->data_size ||
         phdr_size > entry->data_size - ehdr->e_phoff)
         return 0;
@@ -5789,7 +5787,7 @@ static int prelink_mapping_span(const struct dlfrz_lib_meta *meta,
     return 1;
 }
 
-static int prelink_program_header_valid(const Elf64_Phdr *phdr,
+static int prelink_program_header_valid(const ElfW(Phdr) *phdr,
                                         const struct dlfrz_entry *entry)
 {
     if (!phdr || !entry ||
@@ -5802,7 +5800,7 @@ static int prelink_program_header_valid(const Elf64_Phdr *phdr,
     return 1;
 }
 
-static int prelink_load_header_valid(const Elf64_Phdr *phdr,
+static int prelink_load_header_valid(const ElfW(Phdr) *phdr,
                                      const struct dlfrz_entry *entry,
                                      const struct dlfrz_lib_meta *meta)
 {
@@ -5824,7 +5822,7 @@ static int prelink_load_header_valid(const Elf64_Phdr *phdr,
  * tables and their linked string tables are evidence; SHF_ALLOC section
  * contents named by symbol values remain ordinary relocatable data. */
 static int pl_collect_section_control_ranges(
-    FILE *file, const struct dlfrz_entry *entry, const Elf64_Ehdr *ehdr,
+    FILE *file, const struct dlfrz_entry *entry, const ElfW(Ehdr) *ehdr,
     const struct prelink_obj *obj,
     struct pl_control_range_builder *builder)
 {
@@ -5840,7 +5838,7 @@ static int pl_collect_section_control_ranges(
      * table and does not implement extended section counts. */
     if (ehdr->e_shoff == 0 || ehdr->e_shnum == 0)
         return 1;
-    if (ehdr->e_shentsize < sizeof(Elf64_Shdr) ||
+    if (ehdr->e_shentsize < sizeof(ElfW(Shdr)) ||
         !pl_u64_mul(ehdr->e_shnum, ehdr->e_shentsize, &table_size64) ||
         table_size64 > SIZE_MAX || ehdr->e_shoff > obj->file_size ||
         table_size64 > obj->file_size - (size_t)ehdr->e_shoff)
@@ -5860,8 +5858,8 @@ static int pl_collect_section_control_ranges(
         goto out;
 
     for (uint16_t i = 0; i < ehdr->e_shnum; i++) {
-        Elf64_Shdr symbol_section;
-        Elf64_Shdr string_section;
+        ElfW(Shdr) symbol_section;
+        ElfW(Shdr) string_section;
 
         memcpy(&symbol_section,
                section_table + (size_t)i * ehdr->e_shentsize,
@@ -5869,7 +5867,7 @@ static int pl_collect_section_control_ranges(
         if (symbol_section.sh_type != SHT_SYMTAB &&
             symbol_section.sh_type != SHT_DYNSYM)
             continue;
-        if (symbol_section.sh_entsize < sizeof(Elf64_Sym) ||
+        if (symbol_section.sh_entsize < sizeof(ElfW(Sym)) ||
             symbol_section.sh_size % symbol_section.sh_entsize != 0 ||
             symbol_section.sh_link >= ehdr->e_shnum)
             goto out;
@@ -5898,7 +5896,7 @@ out:
 }
 
 static int pl_collect_object_control_ranges(
-    FILE *file, const struct dlfrz_entry *entry, const Elf64_Ehdr *ehdr,
+    FILE *file, const struct dlfrz_entry *entry, const ElfW(Ehdr) *ehdr,
     struct prelink_obj *obj,
     struct pl_control_range_builder *builder)
 {
@@ -5909,7 +5907,7 @@ static int pl_collect_object_control_ranges(
     if (!file || !entry || !ehdr || !obj || !builder ||
         obj->phdr_num == 0)
         return 0;
-    phdr_size = (size_t)obj->phdr_num * sizeof(Elf64_Phdr);
+    phdr_size = (size_t)obj->phdr_num * sizeof(ElfW(Phdr));
     if (!pl_control_range_builder_add_file(
             obj, builder, 0, sizeof(*ehdr), PL_CONTROL_ELF_HEADER) ||
         !pl_control_range_builder_add_file(
@@ -5920,7 +5918,7 @@ static int pl_collect_object_control_ranges(
         return 0;
 
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        Elf64_Phdr ph;
+        ElfW(Phdr) ph;
         void *property_bytes;
 
         if (!pl_phdr_read(obj, i, &ph))
@@ -5980,7 +5978,7 @@ static int pl_serialized_loads_coherent(const struct prelink_obj *obj)
     int result = 0;
 
     if (!obj || !obj->phdr_base ||
-        obj->phdr_entsz != sizeof(Elf64_Phdr))
+        obj->phdr_entsz != sizeof(ElfW(Phdr)))
         return 0;
     if (obj->phdr_num != 0) {
         views = calloc(obj->phdr_num, sizeof(*views));
@@ -5988,7 +5986,7 @@ static int pl_serialized_loads_coherent(const struct prelink_obj *obj)
             return 0;
     }
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        Elf64_Phdr ph;
+        ElfW(Phdr) ph;
         uintptr_t live;
 
         if (!pl_phdr_read(obj, i, &ph))
@@ -6160,7 +6158,7 @@ static enum prelink_result prelink_admit_object_scratch(
 {
     struct prelink_obj obj = {0};
     struct pl_control_range_builder control_builder = {0};
-    Elf64_Ehdr embedded_ehdr;
+    ElfW(Ehdr) embedded_ehdr;
     uint8_t *phdr_buf = NULL;
     void *mapping = MAP_FAILED;
     void *runtime_request;
@@ -6224,7 +6222,7 @@ static enum prelink_result prelink_admit_object_scratch(
     obj.phdr_entsz = meta->phdr_entsz;
 
     for (uint16_t i = 0; i < meta->phdr_num; i++) {
-        Elf64_Phdr ph;
+        ElfW(Phdr) ph;
         uint64_t within;
         uint8_t *destination;
 
@@ -6374,27 +6372,27 @@ static int pl_indirect_access_bindings_supported(
         return 1;
     for (int oi = 0; oi < nobj; oi++) {
         const struct prelink_obj *obj = &objs[oi];
-        const Elf64_Rela *tables[] = {obj->rela, obj->jmprel};
+        const ElfW(Rela) *tables[] = {obj->rela, obj->jmprel};
         const size_t counts[] = {obj->rela_count, obj->jmprel_count};
 
         if ((obj->flags & DLFRZ_FLAG_MAIN_EXE) == 0)
             continue;
         for (size_t table = 0; table < 2; table++) {
             for (size_t i = 0; i < counts[table]; i++) {
-                Elf64_Rela relocation;
-                const Elf64_Sym *reference;
+                ElfW(Rela) relocation;
+                const ElfW(Sym) *reference;
                 const char *name;
                 uint32_t index;
                 int is_copy;
 
                 memcpy(&relocation, &tables[table][i], sizeof(relocation));
-                index = ELF64_R_SYM(relocation.r_info);
+                index = ELFW(R_SYM)(relocation.r_info);
                 if (index == 0)
                     continue;
                 reference = pl_dynsym(obj, index);
                 if (!reference || !(name = pl_symbol_name(obj, reference)))
                     return 0;
-                is_copy = ELF64_R_TYPE(relocation.r_info) == ARCH_RELOC_COPY;
+                is_copy = ELFW(R_TYPE)(relocation.r_info) == ARCH_RELOC_COPY;
                 if (!is_copy && (reference->st_shndx != SHN_UNDEF ||
                                  reference->st_value == 0))
                     continue;
@@ -6404,13 +6402,13 @@ static int pl_indirect_access_bindings_supported(
                     if (pi == oi || provider->gnu_property_needed_1 == 0)
                         continue;
                     for (uint32_t si = 1; si < provider->dynsym_count; si++) {
-                        const Elf64_Sym *definition = pl_dynsym(provider, si);
+                        const ElfW(Sym) *definition = pl_dynsym(provider, si);
                         const char *definition_name;
 
                         if (!definition || definition->st_shndx == SHN_UNDEF ||
-                            ELF64_ST_BIND(definition->st_info) == STB_LOCAL ||
-                            (ELF64_ST_VISIBILITY(definition->st_other) != STV_PROTECTED &&
-                             ELF64_ST_VISIBILITY(definition->st_other) != STV_DEFAULT))
+                            ELFW(ST_BIND)(definition->st_info) == STB_LOCAL ||
+                            (ELFW(ST_VISIBILITY)(definition->st_other) != STV_PROTECTED &&
+                             ELFW(ST_VISIBILITY)(definition->st_other) != STV_DEFAULT))
                             continue;
                         definition_name = pl_symbol_name(provider, definition);
                         if (!definition_name)
@@ -6639,7 +6637,7 @@ static enum prelink_result prelink_objects(
         /* Read program headers */
         size_t phsz = 0;
         uint8_t *phdr_buf;
-        Elf64_Ehdr embedded_ehdr;
+        ElfW(Ehdr) embedded_ehdr;
         uint64_t input_off;
         if (packer_stream_seek(outf, entries[i].data_offset) < 0 ||
             fread(&embedded_ehdr, 1, sizeof(embedded_ehdr), outf) !=
@@ -6666,7 +6664,7 @@ static enum prelink_result prelink_objects(
 
         /* Load each PT_LOAD segment */
         for (int p = 0; p < m->phdr_num; p++) {
-            Elf64_Phdr ph;
+            ElfW(Phdr) ph;
 
             if (!packer_phdr_read(phdr_buf, phsz, (size_t)p,
                                   m->phdr_entsz, &ph) ||
@@ -6897,7 +6895,7 @@ static enum prelink_result prelink_objects(
         size_t phdr_size = (size_t)m->phdr_num * m->phdr_entsz;
 
         for (int p = 0; p < m->phdr_num; p++) {
-            Elf64_Phdr ph;
+            ElfW(Phdr) ph;
             uint64_t foff;
 
             if (!packer_phdr_read(phdr_mem, phdr_size, (size_t)p,
@@ -7064,7 +7062,7 @@ out:
 
 /* ---- canonical mapped-payload ELF ABI ---------------------------- */
 static int phdr_has_payload_note(int fd, size_t image_size,
-                                 const Elf64_Phdr *ph)
+                                 const ElfW(Phdr) *ph)
 {
     static const unsigned char owner[] = "DLFREEZE";
     static const unsigned char descriptor[] = "DLFRZPLD";
@@ -7077,8 +7075,8 @@ static int phdr_has_payload_note(int fd, size_t image_size,
 
     size_t pos = (size_t)ph->p_offset;
     size_t end = pos + (size_t)ph->p_filesz;
-    while (pos <= end && end - pos >= sizeof(Elf64_Nhdr)) {
-        Elf64_Nhdr note;
+    while (pos <= end && end - pos >= sizeof(ElfW(Nhdr))) {
+        ElfW(Nhdr) note;
         size_t name_off, desc_off;
 
         if (packer_pread_exact(fd, &note, sizeof(note), pos) < 0)
@@ -7123,7 +7121,7 @@ static int phdr_has_payload_note(int fd, size_t image_size,
 
 /* Only writable file-backed LOAD bytes can host the live descriptor.
  * Keep enough overlap for a descriptor straddling two read windows. */
-static int find_live_loader_info(int fd, const Elf64_Phdr *load,
+static int find_live_loader_info(int fd, const ElfW(Phdr) *load,
                                  size_t *offset)
 {
     uint8_t chunk[16384];
@@ -7175,7 +7173,7 @@ static int place_payload_phdr_after_loads(uint8_t *table, size_t table_size,
                                           uint16_t payload_index,
                                           uint16_t last_load_index)
 {
-    Elf64_Phdr payload;
+    ElfW(Phdr) payload;
     size_t destination;
     size_t source;
     size_t move_size;
@@ -7225,7 +7223,7 @@ static int patch_elf_for_mapped_payload_inplace(
         path, O_RDWR, path_identity, NULL);
     FILE *f = output_fd >= 0 ? fdopen(output_fd, "r+b") : NULL;
     struct stat st;
-    Elf64_Ehdr ehdr;
+    ElfW(Ehdr) ehdr;
     uint8_t *phdr_table = NULL;
     size_t phdr_table_size;
     size_t loader_info_off = SIZE_MAX;
@@ -7252,19 +7250,19 @@ static int patch_elf_for_mapped_payload_inplace(
     if (bootstrap_sz < sizeof(ehdr) ||
         packer_pread_exact(output_fd, &ehdr, sizeof(ehdr), 0) < 0 ||
         memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_CLASS] != DLFRZ_ELF_CLASS ||
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
         ehdr.e_version != EV_CURRENT || ehdr.e_type != ET_EXEC ||
         (expected_machine != EM_X86_64 &&
          expected_machine != EM_AARCH64) ||
         ehdr.e_machine != expected_machine ||
-        ehdr.e_ehsize != sizeof(Elf64_Ehdr) ||
-        ehdr.e_phentsize != sizeof(Elf64_Phdr) ||
+        ehdr.e_ehsize != sizeof(ElfW(Ehdr)) ||
+        ehdr.e_phentsize != sizeof(ElfW(Phdr)) ||
         ehdr.e_phnum == 0 || ehdr.e_phnum == PN_XNUM ||
         ehdr.e_phoff > bootstrap_sz ||
         (size_t)ehdr.e_phnum >
-            (bootstrap_sz - (size_t)ehdr.e_phoff) / sizeof(Elf64_Phdr)) {
+            (bootstrap_sz - (size_t)ehdr.e_phoff) / sizeof(ElfW(Phdr))) {
         fprintf(stderr, "dlfreeze: invalid bootstrap ELF header\n");
         goto fail;
     }
@@ -7287,7 +7285,7 @@ static int patch_elf_for_mapped_payload_inplace(
     int found_load = 0;
     int last_load_index = -1;
     for (int i = 0; i < ehdr.e_phnum; i++) {
-        Elf64_Phdr ph;
+        ElfW(Phdr) ph;
 
         if (!packer_phdr_read(phdr_table, phdr_table_size, (size_t)i,
                               ehdr.e_phentsize, &ph)) {
@@ -7330,7 +7328,7 @@ static int patch_elf_for_mapped_payload_inplace(
     int found_payload_slot = 0;
     int payload_slot_index = -1;
     for (int i = 0; i < ehdr.e_phnum; i++) {
-        Elf64_Phdr ph;
+        ElfW(Phdr) ph;
         int has_note;
 
         if (!packer_phdr_read(phdr_table, phdr_table_size, (size_t)i,
@@ -7581,7 +7579,7 @@ static int symtab_image_range(const uint8_t *image, size_t image_size,
 }
 
 static int symtab_view_phdr(const struct symtab_elf_view *view,
-                            uint16_t index, Elf64_Phdr *phdr_out)
+                            uint16_t index, ElfW(Phdr) *phdr_out)
 {
     /* Keep a defined value even for compilers which do not propagate the
      * success-only output contract of symtab_size_mul() through the
@@ -7611,7 +7609,7 @@ static int symtab_vaddr_file(const struct symtab_elf_view *view,
     if (!view)
         return 0;
     for (uint16_t i = 0; i < view->phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
         uint64_t delta;
         uint64_t file_offset;
         uint64_t available;
@@ -7643,7 +7641,7 @@ static int symtab_vaddr_file(const struct symtab_elf_view *view,
         uint64_t file_offset;
 
         if (!dlfrz_load_file_range_bytes(
-                view->phdrs, view->phnum, sizeof(Elf64_Phdr),
+                view->phdrs, view->phnum, sizeof(ElfW(Phdr)),
                 address, size, PF_R, &file_offset) ||
             !symtab_image_range(view->image, view->image_size,
                                 file_offset, size, &match))
@@ -7666,7 +7664,7 @@ static int symtab_vaddr_file(const struct symtab_elf_view *view,
             uint64_t translated;
 
             if (dlfrz_load_file_range_bytes(
-                    view->phdrs, view->phnum, sizeof(Elf64_Phdr),
+                    view->phdrs, view->phnum, sizeof(ElfW(Phdr)),
                     address, middle, PF_R, &translated) &&
                 translated == expected_offset)
                 low = middle;
@@ -7863,20 +7861,20 @@ static int symtab_rela_symbol_count(const struct symtab_elf_view *view,
     size_t size;
 
     if (!view || !count_inout || byte_size > SIZE_MAX ||
-        byte_size % sizeof(Elf64_Rela) != 0 ||
-        (address & (_Alignof(Elf64_Rela) - 1)) != 0)
+        byte_size % sizeof(ElfW(Rela)) != 0 ||
+        (address & (_Alignof(ElfW(Rela)) - 1)) != 0)
         return 0;
     size = (size_t)byte_size;
     if (size == 0)
         return 1;
     if (!symtab_vaddr_file(view, address, size, &table, NULL))
         return 0;
-    for (size_t offset = 0; offset < size; offset += sizeof(Elf64_Rela)) {
-        Elf64_Rela relocation;
+    for (size_t offset = 0; offset < size; offset += sizeof(ElfW(Rela))) {
+        ElfW(Rela) relocation;
         uint32_t index;
 
         memcpy(&relocation, table + offset, sizeof(relocation));
-        index = ELF64_R_SYM(relocation.r_info);
+        index = ELFW(R_SYM)(relocation.r_info);
         if (index >= max_symbols)
             return 0;
         if (index != UINT32_MAX && index + 1 > *count_inout)
@@ -7898,8 +7896,8 @@ static int symtab_elf_view_init(const uint8_t *file_image,
     const uint8_t *mapped_dynamic;
     const uint8_t *dynstr;
     const uint8_t *dynsym;
-    Elf64_Ehdr ehdr;
-    Elf64_Phdr dynamic_phdr = {0};
+    ElfW(Ehdr) ehdr;
+    ElfW(Phdr) dynamic_phdr = {0};
     uint64_t symtab_address = 0;
     uint64_t strtab_address = 0;
     uint64_t strtab_size = 0;
@@ -7956,20 +7954,20 @@ static int symtab_elf_view_init(const uint8_t *file_image,
     memset(view, 0, sizeof(*view));
     memcpy(&ehdr, image, sizeof(ehdr));
     if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_CLASS] != DLFRZ_ELF_CLASS ||
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
         ehdr.e_version != EV_CURRENT ||
         (ehdr.e_type != ET_EXEC && ehdr.e_type != ET_DYN) ||
         ehdr.e_ehsize != sizeof(ehdr) ||
         ehdr.e_phnum == 0 || ehdr.e_phnum == PN_XNUM ||
-        ehdr.e_phentsize != sizeof(Elf64_Phdr) ||
+        ehdr.e_phentsize != sizeof(ElfW(Phdr)) ||
 #if defined(__x86_64__)
         ehdr.e_machine != EM_X86_64 ||
 #elif defined(__aarch64__)
         ehdr.e_machine != EM_AARCH64 ||
 #endif
-        symtab_size_mul(ehdr.e_phnum, sizeof(Elf64_Phdr), &phdr_bytes) < 0 ||
+        symtab_size_mul(ehdr.e_phnum, sizeof(ElfW(Phdr)), &phdr_bytes) < 0 ||
         !symtab_image_range(image, (size_t)entry->data_size, ehdr.e_phoff,
                             phdr_bytes, &view->phdrs))
         goto malformed;
@@ -7978,7 +7976,7 @@ static int symtab_elf_view_init(const uint8_t *file_image,
     view->image_size = (size_t)entry->data_size;
     view->phnum = ehdr.e_phnum;
     for (uint16_t i = 0; i < view->phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
 
         if (!symtab_view_phdr(view, i, &phdr))
             goto malformed;
@@ -8014,7 +8012,7 @@ static int symtab_elf_view_init(const uint8_t *file_image,
         return 0;
     if (dynamic_phdr.p_filesz == 0 ||
         dynamic_phdr.p_filesz > dynamic_phdr.p_memsz ||
-        dynamic_phdr.p_filesz % sizeof(Elf64_Dyn) != 0 ||
+        dynamic_phdr.p_filesz % sizeof(ElfW(Dyn)) != 0 ||
         dynamic_phdr.p_filesz > SIZE_MAX ||
         !symtab_image_range(image, view->image_size, dynamic_phdr.p_offset,
                             dynamic_phdr.p_filesz, &dynamic) ||
@@ -8022,9 +8020,9 @@ static int symtab_elf_view_init(const uint8_t *file_image,
                            (size_t)dynamic_phdr.p_filesz, &mapped_dynamic,
                            NULL) || mapped_dynamic != dynamic)
         goto malformed;
-    dynamic_count = (size_t)dynamic_phdr.p_filesz / sizeof(Elf64_Dyn);
+    dynamic_count = (size_t)dynamic_phdr.p_filesz / sizeof(ElfW(Dyn));
     for (size_t i = 0; i < dynamic_count; i++) {
-        Elf64_Dyn item;
+        ElfW(Dyn) item;
 
         memcpy(&item, dynamic + i * sizeof(item), sizeof(item));
         if (item.d_tag == DT_NULL) {
@@ -8139,14 +8137,14 @@ static int symtab_elf_view_init(const uint8_t *file_image,
         return 0;
     if (!have_symtab || !have_strtab || !have_strsz || !have_syment ||
         symtab_address == 0 || strtab_address == 0 || strtab_size == 0 ||
-        syment != sizeof(Elf64_Sym) ||
+        syment != sizeof(ElfW(Sym)) ||
         (have_gnu_hash && gnu_hash_address == 0) ||
         (have_sysv_hash && sysv_hash_address == 0) ||
         strtab_size > SIZE_MAX ||
         !symtab_vaddr_file(view, strtab_address, (size_t)strtab_size,
                            &dynstr, NULL) || dynstr[0] != '\0' ||
         dynstr[(size_t)strtab_size - 1] != '\0' ||
-        !symtab_vaddr_file(view, symtab_address, sizeof(Elf64_Sym),
+        !symtab_vaddr_file(view, symtab_address, sizeof(ElfW(Sym)),
                            &dynsym, &symtab_available))
         goto malformed;
     if (include_relocation_symbols &&
@@ -8154,14 +8152,14 @@ static int symtab_elf_view_init(const uint8_t *file_image,
          (have_versym && versym_address == 0) ||
          (have_verneed &&
           (verneed_address == 0 || verneed_count == 0 ||
-           verneed_count > view->image_size / sizeof(Elf64_Verneed)))))
+           verneed_count > view->image_size / sizeof(ElfW(Verneed))))))
         goto malformed;
-    if ((symtab_address & (_Alignof(Elf64_Sym) - 1)) != 0)
+    if ((symtab_address & (_Alignof(ElfW(Sym)) - 1)) != 0)
         goto malformed;
-    if (symtab_available / sizeof(Elf64_Sym) > UINT32_MAX)
+    if (symtab_available / sizeof(ElfW(Sym)) > UINT32_MAX)
         max_symbols = UINT32_MAX;
     else
-        max_symbols = (uint32_t)(symtab_available / sizeof(Elf64_Sym));
+        max_symbols = (uint32_t)(symtab_available / sizeof(ElfW(Sym)));
     if (max_symbols == 0)
         goto malformed;
 
@@ -8183,7 +8181,7 @@ static int symtab_elf_view_init(const uint8_t *file_image,
 
     if (include_relocation_symbols && (have_rela || have_relasz) &&
         (!have_rela || !have_relasz || !have_relaent ||
-         rela_entry_size != sizeof(Elf64_Rela) || rela_address == 0 ||
+         rela_entry_size != sizeof(ElfW(Rela)) || rela_address == 0 ||
          !symtab_rela_symbol_count(view, rela_address, rela_size,
                                    max_symbols, &symbol_count)))
         goto malformed;
@@ -8196,9 +8194,9 @@ static int symtab_elf_view_init(const uint8_t *file_image,
         goto malformed;
 
     if (strtab_address > symtab_address &&
-        (strtab_address - symtab_address) % sizeof(Elf64_Sym) == 0) {
+        (strtab_address - symtab_address) % sizeof(ElfW(Sym)) == 0) {
         uint64_t adjacent_count =
-            (strtab_address - symtab_address) / sizeof(Elf64_Sym);
+            (strtab_address - symtab_address) / sizeof(ElfW(Sym));
 
         if (adjacent_count == 0 || adjacent_count > UINT32_MAX)
             goto malformed;
@@ -8210,7 +8208,7 @@ static int symtab_elf_view_init(const uint8_t *file_image,
         goto malformed;
     }
     if (symbol_count == 0 || symbol_count > max_symbols ||
-        symtab_size_mul(symbol_count, sizeof(Elf64_Sym), &symtab_bytes) < 0 ||
+        symtab_size_mul(symbol_count, sizeof(ElfW(Sym)), &symtab_bytes) < 0 ||
         !symtab_vaddr_file(view, symtab_address, symtab_bytes, &dynsym, NULL))
         goto malformed;
 
@@ -8229,11 +8227,11 @@ static int symtab_elf_view_init(const uint8_t *file_image,
             !symtab_vaddr_file(view, jmprel_address,
                                (size_t)pltrel_size, &view->jmprel, NULL))
             goto malformed;
-        view->jmprel_count = (size_t)pltrel_size / sizeof(Elf64_Rela);
+        view->jmprel_count = (size_t)pltrel_size / sizeof(ElfW(Rela));
     }
 
     for (uint32_t i = 0; i < symbol_count; i++) {
-        Elf64_Sym symbol;
+        ElfW(Sym) symbol;
 
         memcpy(&symbol, dynsym + (size_t)i * sizeof(symbol), sizeof(symbol));
         if (symbol.st_name >= strtab_size)
@@ -8262,7 +8260,7 @@ malformed:
 }
 
 static void symtab_view_symbol(const struct symtab_elf_view *view,
-                               uint32_t index, Elf64_Sym *symbol_out)
+                               uint32_t index, ElfW(Sym) *symbol_out)
 {
     memcpy(symbol_out, view->dynsym + (size_t)index * sizeof(*symbol_out),
            sizeof(*symbol_out));
@@ -8302,7 +8300,7 @@ static int symtab_provider_is_needed(const struct symtab_elf_view *view,
     if (!view || !view->dynamic || !provider)
         return -1;
     for (size_t i = 0; i < view->dynamic_count; i++) {
-        Elf64_Dyn item;
+        ElfW(Dyn) item;
         const char *needed;
 
         memcpy(&item, view->dynamic + i * sizeof(item), sizeof(item));
@@ -8348,7 +8346,7 @@ static int symtab_symbol_requires_provider(
     for (uint64_t i = 0; i < view->verneed_count; i++) {
         const uint8_t *bytes;
         const char *provider;
-        Elf64_Verneed need;
+        ElfW(Verneed) need;
         uint64_t aux_address;
         int provider_needed;
 
@@ -8372,7 +8370,7 @@ static int symtab_symbol_requires_provider(
 
         for (uint16_t j = 0; j < need.vn_cnt; j++) {
             const char *version;
-            Elf64_Vernaux aux;
+            ElfW(Vernaux) aux;
 
             if (!symtab_vaddr_file(view, aux_address, sizeof(aux), &bytes,
                                    NULL))
@@ -8429,7 +8427,7 @@ static int elf_requires_native_glibc_gmon(const char *path)
 
     result = 0;
     for (uint32_t i = 1; i < view.dynsym_count; i++) {
-        Elf64_Sym symbol;
+        ElfW(Sym) symbol;
         const char *name;
 
         symtab_view_symbol(&view, i, &symbol);
@@ -8605,8 +8603,8 @@ static enum prelink_result prelink_gnu_lazy_plt_admission(
             view->bind_now)
             continue;
         for (size_t r = 0; r < view->jmprel_count; r++) {
-            Elf64_Rela relocation;
-            Elf64_Sym reference;
+            ElfW(Rela) relocation;
+            ElfW(Sym) reference;
             const char *name;
             uint32_t symbol_index;
             uint64_t hash;
@@ -8615,9 +8613,9 @@ static enum prelink_result prelink_gnu_lazy_plt_admission(
             memcpy(&relocation,
                    view->jmprel + r * sizeof(relocation),
                    sizeof(relocation));
-            if (ELF64_R_TYPE(relocation.r_info) != ARCH_RELOC_JUMP_SLOT)
+            if (ELFW(R_TYPE)(relocation.r_info) != ARCH_RELOC_JUMP_SLOT)
                 continue;
-            symbol_index = ELF64_R_SYM(relocation.r_info);
+            symbol_index = ELFW(R_SYM)(relocation.r_info);
             if (symbol_index == 0 || symbol_index >= view->dynsym_count)
                 goto out;
             symtab_view_symbol(view, symbol_index, &reference);
@@ -8633,9 +8631,9 @@ static enum prelink_result prelink_gnu_lazy_plt_admission(
                 goto out;
             if (reference.st_shndx != SHN_UNDEF) {
                 unsigned int binding =
-                    ELF64_ST_BIND(reference.st_info);
+                    ELFW(ST_BIND)(reference.st_info);
                 unsigned int visibility =
-                    ELF64_ST_VISIBILITY(reference.st_other);
+                    ELFW(ST_VISIBILITY)(reference.st_other);
 
                 if (binding == STB_LOCAL || visibility == STV_HIDDEN ||
                     visibility == STV_INTERNAL ||
@@ -8674,8 +8672,8 @@ out:
  * Layout appended to the file (all 8-byte aligned):
  *   .shstrtab  (section-name string table)
  *   .strtab    (combined symbol-name string table)
- *   .symtab    (combined Elf64_Sym array with absolute addresses)
- *   Elf64_Shdr[4]  (NULL, .shstrtab, .strtab, .symtab)
+ *   .symtab    (combined ElfW(Sym) array with absolute addresses)
+ *   ElfW(Shdr)[4]  (NULL, .shstrtab, .strtab, .symtab)
  */
 static int append_combined_symtab_inplace(
     const char *path, const struct stat *path_identity,
@@ -8697,7 +8695,7 @@ static int append_combined_symtab_inplace(
     struct symtab_text_info *text_info = NULL;
     struct symtab_elf_view *views = NULL;
     size_t *strtab_bases = NULL;
-    Elf64_Sym *symtab = NULL;
+    ElfW(Sym) *symtab = NULL;
     Elf32_Word *symtab_shndx = NULL;
     char *strtab = NULL;
     uint8_t *file_map = MAP_FAILED;
@@ -8745,13 +8743,13 @@ static int append_combined_symtab_inplace(
                                  &metas[e], &views[e], &text_info[e], 0) < 0)
             goto symtab_scan_fail;
         for (uint32_t s = 1; s < view->dynsym_count; s++) {
-            Elf64_Sym symbol;
+            ElfW(Sym) symbol;
             const char *name;
 
             symtab_view_symbol(view, s, &symbol);
-            if (ELF64_ST_TYPE(symbol.st_info) != STT_FUNC &&
-                ELF64_ST_TYPE(symbol.st_info) != STT_GNU_IFUNC &&
-                ELF64_ST_TYPE(symbol.st_info) != STT_OBJECT)
+            if (ELFW(ST_TYPE)(symbol.st_info) != STT_FUNC &&
+                ELFW(ST_TYPE)(symbol.st_info) != STT_GNU_IFUNC &&
+                ELFW(ST_TYPE)(symbol.st_info) != STT_OBJECT)
                 continue;
             if (symbol.st_value == 0 || symbol.st_shndx == SHN_UNDEF)
                 continue;
@@ -8812,15 +8810,15 @@ static int append_combined_symtab_inplace(
             str_off += view->dynstr_size;
         }
         for (uint32_t s = 1; s < view->dynsym_count; s++) {
-            Elf64_Sym symbol;
-            Elf64_Sym *out_sym;
+            ElfW(Sym) symbol;
+            ElfW(Sym) *out_sym;
             const char *name;
             size_t output_name;
 
             symtab_view_symbol(view, s, &symbol);
-            if (ELF64_ST_TYPE(symbol.st_info) != STT_FUNC &&
-                ELF64_ST_TYPE(symbol.st_info) != STT_GNU_IFUNC &&
-                ELF64_ST_TYPE(symbol.st_info) != STT_OBJECT)
+            if (ELFW(ST_TYPE)(symbol.st_info) != STT_FUNC &&
+                ELFW(ST_TYPE)(symbol.st_info) != STT_GNU_IFUNC &&
+                ELFW(ST_TYPE)(symbol.st_info) != STT_OBJECT)
                 continue;
             if (symbol.st_value == 0 || symbol.st_shndx == SHN_UNDEF)
                 continue;
@@ -8843,10 +8841,10 @@ static int append_combined_symtab_inplace(
 
             out_sym = &symtab[sym_idx];
             out_sym->st_name = (uint32_t)output_name;
-            out_sym->st_info = ELF64_ST_INFO(
-                STB_GLOBAL, ELF64_ST_TYPE(symbol.st_info) == STT_GNU_IFUNC
+            out_sym->st_info = ELFW(ST_INFO)(
+                STB_GLOBAL, ELFW(ST_TYPE)(symbol.st_info) == STT_GNU_IFUNC
                                 ? STT_FUNC
-                                : ELF64_ST_TYPE(symbol.st_info));
+                                : ELFW(ST_TYPE)(symbol.st_info));
             out_sym->st_other = 0;
             if (!text_info[e].valid) {
                 out_sym->st_shndx = SHN_ABS;
@@ -8912,10 +8910,10 @@ symtab_scan_complete:
      * because bootstrap locates it relative to st_size.
      */
     FILE *f = NULL;
-    Elf64_Shdr *shdrs = NULL;
+    ElfW(Shdr) *shdrs = NULL;
     struct stat output_stat;
     struct dlfrz_footer saved_ft;
-    Elf64_Ehdr outer_ehdr;
+    ElfW(Ehdr) outer_ehdr;
     const char shstrtab[] =
         "\0.shstrtab\0.strtab\0.symtab\0.symtab_shndx\0.text";
     const size_t shstrtab_sz = sizeof(shstrtab);
@@ -8943,11 +8941,11 @@ symtab_scan_complete:
     };
 
     if (sym_idx > total_syms || str_off > total_strsz ||
-        symtab_size_mul(sym_idx, sizeof(Elf64_Sym), &symtab_sz) < 0 ||
+        symtab_size_mul(sym_idx, sizeof(ElfW(Sym)), &symtab_sz) < 0 ||
         (use_extended_symbol_indices &&
          symtab_size_mul(sym_idx, sizeof(*symtab_shndx),
                          &symtab_shndx_sz) < 0) ||
-        symtab_size_mul(sh_count, sizeof(Elf64_Shdr), &shdr_sz) < 0)
+        symtab_size_mul(sh_count, sizeof(ElfW(Shdr)), &shdr_sz) < 0)
         goto append_out;
 
     f = fdopen(scan_fd, "r+b");
@@ -8985,7 +8983,7 @@ symtab_scan_complete:
         goto append_out;
     }
     if (memcmp(outer_ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
-        outer_ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        outer_ehdr.e_ident[EI_CLASS] != DLFRZ_ELF_CLASS ||
         outer_ehdr.e_ehsize != sizeof(outer_ehdr)) {
         errno = EINVAL;
         goto append_out;
@@ -9036,7 +9034,7 @@ symtab_scan_complete:
     shdrs[3].sh_offset  = symtab_off_file;
     shdrs[3].sh_size    = symtab_sz;
     shdrs[3].sh_link    = 2;  /* .strtab */
-    shdrs[3].sh_entsize = sizeof(Elf64_Sym);
+    shdrs[3].sh_entsize = sizeof(ElfW(Sym));
     shdrs[3].sh_addralign = 8;
     /* sh_info = index of first non-local symbol (all ours are GLOBAL) */
     shdrs[3].sh_info = 1;
@@ -9056,7 +9054,7 @@ symtab_scan_complete:
      *   file_offset = VA - sh_addr + sh_offset
      * which perf uses to convert symbol VAs to file offsets for lookup. */
     for (int i = 0; i < nent; i++) {
-        Elf64_Shdr *sh = &shdrs[text_section_base + (size_t)i];
+        ElfW(Shdr) *sh = &shdrs[text_section_base + (size_t)i];
         sh->sh_name  = SHNAME_TEXT;
         sh->sh_type  = SHT_PROGBITS;
         sh->sh_flags = SHF_ALLOC | SHF_EXECINSTR;
@@ -9093,7 +9091,7 @@ symtab_scan_complete:
         goto append_out;
 
     outer_ehdr.e_shoff     = shdr_off;
-    outer_ehdr.e_shentsize = sizeof(Elf64_Shdr);
+    outer_ehdr.e_shentsize = sizeof(ElfW(Shdr));
     outer_ehdr.e_shstrndx  = 1;
     if (symtab_stream_seek(f, 0) < 0 ||
         symtab_stream_write(f, &outer_ehdr, sizeof(outer_ehdr)) < 0 ||
@@ -9193,7 +9191,7 @@ static int append_combined_symtab(const char *path,
 static int elf_defines_symbol(const char *path, const char *name)
 {
     FILE *file = fopen(path, "rb");
-    Elf64_Ehdr ehdr;
+    ElfW(Ehdr) ehdr;
     uint64_t value = 0;
     int found = 0;
 
@@ -9201,7 +9199,7 @@ static int elf_defines_symbol(const char *path, const char *name)
         return 0;
     if (fread(&ehdr, 1, sizeof(ehdr), file) == sizeof(ehdr) &&
         memcmp(ehdr.e_ident, ELFMAG, SELFMAG) == 0 &&
-        ehdr.e_ident[EI_CLASS] == ELFCLASS64)
+        ehdr.e_ident[EI_CLASS] == DLFRZ_ELF_CLASS)
         found = find_named_symbol(file, &ehdr, name, &value) > 0;
     fclose(file);
     return found;
@@ -9224,7 +9222,7 @@ static enum dlfrz_glibc_layout_id elf_glibc_layout(const char *path,
         *minor_out = -1;
 
     if (packer_read_stable_file(path, &image) < 0 ||
-        image.size < sizeof(Elf64_Ehdr))
+        image.size < sizeof(ElfW(Ehdr)))
         goto out;
     if (!dlfrz_glibc_elf_release_profile(
             image.bytes, image.size, &minor, &development_release) ||
@@ -9295,14 +9293,14 @@ static const struct dlfrz_musl_layout *file_musl_layout(const char *path)
 {
     struct packer_stable_file_image image = {0};
     const struct dlfrz_musl_layout *layout = NULL;
-    Elf64_Ehdr ehdr;
+    ElfW(Ehdr) ehdr;
 
     if (packer_read_stable_file(path, &image) < 0 ||
-        image.size < sizeof(Elf64_Ehdr))
+        image.size < sizeof(ElfW(Ehdr)))
         goto out;
     memcpy(&ehdr, image.bytes, sizeof(ehdr));
     if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) == 0 &&
-        ehdr.e_ident[EI_CLASS] == ELFCLASS64 &&
+        ehdr.e_ident[EI_CLASS] == DLFRZ_ELF_CLASS &&
         ehdr.e_ident[EI_DATA] == ELFDATA2LSB &&
         ehdr.e_ident[EI_VERSION] == EV_CURRENT &&
         ehdr.e_version == EV_CURRENT &&

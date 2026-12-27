@@ -919,8 +919,8 @@ static int trace_symbol_matches(const struct trace_symbol_lookup *lookup,
                                 const ElfW(Sym) *symbol, const char *strings,
                                 const ElfW(Half) *versions, uint32_t index)
 {
-    unsigned int type = ELF64_ST_TYPE(symbol->st_info);
-    unsigned int bind = ELF64_ST_BIND(symbol->st_info);
+    unsigned int type = ELFW(ST_TYPE)(symbol->st_info);
+    unsigned int bind = ELFW(ST_BIND)(symbol->st_info);
 
     if (symbol->st_shndx == SHN_UNDEF ||
         (symbol->st_value == 0 && symbol->st_shndx != SHN_ABS) ||
@@ -1042,7 +1042,7 @@ static void *trace_find_symbol(const char *name, int after_helper,
     if (symbol_out)
         *symbol_out = lookup.symbol;
     address = lookup.bias + (uintptr_t)lookup.symbol->st_value;
-    if (ELF64_ST_TYPE(lookup.symbol->st_info) == STT_GNU_IFUNC) {
+    if (ELFW(ST_TYPE)(lookup.symbol->st_info) == STT_GNU_IFUNC) {
 #if defined(__aarch64__)
         /* The argument block is announced by bit 62 of the first argument.
          * Look getauxval up too: the helper must not import it. */
@@ -1286,7 +1286,7 @@ static void initialize_native_error_layout(void)
 
     if (!forward ||
         trace_find_symbol("dlerror", 1, &symbol) != (void *)address ||
-        ELF64_ST_TYPE(symbol->st_info) != STT_FUNC ||
+        ELFW(ST_TYPE)(symbol->st_info) != STT_FUNC ||
         symbol->st_size == 0 || symbol->st_size > sizeof(code))
         return;
     size = (size_t)symbol->st_size;

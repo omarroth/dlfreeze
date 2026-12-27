@@ -19,7 +19,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <dirent.h>
-#include <elf.h>
+#include "elf_class.h"
 #include <link.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -97,11 +97,9 @@ static char *ldr_strrchr(const char *, int);
 
 #define LDR_PRELINK_FIXUP_JMPREL 0x80000000u
 
-/* Fallback for musl libc which lacks Elf64_Relr */
+/* Fallback for musl libc which lacks ElfW(Relr) */
 #ifndef ELF_RELR_DEFINED
-#ifdef __LP64__
-typedef Elf64_Xword Elf64_Relr;
-#endif
+typedef ElfW(Addr) ElfW(Relr);
 #endif
 
 /* Fallback for pre-4.17 kernel headers */
@@ -1558,9 +1556,11 @@ struct target_musl_pthread_attr {
 
 _Static_assert(sizeof(uintptr_t) == 8,
                "target musl pthread_attr_t requires ELF64");
-_Static_assert(sizeof(struct target_musl_pthread_attr) == 56,
+_Static_assert(sizeof(struct target_musl_pthread_attr) ==
+                   7 * sizeof(uintptr_t),
                "target musl pthread_attr_t size ABI");
-_Static_assert(_Alignof(struct target_musl_pthread_attr) == 8,
+_Static_assert(_Alignof(struct target_musl_pthread_attr) ==
+                   _Alignof(uintptr_t),
                "target musl pthread_attr_t alignment ABI");
 
 typedef int (*musl_pthread_getattr_default_np_fn)(
@@ -4532,11 +4532,11 @@ static void *glibc_split_dl_open(const char *name, int mode,
                                  char **argv, char **env);
 static void glibc_split_dl_close(void *map);
 static void *glibc_split_lookup_symbol(
-    const char *name, void *map, const Elf64_Sym **reference,
+    const char *name, void *map, const ElfW(Sym) **reference,
     void **scope, const void *version, int type_class, int flags,
     void *skip_map);
 static void *glibc_vdso_lookup_symbol(
-    const char *name, void *map, const Elf64_Sym **reference,
+    const char *name, void *map, const ElfW(Sym) **reference,
     void **scope, const void *version, int type_class, int flags,
     void *skip_map);
 
@@ -4664,7 +4664,7 @@ static uint64_t x86_xgetbv0(void)
 
 static int x86_cet_elf_property_profile(
     const unsigned char *elf, size_t elf_size,
-    const Elf64_Ehdr *ehdr,
+    const ElfW(Ehdr) *ehdr,
     struct dlfrz_gnu_property_profile *profile_out)
 {
     struct dlfrz_gnu_property_profile profile = {0};
@@ -4673,14 +4673,14 @@ static int x86_cet_elf_property_profile(
 
     if (!elf || !ehdr || !profile_out || ehdr->e_phnum == 0 ||
         ehdr->e_phnum == PN_XNUM ||
-        ehdr->e_phentsize != sizeof(Elf64_Phdr) ||
+        ehdr->e_phentsize != sizeof(ElfW(Phdr)) ||
         ehdr->e_phoff > elf_size ||
         (size_t)ehdr->e_phnum >
-            (elf_size - (size_t)ehdr->e_phoff) / sizeof(Elf64_Phdr))
+            (elf_size - (size_t)ehdr->e_phoff) / sizeof(ElfW(Phdr)))
         return 0;
-    phdr_size = (size_t)ehdr->e_phnum * sizeof(Elf64_Phdr);
+    phdr_size = (size_t)ehdr->e_phnum * sizeof(ElfW(Phdr));
     for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
 
         if (!dlfrz_glibc_read_phdr(elf, elf_size, ehdr, i, &phdr))
             return 0;
@@ -4901,7 +4901,7 @@ static int x86_cet_fallthrough_feature_store(
 }
 
 static size_t x86_cet_active_consumer_scan(
-    const unsigned char *elf, size_t elf_size, const Elf64_Ehdr *ehdr,
+    const unsigned char *elf, size_t elf_size, const ElfW(Ehdr) *ehdr,
     uint64_t active_ecx_vaddr, uint64_t feature_vaddr,
     uint64_t center, uint64_t radius,
     size_t *first_file_offset)
@@ -4911,7 +4911,7 @@ static size_t x86_cet_active_consumer_scan(
     if (first_file_offset)
         *first_file_offset = 0;
     for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
         uint64_t begin;
         uint64_t end;
 
@@ -4986,7 +4986,7 @@ static int x86_cet_target_contract_valid(
     };
     struct x86_cet_target_contract contract;
     struct dlfrz_gnu_property_profile property;
-    Elf64_Ehdr ehdr;
+    ElfW(Ehdr) ehdr;
     const unsigned char *start;
     uint64_t active_ecx_offset;
     uint64_t active_ecx_vaddr;
@@ -4999,7 +4999,7 @@ static int x86_cet_target_contract_valid(
         return 0;
     memcpy(&ehdr, elf, sizeof(ehdr));
     if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_CLASS] != DLFRZ_ELF_CLASS ||
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr.e_machine != EM_X86_64 ||
         !dlfrz_glibc_x86_cpu_object_profile_complete(
@@ -5669,7 +5669,7 @@ static int glibc_split_tls_geometry_valid(
     const struct dlfrz_glibc_rtld_identity *identity,
     const struct glibc_ver_offsets *offsets)
 {
-    Elf64_Sym function;
+    ElfW(Sym) function;
     const unsigned char *code;
     uint64_t size_vaddr;
     uint64_t align_vaddr;
@@ -5799,7 +5799,7 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
         return NULL;
     elf = mem + (entries[idx].data_offset - mem_foff);
     elf_size = (size_t)entries[idx].data_size;
-    if (elf_size < sizeof(Elf64_Ehdr))
+    if (elf_size < sizeof(ElfW(Ehdr)))
         return NULL;
     if (!dlfrz_glibc_elf_release_profile(
             elf, elf_size, &release_minor, &development_release)) {
@@ -6178,17 +6178,17 @@ detect_musl_layout_from_interp(const uint8_t *mem, uint64_t mem_foff,
 {
     for (uint32_t i = 0; i < num_entries; i++) {
         const uint8_t *elf;
-        const Elf64_Ehdr *ehdr;
+        const ElfW(Ehdr) *ehdr;
 
         if (!(metas[i].flags & LDR_FLAG_INTERP))
             continue;
         if (entries[i].data_offset < mem_foff ||
-            entries[i].data_size < sizeof(Elf64_Ehdr))
+            entries[i].data_size < sizeof(ElfW(Ehdr)))
             return NULL;
         elf = mem + (entries[i].data_offset - mem_foff);
-        ehdr = (const Elf64_Ehdr *)elf;
+        ehdr = (const ElfW(Ehdr) *)elf;
         if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
-            ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
+            ehdr->e_ident[EI_CLASS] != DLFRZ_ELF_CLASS ||
             ehdr->e_ident[EI_DATA] != ELFDATA2LSB ||
             ehdr->e_ident[EI_VERSION] != EV_CURRENT ||
             ehdr->e_version != EV_CURRENT)
@@ -6982,7 +6982,7 @@ struct loaded_obj {
     uint16_t          elf_type;
 
     /* Dynamic symbol table */
-    const Elf64_Sym  *dynsym;
+    const ElfW(Sym)  *dynsym;
     const char       *dynstr;
     size_t            dynstr_size;
     uint32_t          dynsym_count;
@@ -7011,9 +7011,9 @@ struct loaded_obj {
     uint32_t          sysv_hash_cached_nbuckets;
     uint32_t          sysv_hash_cached_nchain;
     const uint16_t   *versym;
-    const Elf64_Verdef *verdef;
+    const ElfW(Verdef) *verdef;
     uint32_t          verdef_count;
-    const Elf64_Verneed *verneed;
+    const ElfW(Verneed) *verneed;
     uint32_t          verneed_count;
     const struct loaded_version_index *version_index;
     const struct loaded_version_name_index *version_name_index;
@@ -7026,7 +7026,7 @@ struct loaded_obj {
     uint64_t          symbol_name_work_limit;
 
     /* Bounded PT_DYNAMIC view, including its terminating DT_NULL entry. */
-    const Elf64_Dyn  *dynamic;
+    const ElfW(Dyn)  *dynamic;
     size_t            dynamic_count;
     int               dynamic_published; /* addresses made absolute */
     /* Loader-owned semantic snapshot.  PT_DYNAMIC remains exposed through
@@ -7041,10 +7041,10 @@ struct loaded_obj {
     uint64_t          admitted_dynamic_flags_1;
 
     /* Relocations */
-    const Elf64_Rela *rela;
+    const ElfW(Rela) *rela;
     size_t            rela_count;
     size_t            rela_relative_count; /* DT_RELACOUNT: # of leading RELATIVE entries */
-    const Elf64_Rela *jmprel;
+    const ElfW(Rela) *jmprel;
     size_t            jmprel_count;
     /* Native GNU lazy binding uses the object's existing PLT0 and GOT
      * protocol.  Keep the admitted DT_PLTGOT virtual address rather than a
@@ -7052,7 +7052,7 @@ struct loaded_obj {
      * ordinary/COPY relocations are complete. */
     uint64_t          pltgot_vaddr;
     struct lazy_plt_resolution *lazy_plt_resolutions;
-    const Elf64_Relr *relr;
+    const ElfW(Relr) *relr;
     size_t            relr_count;
     /* Every RELA/JMPREL record has passed the architecture, symbol-index,
      * destination, and resolver geometry checks.  Relocation authority is
@@ -7086,8 +7086,8 @@ struct loaded_obj {
      * public_phdr preserves native ABI identity by naming the mapped in-image
      * table when one exists, otherwise the same admitted snapshot published
      * by AT_PHDR/dlinfo/dl_iterate_phdr. */
-    const Elf64_Phdr *phdr;
-    const Elf64_Phdr *public_phdr;
+    const ElfW(Phdr) *phdr;
+    const ElfW(Phdr) *public_phdr;
     uint16_t          phdr_num;
     /* Most ELF objects have exactly one writable PT_LOAD.  Cache its
      * immutable PHDR index so the relocation hot path does not rescan every
@@ -7201,7 +7201,7 @@ static const struct loaded_obj *g_target_musl_libc_obj;
 static const struct loaded_obj *g_target_glibc_libc_obj;
 static void dl_release_runtime_mapping(struct loaded_obj *obj);
 
-static const Elf64_Phdr *loaded_obj_public_phdr(
+static const ElfW(Phdr) *loaded_obj_public_phdr(
     const struct loaded_obj *obj)
 {
     return obj ? obj->public_phdr : NULL;
@@ -7213,11 +7213,11 @@ enum unique_default_symbol_status {
     UNIQUE_DEFAULT_SYMBOL_FOUND = 1
 };
 
-static const Elf64_Sym *lookup_linear(const struct loaded_obj *obj,
+static const ElfW(Sym) *lookup_linear(const struct loaded_obj *obj,
                                       const char *name);
 static int unique_default_exported_symbol(
     const struct loaded_obj *obj, const char *name,
-    const Elf64_Sym **symbol_out);
+    const ElfW(Sym) **symbol_out);
 static int __attribute__((unused)) lookup_exact_elf_object_addr(
     const struct loaded_obj *obj, const char *name,
     size_t expected_size, uintptr_t *address_out);
@@ -7232,7 +7232,7 @@ static int dl_loaded_dependency_matches_query(
 static const struct loaded_version_entry *loaded_version_index_entry(
     const struct loaded_obj *obj, uint16_t version_index);
 static int loaded_symbol_table_index(const struct loaded_obj *obj,
-                                     const Elf64_Sym *sym,
+                                     const ElfW(Sym) *sym,
                                      uint32_t *index_out);
 
 static int loaded_obj_contains(const struct loaded_obj *obj,
@@ -7242,7 +7242,7 @@ static int loaded_obj_contains(const struct loaded_obj *obj,
         return 0;
 
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        const Elf64_Phdr *ph = &obj->phdr[i];
+        const ElfW(Phdr) *ph = &obj->phdr[i];
         uintptr_t start;
         size_t offset;
 
@@ -7279,7 +7279,7 @@ static int loaded_obj_mapping_is_contiguous(const struct loaded_obj *obj)
         uint64_t covered_end = cursor;
 
         for (uint16_t i = 0; i < obj->phdr_num; i++) {
-            const Elf64_Phdr *ph = &obj->phdr[i];
+            const ElfW(Phdr) *ph = &obj->phdr[i];
             uint64_t raw_start;
             uint64_t raw_end;
             uint64_t load_start;
@@ -7333,7 +7333,7 @@ static int loaded_obj_find_object_range(const struct loaded_obj *obj,
         return 0;
     if (!g_is_musl_runtime && !obj->map_contiguous) {
         for (uint16_t i = 0; i < obj->phdr_num; i++) {
-            const Elf64_Phdr *ph = &obj->phdr[i];
+            const ElfW(Phdr) *ph = &obj->phdr[i];
             uintptr_t start;
             size_t offset;
 
@@ -7367,7 +7367,7 @@ static int loaded_obj_file_contains(const struct loaded_obj *obj,
         return 0;
 
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        const Elf64_Phdr *ph = &obj->phdr[i];
+        const ElfW(Phdr) *ph = &obj->phdr[i];
         uintptr_t start;
         size_t offset;
 
@@ -7405,7 +7405,7 @@ static int loaded_obj_vaddr_pointer(const struct loaded_obj *obj,
     addr = (uintptr_t)obj->base + (uintptr_t)vaddr;
 
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        const Elf64_Phdr *ph = &obj->phdr[i];
+        const ElfW(Phdr) *ph = &obj->phdr[i];
         uintptr_t start;
         size_t offset;
 
@@ -7451,7 +7451,7 @@ static int loaded_obj_relocation_destination_pointer(
     void **pointer_out)
 {
     uint16_t index;
-    const Elf64_Phdr *ph;
+    const ElfW(Phdr) *ph;
     uint64_t within;
 
     if (!obj || obj->unique_writable_load_index_plus_one == 0)
@@ -7494,7 +7494,7 @@ static int loaded_obj_range_declared_readonly(
         return 0;
     end = start + size;
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        const Elf64_Phdr *ph = &obj->phdr[i];
+        const ElfW(Phdr) *ph = &obj->phdr[i];
         uintptr_t segment_start;
         uintptr_t segment_end;
 
@@ -7519,7 +7519,7 @@ static int loaded_obj_range_declared_readonly(
  * .data.  Keeping this calculation shared prevents loader-owned late-write
  * validation from disagreeing with the eventual mprotect range. */
 static int loaded_obj_relro_page_range(const struct loaded_obj *obj,
-                                       const Elf64_Phdr *relro,
+                                       const ElfW(Phdr) *relro,
                                        uint64_t *start_out,
                                        uint64_t *end_out)
 {
@@ -7557,7 +7557,7 @@ static int loaded_obj_writable_pointer(const struct loaded_obj *obj,
         return 0;
     end = start + size;
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        const Elf64_Phdr *ph = &obj->phdr[i];
+        const ElfW(Phdr) *ph = &obj->phdr[i];
         uint64_t relro_start;
         uint64_t relro_end;
 
@@ -7603,7 +7603,7 @@ static int loaded_obj_relocation_file_destination_pointer(
     void **pointer_out)
 {
     uint16_t index;
-    const Elf64_Phdr *ph;
+    const ElfW(Phdr) *ph;
     uint64_t within;
     uintptr_t address;
 
@@ -7639,7 +7639,7 @@ static int loaded_obj_original_vaddr_pointer(
     if (!obj || !obj->elf || size == 0)
         return 0;
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        const Elf64_Phdr *ph = &obj->phdr[i];
+        const ElfW(Phdr) *ph = &obj->phdr[i];
         uint64_t within;
         uint64_t file_offset;
         const uint8_t *candidate;
@@ -7783,9 +7783,9 @@ static size_t g_loaded_rela_reads;
 
 static int loaded_rela_read(const struct loaded_obj *obj,
                             enum loaded_rela_table table,
-                            size_t index, Elf64_Rela *relocation_out)
+                            size_t index, ElfW(Rela) *relocation_out)
 {
-    const Elf64_Rela *relocations;
+    const ElfW(Rela) *relocations;
     size_t count;
 
     if (!obj || !relocation_out)
@@ -7811,7 +7811,7 @@ static int loaded_rela_read(const struct loaded_obj *obj,
 }
 
 static int loaded_relr_read(const struct loaded_obj *obj, size_t index,
-                            Elf64_Relr *relocation_out)
+                            ElfW(Relr) *relocation_out)
 {
     if (!obj || !obj->relr || !relocation_out || index >= obj->relr_count)
         return 0;
@@ -7845,14 +7845,14 @@ static unsigned int loaded_relocation_span_root(
  * overlap-connected component containing mutable bytes is copied. */
 static int publish_loaded_relocation_authority(
     struct loaded_obj *obj,
-    const Elf64_Rela *rela, size_t rela_count,
-    const Elf64_Rela *jmprel, size_t jmprel_count,
-    const Elf64_Relr *relr, size_t relr_count)
+    const ElfW(Rela) *rela, size_t rela_count,
+    const ElfW(Rela) *jmprel, size_t jmprel_count,
+    const ElfW(Relr) *relr, size_t relr_count)
 {
     const void *sources[3] = { rela, jmprel, relr };
     const size_t counts[3] = { rela_count, jmprel_count, relr_count };
     const size_t widths[3] = {
-        sizeof(Elf64_Rela), sizeof(Elf64_Rela), sizeof(Elf64_Relr)
+        sizeof(ElfW(Rela)), sizeof(ElfW(Rela)), sizeof(ElfW(Relr))
     };
     struct loaded_relocation_span spans[3] = {{0}};
     uintptr_t component_start[3] = {0};
@@ -7936,7 +7936,7 @@ static int publish_loaded_relocation_authority(
             component_end[i] - component_start[i] > SIZE_MAX)
             return -1;
         component_size = (size_t)(component_end[i] - component_start[i]);
-        if (!property_align_up(mapping_size, _Alignof(Elf64_Rela),
+        if (!property_align_up(mapping_size, _Alignof(ElfW(Rela)),
                                &aligned) ||
             component_size > SIZE_MAX - aligned)
             return -1;
@@ -8005,9 +8005,9 @@ static int parse_loaded_gnu_properties(struct loaded_obj *obj)
     obj->x86_isa_1_needed = 0;
     if (!obj->phdr || obj->phdr_num == 0)
         return -1;
-    phdr_size = (size_t)obj->phdr_num * sizeof(Elf64_Phdr);
+    phdr_size = (size_t)obj->phdr_num * sizeof(ElfW(Phdr));
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        const Elf64_Phdr *ph = &obj->phdr[i];
+        const ElfW(Phdr) *ph = &obj->phdr[i];
         void *mapped_bytes = NULL;
         const uint8_t *bytes;
 
@@ -8027,7 +8027,7 @@ static int parse_loaded_gnu_properties(struct loaded_obj *obj)
     }
     if (!dlfrz_gnu_property_profile_matches_phdrs(
             (const uint8_t *)obj->phdr, phdr_size,
-            obj->phdr_num, sizeof(Elf64_Phdr), &profile))
+            obj->phdr_num, sizeof(ElfW(Phdr)), &profile))
         return -1;
     obj->gnu_property_feature_1_seen = profile.feature_1_seen;
     obj->gnu_property_needed_1 = profile.needed_1;
@@ -8254,7 +8254,7 @@ static int startup_musl_stack_size(const struct loaded_obj *objs, int nobj,
     for (int i = 0; i < nobj; i++) {
         const struct loaded_obj *obj = &objs[i];
         struct dlfrz_gnu_property_profile profile = {0};
-        const Elf64_Phdr *stack = NULL;
+        const ElfW(Phdr) *stack = NULL;
         size_t phdr_size;
 
         if (!obj->visible ||
@@ -8262,12 +8262,12 @@ static int startup_musl_stack_size(const struct loaded_obj *objs, int nobj,
             continue;
         if (!obj->phdr || obj->phdr_num == 0)
             return 0;
-        phdr_size = (size_t)obj->phdr_num * sizeof(Elf64_Phdr);
+        phdr_size = (size_t)obj->phdr_num * sizeof(ElfW(Phdr));
         profile.stack_size = obj->gnu_property_stack_size;
         profile.stack_size_seen = obj->gnu_property_stack_size_seen;
         if (!dlfrz_gnu_property_profile_matches_phdrs(
                 (const uint8_t *)obj->phdr, phdr_size,
-                obj->phdr_num, sizeof(Elf64_Phdr), &profile))
+                obj->phdr_num, sizeof(ElfW(Phdr)), &profile))
             return 0;
         for (uint16_t j = 0; j < obj->phdr_num; j++) {
             if (obj->phdr[j].p_type != PT_GNU_STACK)
@@ -8329,7 +8329,7 @@ static int discover_unwind_segments(struct loaded_obj *obj)
     obj->eh_frame_hdr = NULL;
     obj->sframe = NULL;
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        const Elf64_Phdr *ph = &obj->phdr[i];
+        const ElfW(Phdr) *ph = &obj->phdr[i];
         void *pointer;
 
         if (ph->p_type != PT_GNU_EH_FRAME &&
@@ -8382,7 +8382,7 @@ static int loaded_obj_signed_offset_pointer(const struct loaded_obj *obj,
 
     if (required_flags != 0) {
         for (uint16_t i = 0; i < obj->phdr_num; i++) {
-            const Elf64_Phdr *ph = &obj->phdr[i];
+            const ElfW(Phdr) *ph = &obj->phdr[i];
             uintptr_t start;
             size_t within;
 
@@ -8562,14 +8562,14 @@ static const struct loaded_obj *find_musl_libc(struct loaded_obj *objs, int nobj
 static uint64_t musl_defined_function_addr(const struct loaded_obj *obj,
                                            const char *name)
 {
-    const Elf64_Sym *sym = NULL;
+    const ElfW(Sym) *sym = NULL;
     void *address;
     void *file_address;
     size_t length;
 
     if (unique_default_exported_symbol(obj, name, &sym) !=
             UNIQUE_DEFAULT_SYMBOL_FOUND ||
-        ELF64_ST_TYPE(sym->st_info) != STT_FUNC ||
+        ELFW(ST_TYPE)(sym->st_info) != STT_FUNC ||
         sym->st_shndx == SHN_UNDEF || sym->st_shndx >= SHN_LORESERVE ||
         sym->st_size == 0 || sym->st_size > SIZE_MAX)
         return 0;
@@ -8620,7 +8620,7 @@ static int musl_defined_function_view(const struct loaded_obj *obj,
                                       size_t maximum, const uint8_t **code_out,
                                       size_t *length_out)
 {
-    const Elf64_Sym *sym = NULL;
+    const ElfW(Sym) *sym = NULL;
     void *address;
     void *file_address;
     size_t full_length;
@@ -8628,7 +8628,7 @@ static int musl_defined_function_view(const struct loaded_obj *obj,
 
     if (unique_default_exported_symbol(obj, name, &sym) !=
             UNIQUE_DEFAULT_SYMBOL_FOUND ||
-        ELF64_ST_TYPE(sym->st_info) != STT_FUNC ||
+        ELFW(ST_TYPE)(sym->st_info) != STT_FUNC ||
         sym->st_shndx == SHN_UNDEF || sym->st_shndx >= SHN_LORESERVE ||
         sym->st_size < minimum || sym->st_size > SIZE_MAX)
         return 0;
@@ -8661,7 +8661,7 @@ static int musl_target_executable_address(const struct loaded_obj *obj,
  * exact target dynsym entry and its unique GLOB_DAT relocation. */
 static int musl_got_slot_relocates_to_symbol(
     const struct loaded_obj *obj, uintptr_t slot,
-    const Elf64_Sym *symbol)
+    const ElfW(Sym) *symbol)
 {
     uintptr_t symbol_address;
     uintptr_t table_address;
@@ -8674,13 +8674,13 @@ static int musl_got_slot_relocates_to_symbol(
         return 0;
     symbol_address = (uintptr_t)symbol;
     table_address = (uintptr_t)obj->dynsym;
-    table_bytes = (size_t)obj->dynsym_count * sizeof(Elf64_Sym);
+    table_bytes = (size_t)obj->dynsym_count * sizeof(ElfW(Sym));
     if (symbol_address < table_address ||
         symbol_address - table_address >= table_bytes ||
-        (symbol_address - table_address) % sizeof(Elf64_Sym) != 0)
+        (symbol_address - table_address) % sizeof(ElfW(Sym)) != 0)
         return 0;
     symbol_index =
-        (uint64_t)((symbol_address - table_address) / sizeof(Elf64_Sym));
+        (uint64_t)((symbol_address - table_address) / sizeof(ElfW(Sym)));
     offset = (uint64_t)(slot - obj->base);
 
     for (enum loaded_rela_table table = LOADED_RELA_DYNAMIC;
@@ -8688,15 +8688,15 @@ static int musl_got_slot_relocates_to_symbol(
         size_t count = loaded_rela_table_count(obj, table);
 
         for (size_t i = 0; i < count; i++) {
-            Elf64_Rela relocation;
-            const Elf64_Rela *rel = &relocation;
+            ElfW(Rela) relocation;
+            const ElfW(Rela) *rel = &relocation;
 
             if (!loaded_rela_read(obj, table, i, &relocation))
                 return 0;
             if (rel->r_offset != offset)
                 continue;
-            if (ELF64_R_TYPE(rel->r_info) != ARCH_RELOC_GLOB_DAT ||
-                ELF64_R_SYM(rel->r_info) != symbol_index ||
+            if (ELFW(R_TYPE)(rel->r_info) != ARCH_RELOC_GLOB_DAT ||
+                ELFW(R_SYM)(rel->r_info) != symbol_index ||
                 rel->r_addend != 0)
                 return 0;
             matches++;
@@ -9319,14 +9319,14 @@ static int decode_x86_64_musl_init_ssp_canary(
     const struct loaded_obj *obj, uintptr_t address, size_t *offset_out)
 {
     const uint8_t *code = (const uint8_t *)address;
-    const Elf64_Sym *guard = lookup_linear(obj, "__stack_chk_guard");
+    const ElfW(Sym) *guard = lookup_linear(obj, "__stack_chk_guard");
     void *guard_address;
     struct x86_64_musl_guard_load guard_loads[32];
     size_t guard_load_count = 0;
     size_t matched_offset = 0;
     int have_match = 0;
 
-    if (!guard || ELF64_ST_TYPE(guard->st_info) != STT_OBJECT ||
+    if (!guard || ELFW(ST_TYPE)(guard->st_info) != STT_OBJECT ||
         guard->st_size != sizeof(uintptr_t) ||
         guard->st_shndx == SHN_UNDEF || guard->st_shndx >= SHN_LORESERVE ||
         !loaded_obj_vaddr_pointer(obj, guard->st_value,
@@ -9699,7 +9699,7 @@ static int aarch64_musl_guard_copy_chain(
  * for exactly one structural match. */
 static int aarch64_musl_branched_guard_initialization(
     const struct loaded_obj *obj, const uint8_t *code, size_t len,
-    const Elf64_Sym *guard, size_t self_delta, size_t *offset_out)
+    const ElfW(Sym) *guard, size_t self_delta, size_t *offset_out)
 {
     size_t matched_offset = 0;
     unsigned int matches = 0;
@@ -9957,14 +9957,14 @@ static int decode_aarch64_musl_init_ssp_canary(
     size_t *offset_out)
 {
     const uint8_t *code = (const uint8_t *)address;
-    const Elf64_Sym *guard = lookup_linear(obj, "__stack_chk_guard");
+    const ElfW(Sym) *guard = lookup_linear(obj, "__stack_chk_guard");
     void *guard_address;
     struct aarch64_musl_guard_load guard_loads[32];
     size_t guard_load_count = 0;
     size_t matched_offset = 0;
     int have_match = 0;
 
-    if (!guard || ELF64_ST_TYPE(guard->st_info) != STT_OBJECT ||
+    if (!guard || ELFW(ST_TYPE)(guard->st_info) != STT_OBJECT ||
         guard->st_size != sizeof(uintptr_t) ||
         guard->st_shndx == SHN_UNDEF || guard->st_shndx >= SHN_LORESERVE ||
         !loaded_obj_vaddr_pointer(obj, guard->st_value,
@@ -14107,7 +14107,7 @@ static int validate_musl_layout_from_target(const struct loaded_obj *libc_obj)
     }
     {
         void *checked;
-        uintptr_t contract_end = 0;
+        uint64_t contract_end = 0;
 
         if (!g_musl_libc_addr ||
             !u64_add_checked(g_musl_libc_addr,
@@ -14923,7 +14923,7 @@ static int static_tls_block_address(uintptr_t tp,
 }
 
 static int discover_tls_template(struct loaded_obj *obj,
-                                 const Elf64_Phdr *phdrs,
+                                 const ElfW(Phdr) *phdrs,
                                  int phnum)
 {
     int found = 0;
@@ -16118,7 +16118,7 @@ static int glro_dl_readonly_area(const void *ptr, size_t size)
         if (!dl_callback_object_admitted(i) || !obj->phdr)
             continue;
         for (uint16_t p = 0; p < obj->phdr_num; p++) {
-            const Elf64_Phdr *ph = &obj->phdr[p];
+            const ElfW(Phdr) *ph = &obj->phdr[p];
             uintptr_t start;
 
             if (ph->p_type != PT_LOAD || ph->p_memsz == 0 ||
@@ -22742,7 +22742,7 @@ static void cache_validated_sysv_hash_view(
     obj->sysv_hash_view_cached = 1;
 }
 
-static __attribute__((always_inline)) inline const Elf64_Sym *
+static __attribute__((always_inline)) inline const ElfW(Sym) *
 loaded_dynsym(const struct loaded_obj *obj, uint32_t index)
 {
     uintptr_t addr;
@@ -22756,13 +22756,13 @@ loaded_dynsym(const struct loaded_obj *obj, uint32_t index)
         obj->dynsym_admitted_count != 0)
         return &obj->dynsym[index];
     if (index >
-        (UINTPTR_MAX - (uintptr_t)obj->dynsym) / sizeof(Elf64_Sym))
+        (UINTPTR_MAX - (uintptr_t)obj->dynsym) / sizeof(ElfW(Sym)))
         return NULL;
-    addr = (uintptr_t)obj->dynsym + (size_t)index * sizeof(Elf64_Sym);
-    if (!address_has_alignment(addr, _Alignof(Elf64_Sym)) ||
-        !mapped_array_contains(obj, addr, 1, sizeof(Elf64_Sym)))
+    addr = (uintptr_t)obj->dynsym + (size_t)index * sizeof(ElfW(Sym));
+    if (!address_has_alignment(addr, _Alignof(ElfW(Sym))) ||
+        !mapped_array_contains(obj, addr, 1, sizeof(ElfW(Sym))))
         return NULL;
-    return (const Elf64_Sym *)addr;
+    return (const ElfW(Sym) *)addr;
 }
 
 static __attribute__((always_inline)) inline int
@@ -22821,7 +22821,7 @@ static const char *loaded_dynstr_value(const struct loaded_obj *obj,
 }
 
 static const char *loaded_symbol_name(const struct loaded_obj *obj,
-                                      const Elf64_Sym *sym)
+                                      const ElfW(Sym) *sym)
 {
     return loaded_dynstr_value(obj, sym->st_name);
 }
@@ -23156,7 +23156,7 @@ static int build_loaded_symbol_name_keys_direct(
         return 0;
     work_budget = obj->dynstr_size * 2;
     for (uint32_t i = 0; i < obj->dynsym_count; i++) {
-        const Elf64_Sym *symbol = &obj->dynsym[i];
+        const ElfW(Sym) *symbol = &obj->dynsym[i];
         int status;
 
         if (symbol->st_name >= obj->dynstr_size ||
@@ -23289,7 +23289,7 @@ static int build_loaded_symbol_name_keys(struct loaded_obj *obj)
     if (__builtin_mul_overflow((size_t)obj->dynsym_count, sizeof(*keys),
                                &keys_size) ||
         __builtin_mul_overflow((size_t)obj->dynsym_count,
-                               sizeof(Elf64_Sym), &dynsym_size) ||
+                               sizeof(ElfW(Sym)), &dynsym_size) ||
         (obj->versym &&
          __builtin_mul_overflow((size_t)obj->dynsym_count,
                                 sizeof(uint16_t), &versym_size)))
@@ -23417,7 +23417,7 @@ static int build_loaded_symbol_name_keys(struct loaded_obj *obj)
         goto out;
 
     for (uint32_t i = 0; i < obj->dynsym_count; i++) {
-        const Elf64_Sym *symbol = &obj->dynsym[i];
+        const ElfW(Sym) *symbol = &obj->dynsym[i];
 
 #ifdef DLFREEZE_SYMBOL_LOOKUP_COMPLEXITY_GATE
         if (obj->versym)
@@ -23651,7 +23651,7 @@ static int admit_loaded_symbol_names(struct loaded_obj *obj)
         (obj->versym &&
          obj->versym_admitted_count != obj->dynsym_count) ||
         __builtin_mul_overflow((size_t)obj->dynsym_count,
-                               sizeof(Elf64_Sym), &dynsym_size) ||
+                               sizeof(ElfW(Sym)), &dynsym_size) ||
         __builtin_mul_overflow((size_t)obj->dynsym_count,
                                sizeof(uint16_t), &versym_size) ||
         __builtin_mul_overflow((size_t)obj->dynsym_count,
@@ -23947,7 +23947,7 @@ static int symbol_lookup_query_init_dynsym(
 {
     const struct loaded_symbol_name_key *key = NULL;
     struct loaded_symbol_name_key scratch;
-    const Elf64_Sym *symbol;
+    const ElfW(Sym) *symbol;
     const char *name;
 
     (void)objects;
@@ -24014,7 +24014,7 @@ static int loaded_object_name_eq_query(
 }
 
 static int loaded_symbol_name_eq_query(
-    const struct loaded_obj *obj, const Elf64_Sym *sym,
+    const struct loaded_obj *obj, const ElfW(Sym) *sym,
     const struct symbol_lookup_query *query)
 {
     const char *value = loaded_symbol_name(obj, sym);
@@ -24402,7 +24402,7 @@ static int gnu_loaded_name_registry_matches_query(
 }
 
 static int loaded_symbol_table_index(const struct loaded_obj *obj,
-                                     const Elf64_Sym *sym,
+                                     const ElfW(Sym) *sym,
                                      uint32_t *index_out)
 {
     uintptr_t address;
@@ -24417,10 +24417,10 @@ static int loaded_symbol_table_index(const struct loaded_obj *obj,
     if (address < start)
         return 0;
     delta = address - start;
-    if (delta % sizeof(Elf64_Sym) != 0 ||
-        delta / sizeof(Elf64_Sym) > UINT32_MAX)
+    if (delta % sizeof(ElfW(Sym)) != 0 ||
+        delta / sizeof(ElfW(Sym)) > UINT32_MAX)
         return 0;
-    index = (uint32_t)(delta / sizeof(Elf64_Sym));
+    index = (uint32_t)(delta / sizeof(ElfW(Sym)));
     if (loaded_dynsym(obj, index) != sym)
         return 0;
     *index_out = index;
@@ -24437,12 +24437,12 @@ static int loaded_symbol_table_index(const struct loaded_obj *obj,
 static int gnu_unique_canonicalize(
     struct loaded_obj *objs, int nobj,
     const struct symbol_lookup_query *query,
-    struct loaded_obj *candidate_owner, const Elf64_Sym *candidate,
-    struct loaded_obj *copy_owner, const Elf64_Sym *copy_definition,
-    struct loaded_obj **owner_out, const Elf64_Sym **symbol_out)
+    struct loaded_obj *candidate_owner, const ElfW(Sym) *candidate,
+    struct loaded_obj *copy_owner, const ElfW(Sym) *copy_definition,
+    struct loaded_obj **owner_out, const ElfW(Sym) **symbol_out)
 {
     struct loaded_obj *registered_owner;
-    const Elf64_Sym *registered_symbol;
+    const ElfW(Sym) *registered_symbol;
     uint32_t candidate_owner_index;
     uint32_t candidate_symbol_index;
     uint64_t query_keyed_hash;
@@ -24461,7 +24461,7 @@ static int gnu_unique_canonicalize(
      * Unit/bootstrap callers with a private object array likewise have no
      * process namespace to publish into. */
     if (g_is_musl_runtime || objs != g_all_objs ||
-        ELF64_ST_BIND(candidate->st_info) != STB_GNU_UNIQUE)
+        ELFW(ST_BIND)(candidate->st_info) != STB_GNU_UNIQUE)
         return 0;
     if (nobj <= 0 || nobj > MAX_TOTAL_OBJS ||
         !symbol_lookup_query_keyed_hash(query, &query_keyed_hash) ||
@@ -24469,8 +24469,8 @@ static int gnu_unique_canonicalize(
         !loaded_symbol_table_index(candidate_owner, candidate,
                                    &candidate_symbol_index) ||
         candidate->st_shndx == SHN_UNDEF ||
-        (ELF64_ST_VISIBILITY(candidate->st_other) != STV_DEFAULT &&
-         ELF64_ST_VISIBILITY(candidate->st_other) != STV_PROTECTED) ||
+        (ELFW(ST_VISIBILITY)(candidate->st_other) != STV_DEFAULT &&
+         ELFW(ST_VISIBILITY)(candidate->st_other) != STV_PROTECTED) ||
         !loaded_symbol_name_eq_query(candidate_owner, candidate, query))
         return -1;
     candidate_owner_index = (uint32_t)owner_index;
@@ -24502,10 +24502,10 @@ static int gnu_unique_canonicalize(
             !symbol_lookup_query_keyed_hash(
                 &registered_query, &registered_keyed_hash))
             return -1;
-        registered_binding = ELF64_ST_BIND(registered_symbol->st_info);
-        registered_type = ELF64_ST_TYPE(registered_symbol->st_info);
+        registered_binding = ELFW(ST_BIND)(registered_symbol->st_info);
+        registered_type = ELFW(ST_TYPE)(registered_symbol->st_info);
         registered_visibility =
-            ELF64_ST_VISIBILITY(registered_symbol->st_other);
+            ELFW(ST_VISIBILITY)(registered_symbol->st_other);
         if (registered_keyed_hash != entry->keyed_hash ||
             registered_query.key.length != entry->name_length ||
             registered_binding != entry->binding ||
@@ -24527,7 +24527,7 @@ static int gnu_unique_canonicalize(
              * scope/version selection, but incompatible storage contracts
              * can never share one canonical definition. */
             if (registered_type !=
-                ELF64_ST_TYPE(candidate->st_info))
+                ELFW(ST_TYPE)(candidate->st_info))
                 return -1;
             if (!is_copy) {
                 *owner_out = registered_owner;
@@ -24557,11 +24557,11 @@ static int gnu_unique_canonicalize(
                                        &copy_symbol_index) ||
             copy_definition->st_shndx == SHN_UNDEF ||
             !(copy_owner->flags & LDR_FLAG_MAIN_EXE) ||
-            ELF64_ST_BIND(copy_definition->st_info) != STB_GLOBAL ||
-            ELF64_ST_TYPE(copy_definition->st_info) !=
-                ELF64_ST_TYPE(candidate->st_info) ||
-            (ELF64_ST_VISIBILITY(copy_definition->st_other) != STV_DEFAULT &&
-             ELF64_ST_VISIBILITY(copy_definition->st_other) !=
+            ELFW(ST_BIND)(copy_definition->st_info) != STB_GLOBAL ||
+            ELFW(ST_TYPE)(copy_definition->st_info) !=
+                ELFW(ST_TYPE)(candidate->st_info) ||
+            (ELFW(ST_VISIBILITY)(copy_definition->st_other) != STV_DEFAULT &&
+             ELFW(ST_VISIBILITY)(copy_definition->st_other) !=
                  STV_PROTECTED) ||
             !loaded_symbol_name_eq_query(
                 copy_owner, copy_definition, query))
@@ -24585,50 +24585,50 @@ static int gnu_unique_canonicalize(
         entry->kind = is_copy ? GNU_UNIQUE_REGISTRY_COPY
                               : GNU_UNIQUE_REGISTRY_NORMAL;
         entry->binding = is_copy
-            ? ELF64_ST_BIND(copy_definition->st_info)
-            : ELF64_ST_BIND(candidate->st_info);
+            ? ELFW(ST_BIND)(copy_definition->st_info)
+            : ELFW(ST_BIND)(candidate->st_info);
         entry->type = is_copy
-            ? ELF64_ST_TYPE(copy_definition->st_info)
-            : ELF64_ST_TYPE(candidate->st_info);
+            ? ELFW(ST_TYPE)(copy_definition->st_info)
+            : ELFW(ST_TYPE)(candidate->st_info);
         entry->visibility = is_copy
-            ? ELF64_ST_VISIBILITY(copy_definition->st_other)
-            : ELF64_ST_VISIBILITY(candidate->st_other);
+            ? ELFW(ST_VISIBILITY)(copy_definition->st_other)
+            : ELFW(ST_VISIBILITY)(candidate->st_other);
         g_gnu_unique_count++;
         g_gnu_unique_buckets[bucket] = (uint32_t)g_gnu_unique_count;
     }
     return 1;
 }
 
-static int symbol_visible_outside_object(const Elf64_Sym *sym)
+static int symbol_visible_outside_object(const ElfW(Sym) *sym)
 {
     unsigned int visibility;
 
     if (!sym)
         return 0;
-    visibility = ELF64_ST_VISIBILITY(sym->st_other);
+    visibility = ELFW(ST_VISIBILITY)(sym->st_other);
     return visibility != STV_HIDDEN && visibility != STV_INTERNAL;
 }
 
-static int symbol_must_bind_locally(const Elf64_Sym *sym)
+static int symbol_must_bind_locally(const ElfW(Sym) *sym)
 {
     unsigned int visibility;
 
     if (!sym || sym->st_shndx == SHN_UNDEF)
         return 0;
-    visibility = ELF64_ST_VISIBILITY(sym->st_other);
-    return ELF64_ST_BIND(sym->st_info) == STB_LOCAL ||
+    visibility = ELFW(ST_VISIBILITY)(sym->st_other);
+    return ELFW(ST_BIND)(sym->st_info) == STB_LOCAL ||
            visibility == STV_HIDDEN || visibility == STV_INTERNAL ||
            visibility == STV_PROTECTED;
 }
 
-static const Elf64_Sym *lookup_gnu_hash_query(
+static const ElfW(Sym) *lookup_gnu_hash_query(
     const struct loaded_obj *obj, const struct symbol_lookup_query *query)
 {
     struct gnu_hash_view view;
     uint64_t word;
     uint64_t mask;
     uint32_t idx;
-    const Elf64_Sym *fallback = NULL;
+    const ElfW(Sym) *fallback = NULL;
 
     uint32_t gh;
 
@@ -24653,11 +24653,11 @@ static const Elf64_Sym *lookup_gnu_hash_query(
         if (!gnu_hash_chain_value(obj, &view, idx, &ch))
             return NULL;
         if ((ch | 1) == (gh | 1)) {
-            const Elf64_Sym *sym = loaded_dynsym(obj, idx);
+            const ElfW(Sym) *sym = loaded_dynsym(obj, idx);
             int hidden;
 
             if (sym && sym->st_shndx != SHN_UNDEF &&
-                ELF64_ST_BIND(sym->st_info) != STB_LOCAL &&
+                ELFW(ST_BIND)(sym->st_info) != STB_LOCAL &&
                 symbol_visible_outside_object(sym) &&
                 loaded_symbol_name_eq_query(obj, sym, query) &&
                 symbol_hidden(obj, idx, &hidden)) {
@@ -24675,12 +24675,12 @@ static const Elf64_Sym *lookup_gnu_hash_query(
     return fallback;
 }
 
-static const Elf64_Sym *lookup_sysv_hash_query(
+static const ElfW(Sym) *lookup_sysv_hash_query(
     const struct loaded_obj *obj, struct symbol_lookup_query *query)
 {
     struct sysv_hash_view view;
     uint32_t idx;
-    const Elf64_Sym *fallback = NULL;
+    const ElfW(Sym) *fallback = NULL;
 
     uint32_t hash;
 
@@ -24692,7 +24692,7 @@ static const Elf64_Sym *lookup_sysv_hash_query(
     idx = view.buckets[hash % view.nbuckets];
     for (uint32_t steps = 0; idx != STN_UNDEF && steps < view.nchain;
          steps++) {
-        const Elf64_Sym *sym;
+        const ElfW(Sym) *sym;
         int hidden;
 
         if (idx >= view.nchain || idx >= obj->dynsym_count)
@@ -24701,7 +24701,7 @@ static const Elf64_Sym *lookup_sysv_hash_query(
         if (!sym)
             return NULL;
         if (sym->st_shndx != SHN_UNDEF &&
-            ELF64_ST_BIND(sym->st_info) != STB_LOCAL &&
+            ELFW(ST_BIND)(sym->st_info) != STB_LOCAL &&
             symbol_visible_outside_object(sym) &&
             loaded_symbol_name_eq_query(obj, sym, query) &&
             symbol_hidden(obj, idx, &hidden)) {
@@ -24715,36 +24715,36 @@ static const Elf64_Sym *lookup_sysv_hash_query(
     return fallback;
 }
 
-static const Elf64_Sym *lookup_linear_query(
+static const ElfW(Sym) *lookup_linear_query(
     const struct loaded_obj *obj, const struct symbol_lookup_query *query)
 {
     if (!query || !obj->dynsym || !obj->dynstr)
         return NULL;
     for (uint32_t i = 1; i < obj->dynsym_count; i++) {
-        const Elf64_Sym *sym = loaded_dynsym(obj, i);
+        const ElfW(Sym) *sym = loaded_dynsym(obj, i);
 
         if (!sym)
             return NULL;
         if (sym->st_shndx != SHN_UNDEF &&
-            ELF64_ST_BIND(sym->st_info) != STB_LOCAL &&
+            ELFW(ST_BIND)(sym->st_info) != STB_LOCAL &&
             loaded_symbol_name_eq_query(obj, sym, query))
             return sym;
     }
     return NULL;
 }
 
-static const Elf64_Sym *lookup_linear_external_query(
+static const ElfW(Sym) *lookup_linear_external_query(
     const struct loaded_obj *obj, const struct symbol_lookup_query *query)
 {
     if (!query || !obj->dynsym || !obj->dynstr)
         return NULL;
     for (uint32_t i = 1; i < obj->dynsym_count; i++) {
-        const Elf64_Sym *sym = loaded_dynsym(obj, i);
+        const ElfW(Sym) *sym = loaded_dynsym(obj, i);
 
         if (!sym)
             return NULL;
         if (sym->st_shndx != SHN_UNDEF &&
-            ELF64_ST_BIND(sym->st_info) != STB_LOCAL &&
+            ELFW(ST_BIND)(sym->st_info) != STB_LOCAL &&
             symbol_visible_outside_object(sym) &&
             loaded_symbol_name_eq_query(obj, sym, query))
             return sym;
@@ -24752,7 +24752,7 @@ static const Elf64_Sym *lookup_linear_external_query(
     return NULL;
 }
 
-static const Elf64_Sym *lookup_object_symbol_query(
+static const ElfW(Sym) *lookup_object_symbol_query(
     const struct loaded_obj *obj, struct symbol_lookup_query *query)
 {
     if (obj->gnu_hash)
@@ -24762,7 +24762,7 @@ static const Elf64_Sym *lookup_object_symbol_query(
     return lookup_linear_external_query(obj, query);
 }
 
-static const Elf64_Sym *lookup_linear(const struct loaded_obj *obj,
+static const ElfW(Sym) *lookup_linear(const struct loaded_obj *obj,
                                       const char *name)
 {
     struct symbol_lookup_query query;
@@ -24771,7 +24771,7 @@ static const Elf64_Sym *lookup_linear(const struct loaded_obj *obj,
         ? lookup_linear_query(obj, &query) : NULL;
 }
 
-static const Elf64_Sym *lookup_object_symbol(const struct loaded_obj *obj,
+static const ElfW(Sym) *lookup_object_symbol(const struct loaded_obj *obj,
                                               const char *name,
                                               uint32_t gnu_hash)
 {
@@ -24848,9 +24848,9 @@ static int loaded_symbol_name_index_view_init(
 static int unique_default_symbol_consider(
     const struct loaded_obj *obj, uint32_t index,
     const struct symbol_lookup_query *query,
-    const Elf64_Sym **selected)
+    const ElfW(Sym) **selected)
 {
-    const Elf64_Sym *symbol = loaded_dynsym(obj, index);
+    const ElfW(Sym) *symbol = loaded_dynsym(obj, index);
     const char *symbol_name;
     int hidden;
 
@@ -24858,7 +24858,7 @@ static int unique_default_symbol_consider(
         return -1;
     if (!loaded_symbol_name_eq_query(obj, symbol, query) ||
         symbol->st_shndx == SHN_UNDEF ||
-        ELF64_ST_BIND(symbol->st_info) == STB_LOCAL ||
+        ELFW(ST_BIND)(symbol->st_info) == STB_LOCAL ||
         !symbol_visible_outside_object(symbol))
         return 0;
     if (!symbol_hidden(obj, index, &hidden))
@@ -24879,9 +24879,9 @@ static int unique_default_symbol_consider(
  * native first-definition/version rules remain unchanged. */
 static int unique_default_exported_symbol(
     const struct loaded_obj *obj, const char *name,
-    const Elf64_Sym **symbol_out)
+    const ElfW(Sym) **symbol_out)
 {
-    const Elf64_Sym *selected = NULL;
+    const ElfW(Sym) *selected = NULL;
     struct loaded_symbol_name_index_view index_view;
     struct symbol_lookup_query query;
     int index_status;
@@ -24957,10 +24957,10 @@ static int classify_dlsym_candidate(const struct loaded_obj *obj,
     return (version & UINT16_C(0x8000)) == 0 ? 2 : 0;
 }
 
-static const Elf64_Sym *lookup_dlsym_symbol_query(
+static const ElfW(Sym) *lookup_dlsym_symbol_query(
     const struct loaded_obj *obj, struct symbol_lookup_query *query)
 {
-    const Elf64_Sym *versioned = NULL;
+    const ElfW(Sym) *versioned = NULL;
     unsigned int versioned_count = 0;
     uint32_t gh;
 
@@ -24990,10 +24990,10 @@ static const Elf64_Sym *lookup_dlsym_symbol_query(
             if (!gnu_hash_chain_value(obj, &view, idx, &ch))
                 return NULL;
             if ((ch | 1) == (gh | 1)) {
-                const Elf64_Sym *sym = loaded_dynsym(obj, idx);
+                const ElfW(Sym) *sym = loaded_dynsym(obj, idx);
 
                 if (sym && sym->st_shndx != SHN_UNDEF &&
-                    ELF64_ST_BIND(sym->st_info) != STB_LOCAL &&
+                    ELFW(ST_BIND)(sym->st_info) != STB_LOCAL &&
                     symbol_visible_outside_object(sym) &&
                     loaded_symbol_name_eq_query(obj, sym, query)) {
                     int match = classify_dlsym_candidate(obj, idx);
@@ -25026,7 +25026,7 @@ static const Elf64_Sym *lookup_dlsym_symbol_query(
         idx = view.buckets[hash % view.nbuckets];
         for (uint32_t steps = 0; idx != STN_UNDEF && steps < view.nchain;
              steps++) {
-            const Elf64_Sym *sym;
+            const ElfW(Sym) *sym;
 
             if (idx >= view.nchain || idx >= obj->dynsym_count)
                 return NULL;
@@ -25034,7 +25034,7 @@ static const Elf64_Sym *lookup_dlsym_symbol_query(
             if (!sym)
                 return NULL;
             if (sym->st_shndx != SHN_UNDEF &&
-                ELF64_ST_BIND(sym->st_info) != STB_LOCAL &&
+                ELFW(ST_BIND)(sym->st_info) != STB_LOCAL &&
                 symbol_visible_outside_object(sym) &&
                 loaded_symbol_name_eq_query(obj, sym, query)) {
                 int match = classify_dlsym_candidate(obj, idx);
@@ -25054,12 +25054,12 @@ static const Elf64_Sym *lookup_dlsym_symbol_query(
     }
 
     for (uint32_t i = 1; i < obj->dynsym_count; i++) {
-        const Elf64_Sym *sym = loaded_dynsym(obj, i);
+        const ElfW(Sym) *sym = loaded_dynsym(obj, i);
 
         if (!sym)
             return NULL;
         if (sym->st_shndx != SHN_UNDEF &&
-            ELF64_ST_BIND(sym->st_info) != STB_LOCAL &&
+            ELFW(ST_BIND)(sym->st_info) != STB_LOCAL &&
             symbol_visible_outside_object(sym) &&
             loaded_symbol_name_eq_query(obj, sym, query)) {
             int match = classify_dlsym_candidate(obj, i);
@@ -25143,7 +25143,7 @@ static void *vfs_libc_function_resolve(
     const struct loaded_obj *libc_obj, const char *name, const char *alias,
     enum libc_function_resolution *resolution_out)
 {
-    const Elf64_Sym *sym = NULL;
+    const ElfW(Sym) *sym = NULL;
     void *address = NULL;
     void *file_address = NULL;
     size_t size;
@@ -25171,7 +25171,7 @@ static void *vfs_libc_function_resolve(
         return NULL;
     if (symbol_status != UNIQUE_DEFAULT_SYMBOL_FOUND || !sym ||
         sym->st_shndx == SHN_UNDEF || sym->st_shndx >= SHN_LORESERVE ||
-        ELF64_ST_TYPE(sym->st_info) != STT_FUNC ||
+        ELFW(ST_TYPE)(sym->st_info) != STT_FUNC ||
         sym->st_size == 0 || sym->st_size > SIZE_MAX) {
         if (resolution_out)
             *resolution_out = LIBC_FUNCTION_WRONG_TYPE_OR_VERSION;
@@ -25222,7 +25222,7 @@ static int vfs_patch_libc_open_gateway(const struct loaded_obj *libc_obj,
                                        size_t *patched_count,
                                        size_t patched_capacity)
 {
-    const Elf64_Sym *symbol = NULL;
+    const ElfW(Sym) *symbol = NULL;
     void *address = NULL;
     void *file_address = NULL;
     uintptr_t page_start;
@@ -25241,7 +25241,7 @@ static int vfs_patch_libc_open_gateway(const struct loaded_obj *libc_obj,
     if (symbol_status != UNIQUE_DEFAULT_SYMBOL_FOUND || !symbol ||
         symbol->st_shndx == SHN_UNDEF ||
         symbol->st_shndx >= SHN_LORESERVE ||
-        ELF64_ST_TYPE(symbol->st_info) != STT_FUNC ||
+        ELFW(ST_TYPE)(symbol->st_info) != STT_FUNC ||
         symbol->st_size == 0 || symbol->st_size > SIZE_MAX ||
         !loaded_obj_vaddr_pointer(
             libc_obj, symbol->st_value, (size_t)symbol->st_size,
@@ -25668,7 +25668,7 @@ static uint64_t arch_invoke_ifunc(uintptr_t resolver)
  * absolute, and every other definition must remain inside one PT_LOAD.
  * IFUNC resolvers additionally have to reside in executable memory. */
 static int resolve_defined_symbol_address(struct loaded_obj *obj,
-                                          const Elf64_Sym *sym,
+                                          const ElfW(Sym) *sym,
                                           uint64_t *address_out,
                                           int *cacheable_out)
 {
@@ -25680,7 +25680,7 @@ static int resolve_defined_symbol_address(struct loaded_obj *obj,
         return 0;
     if (cacheable_out)
         *cacheable_out = 1;
-    type = ELF64_ST_TYPE(sym->st_info);
+    type = ELFW(ST_TYPE)(sym->st_info);
     /* A public lookup performs the resolver call itself.  Its selection may
      * depend on mutable process state, so only the definition is stable; the
      * returned address is not a symbol-cache entry. */
@@ -25948,13 +25948,13 @@ static int classify_versioned_candidate(
         ? VERSIONED_CANDIDATE_FALLBACK : VERSIONED_CANDIDATE_NONE;
 }
 
-static const Elf64_Sym *lookup_versioned_symbol_mode_query(
+static const ElfW(Sym) *lookup_versioned_symbol_mode_query(
     const struct loaded_obj *obj, struct symbol_lookup_query *query,
     const struct symbol_lookup_query *version_query,
     int allow_unversioned, int required_hidden,
     const struct symbol_lookup_query *required_provider)
 {
-    const Elf64_Sym *fallback = NULL;
+    const ElfW(Sym) *fallback = NULL;
     unsigned int fallback_count = 0;
 
     if (!query || !version_query || !obj->dynsym || !obj->dynstr)
@@ -25990,10 +25990,10 @@ static const Elf64_Sym *lookup_versioned_symbol_mode_query(
             if (!gnu_hash_chain_value(obj, &view, idx, &ch))
                 return NULL;
             if ((ch | 1) == (gh | 1)) {
-                const Elf64_Sym *sym = loaded_dynsym(obj, idx);
+                const ElfW(Sym) *sym = loaded_dynsym(obj, idx);
 
                 if (sym && sym->st_shndx != SHN_UNDEF &&
-                    ELF64_ST_BIND(sym->st_info) != STB_LOCAL &&
+                    ELFW(ST_BIND)(sym->st_info) != STB_LOCAL &&
                     symbol_visible_outside_object(sym) &&
                     loaded_symbol_name_eq_query(obj, sym, query)) {
                     int match = classify_versioned_candidate(
@@ -26028,7 +26028,7 @@ static const Elf64_Sym *lookup_versioned_symbol_mode_query(
         idx = view.buckets[hash % view.nbuckets];
         for (uint32_t steps = 0; idx != STN_UNDEF && steps < view.nchain;
              steps++) {
-            const Elf64_Sym *sym;
+            const ElfW(Sym) *sym;
 
             if (idx >= view.nchain || idx >= obj->dynsym_count)
                 return NULL;
@@ -26036,7 +26036,7 @@ static const Elf64_Sym *lookup_versioned_symbol_mode_query(
             if (!sym)
                 return NULL;
             if (sym->st_shndx != SHN_UNDEF &&
-                ELF64_ST_BIND(sym->st_info) != STB_LOCAL &&
+                ELFW(ST_BIND)(sym->st_info) != STB_LOCAL &&
                 symbol_visible_outside_object(sym) &&
                 loaded_symbol_name_eq_query(obj, sym, query)) {
                 int match = classify_versioned_candidate(
@@ -26058,13 +26058,13 @@ static const Elf64_Sym *lookup_versioned_symbol_mode_query(
     }
 
     for (uint32_t i = 1; i < obj->dynsym_count; i++) {
-        const Elf64_Sym *sym = loaded_dynsym(obj, i);
+        const ElfW(Sym) *sym = loaded_dynsym(obj, i);
         int match;
 
         if (!sym)
             return NULL;
         if (sym->st_shndx == SHN_UNDEF ||
-            ELF64_ST_BIND(sym->st_info) == STB_LOCAL ||
+            ELFW(ST_BIND)(sym->st_info) == STB_LOCAL ||
             !symbol_visible_outside_object(sym) ||
             !loaded_symbol_name_eq_query(obj, sym, query))
             continue;
@@ -26083,20 +26083,20 @@ static const Elf64_Sym *lookup_versioned_symbol_mode_query(
     return fallback_count == 1 ? fallback : NULL;
 }
 
-static const Elf64_Sym *finish_relocation_definition(
-    struct loaded_obj *requester, const Elf64_Sym *reference,
+static const ElfW(Sym) *finish_relocation_definition(
+    struct loaded_obj *requester, const ElfW(Sym) *reference,
     const struct symbol_lookup_query *query,
     struct loaded_obj *objs, int nobj, int copy_lookup,
-    struct loaded_obj *candidate_owner, const Elf64_Sym *candidate,
+    struct loaded_obj *candidate_owner, const ElfW(Sym) *candidate,
     struct loaded_obj **owner_out, int *cacheable_out)
 {
     struct loaded_obj *owner = candidate_owner;
-    const Elf64_Sym *symbol = candidate;
+    const ElfW(Sym) *symbol = candidate;
 
     if (cacheable_out)
         *cacheable_out = candidate && reference &&
-            ELF64_ST_BIND(candidate->st_info) != STB_GNU_UNIQUE &&
-            ELF64_ST_BIND(reference->st_info) != STB_GNU_UNIQUE;
+            ELFW(ST_BIND)(candidate->st_info) != STB_GNU_UNIQUE &&
+            ELFW(ST_BIND)(reference->st_info) != STB_GNU_UNIQUE;
     if (!candidate_owner || !candidate ||
         gnu_unique_canonicalize(
             objs, nobj, query, candidate_owner, candidate,
@@ -26108,7 +26108,7 @@ static const Elf64_Sym *finish_relocation_definition(
     return symbol;
 }
 
-static const Elf64_Sym *lookup_relocation_definition(
+static const ElfW(Sym) *lookup_relocation_definition(
         struct loaded_obj *requester, uint32_t sym_index,
         struct loaded_obj *objs, int nobj, int skip_requester,
         struct loaded_obj **owner_out);
@@ -26136,12 +26136,12 @@ static int dl_transient_relocation_scope_root(
     return 0;
 }
 
-static const Elf64_Sym *lookup_relocation_definition_uncached(
+static const ElfW(Sym) *lookup_relocation_definition_uncached(
         struct loaded_obj *requester, uint32_t sym_index,
         struct loaded_obj *objs, int nobj, int skip_requester,
         struct loaded_obj **owner_out, int *cacheable_out)
 {
-    const Elf64_Sym *reference;
+    const ElfW(Sym) *reference;
     const char *version;
     const char *required_provider = NULL;
     const struct loaded_symbol_name_key *version_key = NULL;
@@ -26195,7 +26195,7 @@ static const Elf64_Sym *lookup_relocation_definition_uncached(
             *owner_out = requester;
         if (cacheable_out)
             *cacheable_out =
-                ELF64_ST_BIND(reference->st_info) != STB_GNU_UNIQUE;
+                ELFW(ST_BIND)(reference->st_info) != STB_GNU_UNIQUE;
         return reference;
     }
 
@@ -26203,7 +26203,7 @@ static const Elf64_Sym *lookup_relocation_definition_uncached(
      * its normal scope.  COPY relocations deliberately omit requester
      * storage and therefore must not take this path. */
     if (!skip_requester && requester->symbolic_lookup) {
-        const Elf64_Sym *candidate = versioned
+        const ElfW(Sym) *candidate = versioned
             ? lookup_versioned_symbol_mode_query(
                 requester, &query, &version_query, 1, required_hidden,
                 required_provider_query)
@@ -26246,7 +26246,7 @@ static const Elf64_Sym *lookup_relocation_definition_uncached(
          * closure, matching the loader scope used by a nested dlopen. */
         for (uint16_t s = 0; s < order_count; s++) {
             uint16_t index = order[s];
-            const Elf64_Sym *candidate;
+            const ElfW(Sym) *candidate;
 
             if (index >= nobj)
                 return NULL;
@@ -26269,7 +26269,7 @@ static const Elf64_Sym *lookup_relocation_definition_uncached(
 
     /* Bootstrap/unit-test fallback before the global graph is initialized. */
     for (int i = 0; i < nobj; i++) {
-        const Elf64_Sym *candidate;
+        const ElfW(Sym) *candidate;
 
         if (skip_requester && &objs[i] == requester)
             continue;
@@ -26307,7 +26307,7 @@ static int lookup_exact_elf_object_addrs(
     const struct loaded_obj *obj,
     struct exact_elf_object_lookup *lookups, size_t lookup_count)
 {
-    const Elf64_Ehdr *ehdr;
+    const ElfW(Ehdr) *ehdr;
     const uint8_t *shdrs;
     size_t common_prefix_length;
     int malformed = 0;
@@ -26335,10 +26335,10 @@ static int lookup_exact_elf_object_addrs(
             shared++;
         common_prefix_length = shared;
     }
-    ehdr = (const Elf64_Ehdr *)obj->elf;
+    ehdr = (const ElfW(Ehdr) *)obj->elf;
     if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
-        ehdr->e_shentsize < sizeof(Elf64_Shdr))
+        ehdr->e_ident[EI_CLASS] != DLFRZ_ELF_CLASS ||
+        ehdr->e_shentsize < sizeof(ElfW(Shdr)))
         return -1;
     /* A valid ELF may deliberately omit its section table.  In that case
      * the private descriptor is unavailable rather than malformed. */
@@ -26351,15 +26351,15 @@ static int lookup_exact_elf_object_addrs(
 
     shdrs = obj->elf + ehdr->e_shoff;
     for (uint16_t si = 0; si < ehdr->e_shnum; si++) {
-        Elf64_Shdr sym_sh;
-        Elf64_Shdr str_sh;
+        ElfW(Shdr) sym_sh;
+        ElfW(Shdr) str_sh;
         size_t sym_count;
 
         memcpy(&sym_sh, shdrs + (size_t)si * ehdr->e_shentsize,
                sizeof(sym_sh));
         if (sym_sh.sh_type != SHT_SYMTAB && sym_sh.sh_type != SHT_DYNSYM)
             continue;
-        if (sym_sh.sh_entsize < sizeof(Elf64_Sym) ||
+        if (sym_sh.sh_entsize < sizeof(ElfW(Sym)) ||
             sym_sh.sh_size % sym_sh.sh_entsize != 0 ||
             sym_sh.sh_link >= ehdr->e_shnum)
             return -1;
@@ -26375,7 +26375,7 @@ static int lookup_exact_elf_object_addrs(
 
         sym_count = sym_sh.sh_size / sym_sh.sh_entsize;
         for (size_t i = 1; i < sym_count; i++) {
-            Elf64_Sym sym;
+            ElfW(Sym) sym;
 
             memcpy(&sym,
                    obj->elf + sym_sh.sh_offset + i * sym_sh.sh_entsize,
@@ -26394,7 +26394,7 @@ static int lookup_exact_elf_object_addrs(
             for (size_t request = 0; request < lookup_count; request++) {
                 struct exact_elf_object_lookup *lookup =
                     &lookups[request];
-                Elf64_Shdr value_sh;
+                ElfW(Shdr) value_sh;
                 uint64_t section_offset;
                 uintptr_t address;
                 void *mapped_address;
@@ -26404,7 +26404,7 @@ static int lookup_exact_elf_object_addrs(
                         (const char *)(obj->elf + str_sh.sh_offset),
                         str_sh.sh_size, sym.st_name, lookup->name))
                     continue;
-                if (ELF64_ST_TYPE(sym.st_info) != STT_OBJECT ||
+                if (ELFW(ST_TYPE)(sym.st_info) != STT_OBJECT ||
                     sym.st_size != lookup->expected_size ||
                     sym.st_shndx >= SHN_LORESERVE ||
                     sym.st_shndx >= ehdr->e_shnum) {
@@ -26469,7 +26469,7 @@ static int __attribute__((unused)) lookup_exact_elf_object_addr(
     };
 
     if (!obj || !name || !address_out || expected_size == 0 ||
-        !obj->elf || obj->elf_size < sizeof(Elf64_Ehdr))
+        !obj->elf || obj->elf_size < sizeof(ElfW(Ehdr)))
         return -1;
     *address_out = 0;
     if (lookup_exact_elf_object_addrs(obj, &lookup, 1) < 0)
@@ -26727,10 +26727,10 @@ static int glibc_thread_contract_equal(
  * code is never target-contract evidence. */
 static int glibc_aarch64_default_function_view(
     const struct loaded_obj *libc_obj, const char *name,
-    size_t minimum, size_t maximum, const Elf64_Sym **symbol_out,
+    size_t minimum, size_t maximum, const ElfW(Sym) **symbol_out,
     const uint8_t **code_out, size_t *length_out)
 {
-    const Elf64_Sym *selected = NULL;
+    const ElfW(Sym) *selected = NULL;
     void *mapped = NULL;
     void *file_mapped = NULL;
     size_t length;
@@ -26740,7 +26740,7 @@ static int glibc_aarch64_default_function_view(
         unique_default_exported_symbol(libc_obj, name, &selected) !=
             UNIQUE_DEFAULT_SYMBOL_FOUND)
         return 0;
-    if (ELF64_ST_TYPE(selected->st_info) != STT_FUNC ||
+    if (ELFW(ST_TYPE)(selected->st_info) != STT_FUNC ||
         selected->st_shndx == SHN_UNDEF ||
         selected->st_shndx >= SHN_LORESERVE ||
         selected->st_size < minimum ||
@@ -27231,21 +27231,21 @@ static int glibc_aarch64_relocation_names(
         size_t count = loaded_rela_table_count(obj, table);
 
         for (size_t i = 0; i < count; i++) {
-            Elf64_Rela relocation;
-            const Elf64_Rela *rel = &relocation;
+            ElfW(Rela) relocation;
+            const ElfW(Rela) *rel = &relocation;
             uint32_t symbol_index;
-            const Elf64_Sym *symbol;
+            const ElfW(Sym) *symbol;
 
             if (!loaded_rela_read(obj, table, i, &relocation))
                 return 0;
             if (rel->r_offset != offset ||
-                ELF64_R_TYPE(rel->r_info) != ARCH_RELOC_GLOB_DAT ||
+                ELFW(R_TYPE)(rel->r_info) != ARCH_RELOC_GLOB_DAT ||
                 rel->r_addend != 0)
                 continue;
-            symbol_index = ELF64_R_SYM(rel->r_info);
+            symbol_index = ELFW(R_SYM)(rel->r_info);
             symbol = loaded_dynsym(obj, symbol_index);
             if (!symbol || symbol->st_shndx != SHN_UNDEF ||
-                ELF64_ST_TYPE(symbol->st_info) != STT_OBJECT ||
+                ELFW(ST_TYPE)(symbol->st_info) != STT_OBJECT ||
                 !loaded_symbol_name_eq_query(obj, symbol, &query))
                 return 0;
             matches++;
@@ -27629,8 +27629,8 @@ static int glibc_aarch64_thread_start_view(
     const struct loaded_obj *libc_obj, const uint8_t **start_code_out,
     size_t *start_length_out)
 {
-    const Elf64_Sym *pthread_symbol;
-    const Elf64_Sym *clone_symbol;
+    const ElfW(Sym) *pthread_symbol;
+    const ElfW(Sym) *clone_symbol;
     const uint8_t *pthread_code;
     const uint8_t *clone_code;
     const uint8_t *start_code;
@@ -28100,7 +28100,7 @@ static int glibc_target_code_view(
     size_t minimum, size_t maximum, const uint8_t **code_out,
     size_t *length_out)
 {
-    const Elf64_Sym *symbol;
+    const ElfW(Sym) *symbol;
     void *mapped = NULL;
     void *file_mapped = NULL;
     size_t length;
@@ -28112,7 +28112,7 @@ static int glibc_target_code_view(
             UNIQUE_DEFAULT_SYMBOL_FOUND ||
         symbol->st_shndx == SHN_UNDEF ||
         symbol->st_shndx >= SHN_LORESERVE ||
-        ELF64_ST_TYPE(symbol->st_info) != type ||
+        ELFW(ST_TYPE)(symbol->st_info) != type ||
         symbol->st_size < minimum || symbol->st_size > maximum ||
         symbol->st_size > SIZE_MAX)
         return 0;
@@ -28257,23 +28257,23 @@ static int glibc_target_rtld_got_slot(
         size_t count = loaded_rela_table_count(libc_obj, table);
 
         for (size_t i = 0; i < count; i++) {
-            Elf64_Rela relocation;
-            const Elf64_Rela *rel = &relocation;
-            const Elf64_Sym *symbol;
+            ElfW(Rela) relocation;
+            const ElfW(Rela) *rel = &relocation;
+            const ElfW(Sym) *symbol;
 
             if (!loaded_rela_read(libc_obj, table, i, &relocation))
                 return 0;
-            if (ELF64_R_TYPE(rel->r_info) != ARCH_RELOC_GLOB_DAT ||
+            if (ELFW(R_TYPE)(rel->r_info) != ARCH_RELOC_GLOB_DAT ||
                 rel->r_addend != 0)
                 continue;
-            symbol = loaded_dynsym(libc_obj, ELF64_R_SYM(rel->r_info));
+            symbol = loaded_dynsym(libc_obj, ELFW(R_SYM)(rel->r_info));
             if (!loaded_symbol_name_eq_query(
                     libc_obj, symbol, &query))
                 continue;
             if (!symbol || symbol->st_shndx != SHN_UNDEF ||
-                ELF64_ST_TYPE(symbol->st_info) != STT_OBJECT ||
-                ELF64_ST_BIND(symbol->st_info) != STB_GLOBAL ||
-                ELF64_ST_VISIBILITY(symbol->st_other) != STV_DEFAULT ||
+                ELFW(ST_TYPE)(symbol->st_info) != STT_OBJECT ||
+                ELFW(ST_BIND)(symbol->st_info) != STB_GLOBAL ||
+                ELFW(ST_VISIBILITY)(symbol->st_other) != STV_DEFAULT ||
                 rel->r_offset == 0)
                 return 0;
             selected = rel->r_offset;
@@ -28333,10 +28333,10 @@ static int glibc_x86_pointer_guard_contract(
 static int glibc_target_defined_object_got_slot(
     const struct loaded_obj *libc_obj, const char *name,
     size_t expected_size, uint64_t *slot_vaddr_out,
-    const Elf64_Sym **symbol_out)
+    const ElfW(Sym) **symbol_out)
 {
     struct symbol_lookup_query query;
-    const Elf64_Sym *selected_symbol = NULL;
+    const ElfW(Sym) *selected_symbol = NULL;
     uint64_t selected_slot = 0;
     unsigned int matches = 0;
 
@@ -28348,24 +28348,24 @@ static int glibc_target_defined_object_got_slot(
         size_t count = loaded_rela_table_count(libc_obj, table);
 
         for (size_t i = 0; i < count; i++) {
-            Elf64_Rela relocation;
-            const Elf64_Rela *rel = &relocation;
-            const Elf64_Sym *symbol;
+            ElfW(Rela) relocation;
+            const ElfW(Rela) *rel = &relocation;
+            const ElfW(Sym) *symbol;
 
             if (!loaded_rela_read(libc_obj, table, i, &relocation))
                 return 0;
-            if (ELF64_R_TYPE(rel->r_info) != ARCH_RELOC_GLOB_DAT ||
+            if (ELFW(R_TYPE)(rel->r_info) != ARCH_RELOC_GLOB_DAT ||
                 rel->r_addend != 0)
                 continue;
-            symbol = loaded_dynsym(libc_obj, ELF64_R_SYM(rel->r_info));
+            symbol = loaded_dynsym(libc_obj, ELFW(R_SYM)(rel->r_info));
             if (!loaded_symbol_name_eq_query(
                     libc_obj, symbol, &query))
                 continue;
             if (!symbol || symbol->st_shndx == SHN_UNDEF ||
                 symbol->st_shndx >= SHN_LORESERVE ||
-                ELF64_ST_TYPE(symbol->st_info) != STT_OBJECT ||
-                ELF64_ST_BIND(symbol->st_info) != STB_GLOBAL ||
-                ELF64_ST_VISIBILITY(symbol->st_other) != STV_DEFAULT ||
+                ELFW(ST_TYPE)(symbol->st_info) != STT_OBJECT ||
+                ELFW(ST_BIND)(symbol->st_info) != STB_GLOBAL ||
+                ELFW(ST_VISIBILITY)(symbol->st_other) != STV_DEFAULT ||
                 symbol->st_size != expected_size || rel->r_offset == 0)
                 return 0;
             selected_symbol = symbol;
@@ -30738,7 +30738,7 @@ static int glibc_target_rtld_word_pair_access(
 static int glibc_x86_fpu_control_contract(
     const struct loaded_obj *libc_obj, uint16_t *control_out)
 {
-    const Elf64_Sym *control_symbol;
+    const ElfW(Sym) *control_symbol;
     uint64_t control_got_vaddr;
     uint64_t glro_got_vaddr;
     void *control_address;
@@ -30908,8 +30908,8 @@ static void *kernel_vdso_function(const char *name)
     const uint8_t *image =
         (const uint8_t *)(uintptr_t)g_kernel_sysinfo_ehdr;
     struct dlfrz_elf64_dyn_view view;
-    Elf64_Ehdr ehdr;
-    Elf64_Sym symbol;
+    ElfW(Ehdr) ehdr;
+    ElfW(Sym) symbol;
     size_t image_size = 0;
     size_t symbol_offset;
     unsigned int executable_owners = 0;
@@ -30919,7 +30919,7 @@ static void *kernel_vdso_function(const char *name)
         return NULL;
     memcpy(&ehdr, image, sizeof(ehdr));
     if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_CLASS] != DLFRZ_ELF_CLASS ||
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
 #if defined(__x86_64__)
         ehdr.e_machine != EM_X86_64 ||
@@ -30930,14 +30930,14 @@ static void *kernel_vdso_function(const char *name)
 #endif
         ehdr.e_type != ET_DYN ||
         ehdr.e_ehsize != sizeof(ehdr) ||
-        ehdr.e_phentsize != sizeof(Elf64_Phdr) || ehdr.e_phnum == 0 ||
+        ehdr.e_phentsize != sizeof(ElfW(Phdr)) || ehdr.e_phnum == 0 ||
         ehdr.e_phnum > KERNEL_VDSO_MAX_PHNUM ||
         ehdr.e_phoff > g_page_size ||
         (size_t)ehdr.e_phnum >
-            (g_page_size - (size_t)ehdr.e_phoff) / sizeof(Elf64_Phdr))
+            (g_page_size - (size_t)ehdr.e_phoff) / sizeof(ElfW(Phdr)))
         return NULL;
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
         uint64_t end = 0;
 
         memcpy(&phdr, image + (size_t)ehdr.e_phoff +
@@ -30961,14 +30961,14 @@ static void *kernel_vdso_function(const char *name)
         dlfrz_elf64_dyn_view_find(&view, name, &symbol, NULL) != 1 ||
         symbol.st_shndx == SHN_UNDEF ||
         symbol.st_shndx >= SHN_LORESERVE ||
-        ELF64_ST_TYPE(symbol.st_info) != STT_FUNC || symbol.st_size == 0 ||
+        ELFW(ST_TYPE)(symbol.st_info) != STT_FUNC || symbol.st_size == 0 ||
         symbol.st_size > SIZE_MAX ||
         !dlfrz_glibc_vaddr_file_range(
             image, image_size, &ehdr, symbol.st_value,
             (size_t)symbol.st_size, &symbol_offset))
         return NULL;
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
         uint64_t within;
 
         memcpy(&phdr, image + (size_t)ehdr.e_phoff +
@@ -32611,13 +32611,13 @@ static int glibc_private_imports_supported(const struct loaded_obj *libc_obj)
     if (!libc_obj || !libc_obj->dynsym || !libc_obj->dynstr)
         return 0;
     for (uint32_t i = 1; i < libc_obj->dynsym_count; i++) {
-        const Elf64_Sym *symbol = loaded_dynsym(libc_obj, i);
+        const ElfW(Sym) *symbol = loaded_dynsym(libc_obj, i);
         const char *name;
 
         if (!symbol)
             return 0;
         if (symbol->st_shndx != SHN_UNDEF || symbol->st_name == 0 ||
-            ELF64_ST_BIND(symbol->st_info) == STB_WEAK)
+            ELFW(ST_BIND)(symbol->st_info) == STB_WEAK)
             continue;
         name = loaded_symbol_name(libc_obj, symbol);
         if (!name)
@@ -32659,7 +32659,7 @@ static int frozen_dynstr_equal(const char *dynstr, size_t dynstr_size,
  * definition.  A zero expected size means the ordinary address-only lookup
  * contract. */
 static int frozen_interp_symbol_copy_source_valid(
-    const struct dlfrz_elf64_dyn_view *view, const Elf64_Sym *symbol,
+    const struct dlfrz_elf64_dyn_view *view, const ElfW(Sym) *symbol,
     size_t expected_size)
 {
     uint64_t selected_offset = 0;
@@ -32667,14 +32667,14 @@ static int frozen_interp_symbol_copy_source_valid(
 
     if (expected_size == 0)
         return 1;
-    if (!view || !symbol || ELF64_ST_TYPE(symbol->st_info) != STT_OBJECT ||
+    if (!view || !symbol || ELFW(ST_TYPE)(symbol->st_info) != STT_OBJECT ||
         symbol->st_size != expected_size ||
         symbol->st_shndx == SHN_UNDEF ||
         symbol->st_shndx >= SHN_LORESERVE)
         return 0;
 
     for (uint16_t i = 0; i < view->ehdr.e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
         uint64_t delta;
         uint64_t file_offset;
 
@@ -32727,7 +32727,7 @@ static int frozen_interp_exports_version_n_uncached(
 
     cursor = view->verdef_address;
     for (uint64_t n = 0; n < view->verdef_count; n++) {
-        Elf64_Verdef definition;
+        ElfW(Verdef) definition;
         size_t definition_offset;
 
         if (!dlfrz_glibc_vaddr_file_range(
@@ -32741,7 +32741,7 @@ static int frozen_interp_exports_version_n_uncached(
             return 0;
 
         {
-            Elf64_Verdaux aux;
+            ElfW(Verdaux) aux;
             uint64_t aux_address;
             size_t aux_offset;
 
@@ -32783,7 +32783,7 @@ static int frozen_interp_exports_version_n_uncached(
      * hash-exported symbol for the requested version instead of treating a
      * different-version sibling as an ambiguous definition. */
     for (uint32_t i = 1; i < view->dynsym_count; i++) {
-        Elf64_Sym symbol;
+        ElfW(Sym) symbol;
         uint16_t symbol_version;
 
         dlfrz_elf64_dyn_view_symbol(view, i, &symbol);
@@ -32791,7 +32791,7 @@ static int frozen_interp_exports_version_n_uncached(
                 (const char *)view->elf + view->dynstr_offset,
                 view->dynstr_size, symbol.st_name, name) ||
             symbol.st_shndx == SHN_UNDEF ||
-            ELF64_ST_BIND(symbol.st_info) == STB_LOCAL ||
+            ELFW(ST_BIND)(symbol.st_info) == STB_LOCAL ||
             !symbol_visible_outside_object(&symbol))
             continue;
         memcpy(&symbol_version,
@@ -32909,13 +32909,13 @@ static int frozen_interp_exports_symbol(const char *name,
 {
     const struct dlfrz_elf64_dyn_view *view =
         &g_frozen_interp_dyn_view;
-    Elf64_Sym matched = {0};
+    ElfW(Sym) matched = {0};
     int found = 0;
 
     if (!name || !g_frozen_interp_dyn_view_ready)
         return 0;
     for (uint32_t i = 1; i < view->dynsym_count; i++) {
-        Elf64_Sym symbol;
+        ElfW(Sym) symbol;
 
         dlfrz_elf64_dyn_view_symbol(view, i, &symbol);
         if (!frozen_dynstr_equal(
@@ -32924,9 +32924,9 @@ static int frozen_interp_exports_symbol(const char *name,
             continue;
         if (symbol.st_shndx == SHN_UNDEF ||
             symbol.st_shndx >= SHN_LORESERVE ||
-            ELF64_ST_BIND(symbol.st_info) == STB_LOCAL ||
-            (ELF64_ST_VISIBILITY(symbol.st_other) != STV_DEFAULT &&
-             ELF64_ST_VISIBILITY(symbol.st_other) != STV_PROTECTED) ||
+            ELFW(ST_BIND)(symbol.st_info) == STB_LOCAL ||
+            (ELFW(ST_VISIBILITY)(symbol.st_other) != STV_DEFAULT &&
+             ELFW(ST_VISIBILITY)(symbol.st_other) != STV_PROTECTED) ||
             (view->have_sysv_hash &&
              !dlfrz_elf64_sysv_hash_exports(view, name, i)) ||
             (view->have_gnu_hash &&
@@ -33088,7 +33088,7 @@ static uint64_t lookup_relocation_special_query(
     struct loaded_obj *objs, int nobj, int skip_requester,
     struct symbol_lookup_query *admitted_query)
 {
-    const Elf64_Sym *reference;
+    const ElfW(Sym) *reference;
     const char *canonical_name = NULL;
     const char *version = NULL;
     const char *required_provider = NULL;
@@ -33101,7 +33101,7 @@ static uint64_t lookup_relocation_special_query(
     const struct symbol_lookup_query *required_provider_query = NULL;
     enum relocation_special_provider provider;
     struct loaded_obj *definition_owner = NULL;
-    const Elf64_Sym *definition;
+    const ElfW(Sym) *definition;
     uint64_t address;
     size_t copy_source_size = 0;
     int required_hidden = 0;
@@ -33161,7 +33161,7 @@ static uint64_t lookup_relocation_special_query(
     if (!skip_requester && symbol_must_bind_locally(reference))
         return 0;
     if (!skip_requester && requester->symbolic_lookup) {
-        const Elf64_Sym *self_definition = versioned
+        const ElfW(Sym) *self_definition = versioned
             ? lookup_versioned_symbol_mode_query(
                 requester, query, &version_query, 1,
                 required_hidden, required_provider_query)
@@ -33638,11 +33638,11 @@ static int relocation_definition_cache_scope_immutable(
 static int relocation_definition_cache_lookup_with_entry(
     struct loaded_obj *requester, uint32_t symbol_index,
     struct loaded_obj *objs, int nobj, int skip_requester,
-    struct loaded_obj **owner_out, const Elf64_Sym **symbol_out,
+    struct loaded_obj **owner_out, const ElfW(Sym) **symbol_out,
     struct relocation_definition_cache_ent **entry_out)
 {
     struct relocation_definition_cache_ent *entry;
-    const Elf64_Sym *definition;
+    const ElfW(Sym) *definition;
     struct loaded_obj *definition_owner;
     int requester_index;
 
@@ -33687,7 +33687,7 @@ static int relocation_definition_cache_lookup_with_entry(
 static int relocation_definition_cache_lookup(
     struct loaded_obj *requester, uint32_t symbol_index,
     struct loaded_obj *objs, int nobj, int skip_requester,
-    struct loaded_obj **owner_out, const Elf64_Sym **symbol_out)
+    struct loaded_obj **owner_out, const ElfW(Sym) **symbol_out)
 {
     return relocation_definition_cache_lookup_with_entry(
         requester, symbol_index, objs, nobj, skip_requester,
@@ -33697,10 +33697,10 @@ static int relocation_definition_cache_lookup(
 static void relocation_definition_cache_store(
     struct loaded_obj *requester, uint32_t symbol_index,
     struct loaded_obj *objs, int nobj, int skip_requester,
-    struct loaded_obj *owner, const Elf64_Sym *definition)
+    struct loaded_obj *owner, const ElfW(Sym) *definition)
 {
     struct relocation_definition_cache_ent *entry;
-    const Elf64_Sym *reference;
+    const ElfW(Sym) *reference;
     uint32_t definition_symbol_index;
     int requester_index;
     int owner_index;
@@ -33714,8 +33714,8 @@ static void relocation_definition_cache_store(
         !loaded_symbol_table_index(owner, definition,
                                    &definition_symbol_index) ||
         !(reference = loaded_dynsym(requester, symbol_index)) ||
-        ELF64_ST_BIND(reference->st_info) == STB_GNU_UNIQUE ||
-        ELF64_ST_BIND(definition->st_info) == STB_GNU_UNIQUE ||
+        ELFW(ST_BIND)(reference->st_info) == STB_GNU_UNIQUE ||
+        ELFW(ST_BIND)(definition->st_info) == STB_GNU_UNIQUE ||
         !relocation_definition_cache_scope_immutable(
             requester, objs, nobj))
         return;
@@ -33732,13 +33732,13 @@ static void relocation_definition_cache_store(
 #endif
 }
 
-static const Elf64_Sym *lookup_relocation_definition(
+static const ElfW(Sym) *lookup_relocation_definition(
     struct loaded_obj *requester, uint32_t sym_index,
     struct loaded_obj *objs, int nobj, int skip_requester,
     struct loaded_obj **owner_out)
 {
     struct loaded_obj *owner = NULL;
-    const Elf64_Sym *definition = NULL;
+    const ElfW(Sym) *definition = NULL;
     int cacheable = 0;
 
     if (owner_out)
@@ -33773,7 +33773,7 @@ static int relocation_definition_cache_ifunc_lookup(
 {
     struct relocation_definition_cache_ent *entry;
     struct loaded_obj *owner;
-    const Elf64_Sym *definition;
+    const ElfW(Sym) *definition;
 
     if (!is_ifunc_out ||
         !relocation_definition_cache_lookup_with_entry(
@@ -33804,7 +33804,7 @@ static int relocation_definition_cache_ifunc_store(
 {
     struct relocation_definition_cache_ent *entry;
     struct loaded_obj *owner;
-    const Elf64_Sym *definition;
+    const ElfW(Sym) *definition;
 
     /* A normal definition-cache entry proves both metadata immutability and
      * the absence of GNU-unique selection. */
@@ -33881,7 +33881,7 @@ static int resolve_sym_address(struct loaded_obj *objs, int nobj,
          position < (scoped_order ? (int)order_count : nobj);
          position++) {
         int i = scoped_order ? order[position] : position;
-        const Elf64_Sym *sym =
+        const ElfW(Sym) *sym =
             lookup_dlsym_symbol_query(&objs[i], &query);
         if (sym) {
             struct loaded_obj *owner = &objs[i];
@@ -33890,7 +33890,7 @@ static int resolve_sym_address(struct loaded_obj *objs, int nobj,
             uint64_t addr;
             int cacheable;
             int selected_gnu_unique =
-                ELF64_ST_BIND(sym->st_info) == STB_GNU_UNIQUE;
+                ELFW(ST_BIND)(sym->st_info) == STB_GNU_UNIQUE;
 
             if (gnu_unique_canonicalize(
                     objs, nobj, &query, owner, sym, NULL, NULL,
@@ -33935,14 +33935,14 @@ static int resolve_sym_address(struct loaded_obj *objs, int nobj,
  * write contract: the selected ELF definition must be an exact-size object
  * in writable, non-RELRO storage. */
 static int writable_object_definition(const struct loaded_obj *obj,
-                                      const Elf64_Sym *sym,
+                                      const ElfW(Sym) *sym,
                                       size_t expected_size,
                                       void **address_out)
 {
     void *address;
 
     if (!obj || !sym || !address_out || expected_size == 0 ||
-        ELF64_ST_TYPE(sym->st_info) != STT_OBJECT ||
+        ELFW(ST_TYPE)(sym->st_info) != STT_OBJECT ||
         sym->st_size != expected_size ||
         sym->st_shndx == SHN_UNDEF || sym->st_shndx >= SHN_LORESERVE ||
         !loaded_obj_writable_pointer(obj, sym->st_value, expected_size,
@@ -33979,7 +33979,7 @@ static int resolve_global_writable_object(struct loaded_obj *objs, int nobj,
     for (int position = 0;
          position < (scoped ? (int)order_count : nobj); position++) {
         int index = scoped ? order[position] : position;
-        const Elf64_Sym *sym;
+        const ElfW(Sym) *sym;
 
         if (index < 0 || index >= nobj)
             return -1;
@@ -33998,8 +33998,8 @@ static int resolve_requester_writable_object(
     struct loaded_obj *requester, struct loaded_obj *objs, int nobj,
     const char *name, size_t expected_size, void **address_out)
 {
-    const Elf64_Sym *reference;
-    const Elf64_Sym *definition;
+    const ElfW(Sym) *reference;
+    const ElfW(Sym) *definition;
     struct loaded_obj *owner = NULL;
     uint32_t reference_index = 0;
 
@@ -34026,8 +34026,8 @@ static int resolve_requester_writable_object(
 }
 
 static int indirect_access_binding_supported(
-    const struct loaded_obj *requester, const Elf64_Sym *reference,
-    const struct loaded_obj *owner, const Elf64_Sym *definition, int is_copy)
+    const struct loaded_obj *requester, const ElfW(Sym) *reference,
+    const struct loaded_obj *owner, const ElfW(Sym) *definition, int is_copy)
 {
     return requester && dlfrz_gnu_property_binding_supported(
         requester->gnu_property_needed_1,
@@ -34039,11 +34039,11 @@ static int indirect_access_binding_supported(
 static int resolve_relocation_symbol(struct loaded_obj *requester,
                                      uint32_t sym_index,
                                      struct loaded_obj *objs, int nobj,
-                                     const Elf64_Sym *reference,
+                                     const ElfW(Sym) *reference,
                                      struct symbol_lookup_query *query,
                                      uint64_t *address_out)
 {
-    const Elf64_Sym *sym;
+    const ElfW(Sym) *sym;
     struct loaded_obj *owner = NULL;
     uint64_t addr;
 
@@ -34165,22 +34165,22 @@ static int prelinked_phase_plan_count_worthwhile(uint32_t fixup_count)
  * and are therefore resolved eagerly, as required by its psABI. */
 static int relocation_is_lazy_jump_slot(
     const struct loaded_obj *obj, enum loaded_rela_table table,
-    const Elf64_Rela *rel)
+    const ElfW(Rela) *rel)
 {
 #if defined(__aarch64__)
-    const Elf64_Sym *reference;
+    const ElfW(Sym) *reference;
     uint32_t symbol_index;
 #endif
 
     if (!obj || !obj->lazy_plt || table != LOADED_RELA_PLT || !rel ||
-        ELF64_R_TYPE(rel->r_info) != ARCH_RELOC_JUMP_SLOT)
+        ELFW(R_TYPE)(rel->r_info) != ARCH_RELOC_JUMP_SLOT)
         return 0;
     if (obj->eager_glibc_start_main_symbol != 0 &&
-        ELF64_R_SYM(rel->r_info) ==
+        ELFW(R_SYM)(rel->r_info) ==
             obj->eager_glibc_start_main_symbol)
         return 0;
 #if defined(__aarch64__)
-    symbol_index = ELF64_R_SYM(rel->r_info);
+    symbol_index = ELFW(R_SYM)(rel->r_info);
     reference = loaded_dynsym(obj, symbol_index);
     if (!reference ||
         (reference->st_other & STO_AARCH64_VARIANT_PCS) != 0)
@@ -34193,8 +34193,8 @@ static int relocation_resolves_gnu_unique(
     struct loaded_obj *requester, uint32_t sym_index,
     struct loaded_obj *objs, int nobj)
 {
-    const Elf64_Sym *reference;
-    const Elf64_Sym *definition;
+    const ElfW(Sym) *reference;
+    const ElfW(Sym) *definition;
     struct loaded_obj *owner = NULL;
 
     if (!requester || !requester->dynsym || sym_index == 0 ||
@@ -34204,12 +34204,12 @@ static int relocation_resolves_gnu_unique(
     if (!reference || symbol_must_bind_locally(reference))
         return 0;
     if (reference->st_shndx != SHN_UNDEF &&
-        ELF64_ST_BIND(reference->st_info) == STB_GNU_UNIQUE)
+        ELFW(ST_BIND)(reference->st_info) == STB_GNU_UNIQUE)
         return 1;
     definition = lookup_relocation_definition(
         requester, sym_index, objs, nobj, 0, &owner);
     return definition && owner &&
-           ELF64_ST_BIND(definition->st_info) == STB_GNU_UNIQUE;
+           ELFW(ST_BIND)(definition->st_info) == STB_GNU_UNIQUE;
 }
 
 /* The gmon refusal is attached to the selected target-libc definition and
@@ -34238,8 +34238,8 @@ static int relocation_symbol_ifunc_classification_with_value(
     struct loaded_obj *objs, int nobj, int *stable_out,
     uint64_t *ordinary_value_out)
 {
-    const Elf64_Sym *reference;
-    const Elf64_Sym *definition;
+    const ElfW(Sym) *reference;
+    const ElfW(Sym) *definition;
     struct loaded_obj *owner = NULL;
     uint64_t special;
     uint64_t ordinary_value = 0;
@@ -34265,7 +34265,7 @@ static int relocation_symbol_ifunc_classification_with_value(
             &classification_entry)) {
         if (!is_ifunc && ordinary_value_out) {
             struct loaded_obj *cached_owner = NULL;
-            const Elf64_Sym *cached_definition = NULL;
+            const ElfW(Sym) *cached_definition = NULL;
             int cache_value = 0;
 
             if (ordinary_value_valid) {
@@ -34315,7 +34315,7 @@ static int relocation_symbol_ifunc_classification_with_value(
         definition = lookup_relocation_definition(
             requester, sym_index, objs, nobj, 0, &owner);
         is_ifunc = definition && owner &&
-            ELF64_ST_TYPE(definition->st_info) == STT_GNU_IFUNC;
+            ELFW(ST_TYPE)(definition->st_info) == STT_GNU_IFUNC;
         if (definition && owner) {
             if (!is_ifunc && ordinary_value_out &&
                 resolve_defined_symbol_address(
@@ -34360,7 +34360,7 @@ static int relocation_symbol_ifunc_classification_with_value(
     definition = lookup_relocation_definition(
         requester, sym_index, objs, nobj, 0, &owner);
     is_ifunc = definition && owner &&
-        ELF64_ST_TYPE(definition->st_info) == STT_GNU_IFUNC;
+        ELFW(ST_TYPE)(definition->st_info) == STT_GNU_IFUNC;
     if (definition && owner) {
         if (!is_ifunc && ordinary_value_out &&
             resolve_defined_symbol_address(
@@ -34421,7 +34421,7 @@ static int relocation_symbol_is_ifunc(
  * consumes per-symbol calling-convention metadata. */
 static uint8_t prelinked_relocation_stable_phase(
     struct loaded_obj *obj, struct loaded_obj *scope, int scope_count,
-    enum loaded_rela_table table, const Elf64_Rela *rel,
+    enum loaded_rela_table table, const ElfW(Rela) *rel,
     uint64_t *ordinary_value_out)
 {
     uint32_t type;
@@ -34436,8 +34436,8 @@ static uint8_t prelinked_relocation_stable_phase(
 #endif
     if (!obj || !scope || scope_count <= 0 || !rel)
         return phase;
-    type = ELF64_R_TYPE(rel->r_info);
-    sym_index = ELF64_R_SYM(rel->r_info);
+    type = ELFW(R_TYPE)(rel->r_info);
+    sym_index = ELFW(R_SYM)(rel->r_info);
 
     if (relocation_is_lazy_jump_slot(obj, table, rel))
         return phase;
@@ -34485,8 +34485,8 @@ static int resolve_tlsdesc_target(struct loaded_obj *obj,
                                   int *undefweak_out)
 {
     struct loaded_obj *owner = obj;
-    const Elf64_Sym *sym = NULL;
-    const Elf64_Sym *reference = NULL;
+    const ElfW(Sym) *sym = NULL;
+    const ElfW(Sym) *reference = NULL;
 
     *undefweak_out = 0;
     if (sidx != 0)
@@ -34519,7 +34519,7 @@ static int resolve_tlsdesc_target(struct loaded_obj *obj,
     sym = lookup_relocation_definition(obj, sidx, all, nobj, 0, &owner);
 
     if (!sym || sym->st_shndx == SHN_UNDEF) {
-        if (reference && ELF64_ST_BIND(reference->st_info) == STB_WEAK) {
+        if (reference && ELFW(ST_BIND)(reference->st_info) == STB_WEAK) {
             *modid_out = 0;
             *offset_out = (uint64_t)addend;
             *tprel_out = 0;
@@ -34553,7 +34553,7 @@ static int resolve_tlsdesc_target(struct loaded_obj *obj,
 #if defined(__aarch64__)
 static int apply_aarch64_tlsdesc_reloc(struct loaded_obj *obj,
                                        struct loaded_obj *all, int nobj,
-                                       const Elf64_Rela *rel)
+                                       const ElfW(Rela) *rel)
 {
     size_t modid;
     uint64_t offset;
@@ -34563,7 +34563,7 @@ static int apply_aarch64_tlsdesc_reloc(struct loaded_obj *obj,
     void *slot = (void *)(uintptr_t)(obj->base + rel->r_offset);
 
     if (resolve_tlsdesc_target(obj, all, nobj,
-                               ELF64_R_SYM(rel->r_info),
+                               ELFW(R_SYM)(rel->r_info),
                                rel->r_addend,
                                &modid, &offset,
                                &tprel, &have_tprel, &undefweak) < 0) {
@@ -34607,7 +34607,7 @@ static int apply_aarch64_tlsdesc_reloc(struct loaded_obj *obj,
 #if defined(__x86_64__)
 static int apply_x86_64_tlsdesc_reloc(struct loaded_obj *obj,
                                       struct loaded_obj *all, int nobj,
-                                      const Elf64_Rela *rel)
+                                      const ElfW(Rela) *rel)
 {
     size_t modid;
     uint64_t offset;
@@ -34617,7 +34617,7 @@ static int apply_x86_64_tlsdesc_reloc(struct loaded_obj *obj,
     void *slot = (void *)(uintptr_t)(obj->base + rel->r_offset);
 
     if (resolve_tlsdesc_target(obj, all, nobj,
-                               ELF64_R_SYM(rel->r_info),
+                               ELFW(R_SYM)(rel->r_info),
                                rel->r_addend,
                                &modid, &offset,
                                &tprel, &have_tprel, &undefweak) < 0) {
@@ -34695,12 +34695,12 @@ static enum relocation_admission classify_relocation_type(uint32_t type)
  * larger symbol-query frame; replay callers layer name construction on top
  * only for the one phase which consumes a symbolic relocation. */
 static int validate_relocation_record_core(
-    struct loaded_obj *obj, const Elf64_Rela *rel,
-    const Elf64_Sym **reference_out, void **slot_out)
+    struct loaded_obj *obj, const ElfW(Rela) *rel,
+    const ElfW(Sym) **reference_out, void **slot_out)
 {
-    uint32_t type = ELF64_R_TYPE(rel->r_info);
-    uint32_t sidx = ELF64_R_SYM(rel->r_info);
-    const Elf64_Sym *reference = NULL;
+    uint32_t type = ELFW(R_TYPE)(rel->r_info);
+    uint32_t sidx = ELFW(R_SYM)(rel->r_info);
+    const ElfW(Sym) *reference = NULL;
     size_t width = sizeof(uint64_t);
     void *slot = NULL;
 
@@ -34774,14 +34774,14 @@ static int validate_relocation_record_core(
 }
 
 static int validate_relocation_record(struct loaded_obj *obj,
-                                      const Elf64_Rela *rel,
-                                      const Elf64_Sym **reference_out,
+                                      const ElfW(Rela) *rel,
+                                      const ElfW(Sym) **reference_out,
                                       struct symbol_lookup_query
                                           *name_query_out,
                                       void **slot_out)
 {
-    uint32_t sidx = ELF64_R_SYM(rel->r_info);
-    const Elf64_Sym *reference = NULL;
+    uint32_t sidx = ELFW(R_SYM)(rel->r_info);
+    const ElfW(Sym) *reference = NULL;
     struct symbol_lookup_query name_query;
 
     if (validate_relocation_record_core(
@@ -34826,20 +34826,20 @@ static int validate_relocation_record(struct loaded_obj *obj,
  * full live validator even when the relocation type itself has a stable
  * phase (for example TLS and COPY relocations). */
 static int admitted_prelinked_relocation_record(
-    struct loaded_obj *obj, const Elf64_Rela *rel,
-    const Elf64_Sym **reference_out,
+    struct loaded_obj *obj, const ElfW(Rela) *rel,
+    const ElfW(Sym) **reference_out,
     struct symbol_lookup_query *name_query_out,
     void **slot_out)
 {
     uint32_t type;
     uint32_t sidx;
-    const Elf64_Sym *reference = NULL;
+    const ElfW(Sym) *reference = NULL;
     struct symbol_lookup_query name_query;
 
     if (!obj || !rel || !obj->relocation_records_admitted)
         return 0;
-    type = ELF64_R_TYPE(rel->r_info);
-    sidx = ELF64_R_SYM(rel->r_info);
+    type = ELFW(R_TYPE)(rel->r_info);
+    sidx = ELFW(R_SYM)(rel->r_info);
     if (sidx != 0) {
         const struct loaded_symbol_name_key *key = NULL;
         struct loaded_symbol_name_key scratch;
@@ -34883,9 +34883,9 @@ static int admitted_prelinked_relocation_record(
  * a missing normalized version entry must not turn a deferred relocation
  * into an apparently ordinary one which the replay pass silently skips. */
 static int validate_relocation_phase_filter_skip(
-    struct loaded_obj *obj, const Elf64_Rela *rel)
+    struct loaded_obj *obj, const ElfW(Rela) *rel)
 {
-    uint32_t sym_index = ELF64_R_SYM(rel->r_info);
+    uint32_t sym_index = ELFW(R_SYM)(rel->r_info);
 
     if (validate_relocation_record_core(obj, rel, NULL, NULL) < 0)
         return -1;
@@ -34920,7 +34920,7 @@ static int relocation_destination_overlaps_tls_template(
     /* Initial-load preflight runs before setup_tls() populates obj->tls, but
      * the mapped program headers are already available. */
     for (uint16_t i = 0; obj->phdr && i < obj->phdr_num; i++) {
-        const Elf64_Phdr *ph = &obj->phdr[i];
+        const ElfW(Phdr) *ph = &obj->phdr[i];
         uint64_t tls_end;
 
         if (ph->p_type != PT_TLS || ph->p_filesz == 0)
@@ -34957,22 +34957,22 @@ static int preflight_indirect_access_bindings(
             size_t count = loaded_rela_table_count(obj, table);
 
             for (size_t i = 0; i < count; i++) {
-                Elf64_Rela relocation;
-                const Elf64_Sym *reference;
-                const Elf64_Sym *definition;
+                ElfW(Rela) relocation;
+                const ElfW(Sym) *reference;
+                const ElfW(Sym) *definition;
                 struct loaded_obj *owner = NULL;
                 uint32_t index;
                 int is_copy;
 
                 if (!loaded_rela_read(obj, table, i, &relocation))
                     return -1;
-                index = ELF64_R_SYM(relocation.r_info);
+                index = ELFW(R_SYM)(relocation.r_info);
                 if (index == 0)
                     continue;
                 reference = loaded_dynsym(obj, index);
                 if (!reference)
                     return -1;
-                is_copy = ELF64_R_TYPE(relocation.r_info) == ARCH_RELOC_COPY;
+                is_copy = ELFW(R_TYPE)(relocation.r_info) == ARCH_RELOC_COPY;
                 if (!is_copy && (reference->st_shndx != SHN_UNDEF ||
                                  reference->st_value == 0))
                     continue;
@@ -34997,7 +34997,7 @@ static int preflight_indirect_access_bindings(
  * cannot undo. */
 static int preflight_one_resolver_relocation_destination(
     struct loaded_obj *obj, enum loaded_rela_table table,
-    const Elf64_Rela *rel, struct loaded_obj *scope, int nscope,
+    const ElfW(Rela) *rel, struct loaded_obj *scope, int nscope,
     uint8_t proven_phase, int *has_resolvers)
 {
     uint32_t type;
@@ -35006,8 +35006,8 @@ static int preflight_one_resolver_relocation_destination(
 
     if (!obj || !rel || !scope || nscope <= 0 || !has_resolvers)
         return -1;
-    type = ELF64_R_TYPE(rel->r_info);
-    sym_index = ELF64_R_SYM(rel->r_info);
+    type = ELFW(R_TYPE)(rel->r_info);
+    sym_index = ELFW(R_SYM)(rel->r_info);
     if (relocation_is_lazy_jump_slot(obj, table, rel))
         return 0;
     if (proven_phase == PRELINKED_FIXUP_PHASE_IFUNC) {
@@ -35060,7 +35060,7 @@ static int preflight_resolver_relocation_destinations(
             size_t count = loaded_rela_table_count(obj, table);
 
             for (size_t i = 0; i < count; i++) {
-                Elf64_Rela relocation;
+                ElfW(Rela) relocation;
 
                 if (!loaded_rela_read(obj, table, i, &relocation))
                     return -1;
@@ -35138,7 +35138,7 @@ static int preflight_prelinked_runtime_fixup_destinations(
             uint32_t encoded;
             uint32_t index;
             enum loaded_rela_table table;
-            Elf64_Rela relocation;
+            ElfW(Rela) relocation;
 
             if (planned_phase == PRELINKED_FIXUP_PHASE_ORDINARY ||
                 planned_phase == PRELINKED_FIXUP_PHASE_COPY)
@@ -35175,12 +35175,12 @@ static void terminal_after_irreversible_effect(const char *operation)
 
 static int apply_copy_relocation(struct loaded_obj *obj,
                                  struct loaded_obj *objs, int nobj,
-                                 const Elf64_Rela *rel,
-                                 const Elf64_Sym *reference,
+                                 const ElfW(Rela) *rel,
+                                 const ElfW(Sym) *reference,
                                  const struct symbol_lookup_query *name_query)
 {
     struct loaded_obj *owner = NULL;
-    const Elf64_Sym *definition;
+    const ElfW(Sym) *definition;
     void *destination = NULL;
     void *source;
     size_t destination_size;
@@ -35199,7 +35199,7 @@ static int apply_copy_relocation(struct loaded_obj *obj,
     }
 
     definition = lookup_relocation_definition(obj,
-        ELF64_R_SYM(rel->r_info), objs, nobj, 1, &owner);
+        ELFW(R_SYM)(rel->r_info), objs, nobj, 1, &owner);
     if (!indirect_access_binding_supported(
             obj, reference, owner, definition, 1)) {
         ldr_err("COPY violates indirect external access in", obj->name);
@@ -35210,7 +35210,7 @@ static int apply_copy_relocation(struct loaded_obj *obj,
         const void *fake_source;
 
         if (name_query && lookup_relocation_special(
-                        obj, ELF64_R_SYM(rel->r_info), objs, nobj, 1) &&
+                        obj, ELFW(R_SYM)(rel->r_info), objs, nobj, 1) &&
             lookup_fake_object_query(name_query, &canonical_name) &&
             lookup_fake_object_region(
                 canonical_name, &fake_source, &source_size)) {
@@ -35220,7 +35220,7 @@ static int apply_copy_relocation(struct loaded_obj *obj,
                 memcpy(destination, fake_source, copy_size);
             return 0;
         }
-        if (ELF64_ST_BIND(reference->st_info) != STB_WEAK) {
+        if (ELFW(ST_BIND)(reference->st_info) != STB_WEAK) {
             ldr_err_symbol_query("unresolved COPY symbol", name_query);
             return -1;
         }
@@ -35243,14 +35243,14 @@ static int apply_copy_relocation(struct loaded_obj *obj,
 
 static int apply_prelinked_runtime_reloc_with_value(
     struct loaded_obj *obj, struct loaded_obj *objs, int nobj,
-    const Elf64_Rela *rel, enum loaded_rela_table table,
+    const ElfW(Rela) *rel, enum loaded_rela_table table,
     enum relocation_pass pass, int phase_proven,
     const uint64_t *ordinary_value)
 {
     uint64_t base = obj->base;
-    uint32_t type = ELF64_R_TYPE(rel->r_info);
-    uint32_t sidx = ELF64_R_SYM(rel->r_info);
-    const Elf64_Sym *reference;
+    uint32_t type = ELFW(R_TYPE)(rel->r_info);
+    uint32_t sidx = ELFW(R_SYM)(rel->r_info);
+    const ElfW(Sym) *reference;
     struct symbol_lookup_query symbol_query;
     void *relocation_slot;
     int ifunc_classification_stable = 1;
@@ -35421,7 +35421,7 @@ static int apply_prelinked_runtime_reloc_with_value(
                 return -1;
             }
             if (reference && !resolved &&
-                ELF64_ST_BIND(reference->st_info) != STB_WEAK) {
+                ELFW(ST_BIND)(reference->st_info) != STB_WEAK) {
                 ldr_err_symbol_query(
                     "unresolved relocation symbol", &symbol_query);
                 return -1;
@@ -35443,7 +35443,7 @@ static int apply_prelinked_runtime_reloc_with_value(
 
         if (sidx != 0) {
             struct loaded_obj *owner = NULL;
-            const Elf64_Sym *definition = lookup_relocation_definition(
+            const ElfW(Sym) *definition = lookup_relocation_definition(
                 obj, sidx, objs, nobj, 0, &owner);
 
             if (definition && owner) {
@@ -35452,7 +35452,7 @@ static int apply_prelinked_runtime_reloc_with_value(
                     ldr_err("TLS TPOFF relocation overflows in", obj->name);
                     return -1;
                 }
-            } else if (ELF64_ST_BIND(reference->st_info) != STB_WEAK) {
+            } else if (ELFW(ST_BIND)(reference->st_info) != STB_WEAK) {
                 ldr_err_symbol_query(
                     "unresolved TLS symbol", &symbol_query);
                 return -1;
@@ -35484,12 +35484,12 @@ static int apply_prelinked_runtime_reloc_with_value(
 
         if (sidx != 0) {
             struct loaded_obj *owner = NULL;
-            const Elf64_Sym *definition = lookup_relocation_definition(
+            const ElfW(Sym) *definition = lookup_relocation_definition(
                 obj, sidx, objs, nobj, 0, &owner);
 
             if (definition && owner && owner->tls.modid) {
                 value = owner->tls.modid;
-            } else if (ELF64_ST_BIND(reference->st_info) != STB_WEAK) {
+            } else if (ELFW(ST_BIND)(reference->st_info) != STB_WEAK) {
                 ldr_err_symbol_query(
                     "unresolved TLS module symbol", &symbol_query);
                 return -1;
@@ -35517,12 +35517,12 @@ static int apply_prelinked_runtime_reloc_with_value(
             struct loaded_obj *owner = obj;
 
             if (reference->st_shndx == 0) {
-                const Elf64_Sym *definition = lookup_relocation_definition(
+                const ElfW(Sym) *definition = lookup_relocation_definition(
                     obj, sidx, objs, nobj, 0, &owner);
 
                 if (definition)
                     off = definition->st_value;
-                else if (ELF64_ST_BIND(reference->st_info) != STB_WEAK) {
+                else if (ELFW(ST_BIND)(reference->st_info) != STB_WEAK) {
                     ldr_err_symbol_query(
                         "unresolved TLS offset symbol", &symbol_query);
                     return -1;
@@ -35560,7 +35560,7 @@ static int apply_prelinked_runtime_reloc_with_value(
 
     if (versioned < 0) {
         if (g_debug) {
-            const Elf64_Sym *reference = loaded_dynsym(obj, sidx);
+            const ElfW(Sym) *reference = loaded_dynsym(obj, sidx);
             uint16_t raw_version = 0;
 
             ldr_dbg_hex("[loader] malformed version symbol index=0x", sidx);
@@ -35594,7 +35594,7 @@ static int apply_prelinked_runtime_reloc_with_value(
             return -1;
         }
         if (!resolved && reference &&
-            ELF64_ST_BIND(reference->st_info) != STB_WEAK) {
+            ELFW(ST_BIND)(reference->st_info) != STB_WEAK) {
             ldr_err_symbol_query(
                 "unresolved relocation symbol", &symbol_query);
             return -1;
@@ -35617,7 +35617,7 @@ static int apply_prelinked_runtime_reloc_with_value(
 
 static inline __attribute__((unused)) int apply_prelinked_runtime_reloc(
     struct loaded_obj *obj, struct loaded_obj *objs, int nobj,
-    const Elf64_Rela *rel, enum loaded_rela_table table,
+    const ElfW(Rela) *rel, enum loaded_rela_table table,
     enum relocation_pass pass, int phase_proven)
 {
     return apply_prelinked_runtime_reloc_with_value(
@@ -35629,7 +35629,7 @@ static int apply_one_prelinked_runtime_fixup(
     const uint32_t *encoded_fixup, enum relocation_pass pass,
     int phase_proven, const uint64_t *ordinary_value)
 {
-    Elf64_Rela relocation;
+    ElfW(Rela) relocation;
     uint32_t encoded;
     uint32_t index;
     enum loaded_rela_table table;
@@ -35713,10 +35713,10 @@ static int apply_prelinked_runtime_fixups_for_phase(
 }
 
 static int prelinked_relocation_requires_runtime_fixup(
-    const struct loaded_obj *obj, const Elf64_Rela *rel)
+    const struct loaded_obj *obj, const ElfW(Rela) *rel)
 {
-    uint32_t type = ELF64_R_TYPE(rel->r_info);
-    uint32_t sidx = ELF64_R_SYM(rel->r_info);
+    uint32_t type = ELFW(R_TYPE)(rel->r_info);
+    uint32_t sidx = ELFW(R_SYM)(rel->r_info);
     enum relocation_admission admission = classify_relocation_type(type);
 
     /* Prelink writeback contains only the file-backed prefix of a PT_LOAD.
@@ -35834,7 +35834,7 @@ static int validate_prelinked_runtime_fixups_with_values(
                 size_t count = loaded_rela_table_count(obj, table);
 
                 for (size_t i = 0; i < count; i++) {
-                    Elf64_Rela relocation;
+                    ElfW(Rela) relocation;
                     int required;
                     uint32_t encoded;
                     uint32_t admitted_encoded;
@@ -36125,7 +36125,7 @@ fail:
     return -1;
 }
 
-static int phdr_prot(const Elf64_Phdr *ph)
+static int phdr_prot(const ElfW(Phdr) *ph)
 {
     int prot = 0;
 
@@ -36136,7 +36136,7 @@ static int phdr_prot(const Elf64_Phdr *ph)
 }
 
 static int phdr_prot_with_gnu_property(
-    const Elf64_Phdr *ph,
+    const ElfW(Phdr) *ph,
     const struct dlfrz_gnu_property_profile *profile)
 {
     int prot = phdr_prot(ph);
@@ -36157,7 +36157,7 @@ static int phdr_prot_with_gnu_property(
  * address in some mapped segment is not sufficient authority. */
 static int file_image_gnu_property_profile(
     const uint8_t *elf, size_t elf_size,
-    const Elf64_Phdr *phdr, uint16_t phnum,
+    const ElfW(Phdr) *phdr, uint16_t phnum,
     struct dlfrz_gnu_property_profile *profile_out)
 {
     struct dlfrz_gnu_property_profile profile = {0};
@@ -36166,7 +36166,7 @@ static int file_image_gnu_property_profile(
     if (!elf || !phdr || phnum == 0 || !profile_out)
         return -1;
     for (uint16_t i = 0; i < phnum; i++) {
-        const Elf64_Phdr *property = &phdr[i];
+        const ElfW(Phdr) *property = &phdr[i];
 
         if (property->p_type != PT_GNU_PROPERTY)
             continue;
@@ -36183,8 +36183,8 @@ static int file_image_gnu_property_profile(
     }
     if (!dlfrz_gnu_property_profile_matches_phdrs(
             (const uint8_t *)phdr,
-            (size_t)phnum * sizeof(Elf64_Phdr), phnum,
-            sizeof(Elf64_Phdr), &profile))
+            (size_t)phnum * sizeof(ElfW(Phdr)), phnum,
+            sizeof(ElfW(Phdr)), &profile))
         return -1;
     *profile_out = profile;
     return 0;
@@ -36307,7 +36307,7 @@ static int loaded_obj_pages_covered(const struct loaded_obj *obj,
         uint64_t covered_end = cursor;
 
         for (uint16_t i = 0; i < obj->phdr_num; i++) {
-            const Elf64_Phdr *ph = &obj->phdr[i];
+            const ElfW(Phdr) *ph = &obj->phdr[i];
             uint64_t raw_start, raw_end, load_start, load_end;
 
             if (ph->p_type != PT_LOAD || ph->p_memsz == 0 ||
@@ -36327,7 +36327,7 @@ static int loaded_obj_pages_covered(const struct loaded_obj *obj,
     return 1;
 }
 
-static int loaded_segment_page_range(uint64_t base, const Elf64_Phdr *ph,
+static int loaded_segment_page_range(uint64_t base, const ElfW(Phdr) *ph,
                                      uint64_t *start_out,
                                      uint64_t *end_out)
 {
@@ -36357,7 +36357,7 @@ static int loaded_segment_page_range(uint64_t base, const Elf64_Phdr *ph,
  * is inside the load portion of that reservation (never its guards) before a
  * segment mmap or mprotect is attempted. */
 static int object_load_pages_match_reservation(
-    const struct dlfrz_lib_meta *meta, const Elf64_Phdr *phdr,
+    const struct dlfrz_lib_meta *meta, const ElfW(Phdr) *phdr,
     uint16_t phnum, const struct object_reservation_bounds *bounds)
 {
     uint64_t exact_lo = UINT64_MAX;
@@ -36371,7 +36371,7 @@ static int object_load_pages_match_reservation(
         return -1;
 
     for (uint16_t i = 0; i < phnum; i++) {
-        const Elf64_Phdr *ph = &phdr[i];
+        const ElfW(Phdr) *ph = &phdr[i];
         uint64_t byte_end;
         uint64_t page_start;
         uint64_t page_end;
@@ -36396,7 +36396,7 @@ static int object_load_pages_match_reservation(
     return 0;
 }
 
-static int set_segment_protection(uint64_t base, const Elf64_Phdr *ph,
+static int set_segment_protection(uint64_t base, const ElfW(Phdr) *ph,
                                   int prot)
 {
     uint64_t start;
@@ -36416,7 +36416,7 @@ static int set_segment_protection(uint64_t base, const Elf64_Phdr *ph,
  * executable permission is deliberately absent until that pass.  Empty gaps
  * and guard pages are never included in a run. */
 static int make_anonymous_load_runs_writable(
-    uint64_t base, const Elf64_Phdr *phdr, uint16_t phnum)
+    uint64_t base, const ElfW(Phdr) *phdr, uint16_t phnum)
 {
     uint64_t previous_end = 0;
     uint64_t run_start = 0;
@@ -36432,7 +36432,7 @@ static int make_anonymous_load_runs_writable(
      * pages; retain that invariant here rather than partially transitioning
      * an object whose relocated address would overflow. */
     for (uint16_t i = 0; i < phnum; i++) {
-        const Elf64_Phdr *ph = &phdr[i];
+        const ElfW(Phdr) *ph = &phdr[i];
         uint64_t start;
         uint64_t end;
 
@@ -36447,7 +36447,7 @@ static int make_anonymous_load_runs_writable(
     }
 
     for (uint16_t i = 0; i < phnum; i++) {
-        const Elf64_Phdr *ph = &phdr[i];
+        const ElfW(Phdr) *ph = &phdr[i];
         uint64_t start;
         uint64_t end;
 
@@ -36477,7 +36477,7 @@ static int make_anonymous_load_runs_writable(
     return 0;
 }
 
-static int make_file_range_writable(uint64_t base, const Elf64_Phdr *ph)
+static int make_file_range_writable(uint64_t base, const ElfW(Phdr) *ph)
 {
     uint64_t raw_start;
     uint64_t raw_end;
@@ -36497,7 +36497,7 @@ static int make_file_range_writable(uint64_t base, const Elf64_Phdr *ph)
                     PROT_READ | PROT_WRITE);
 }
 
-static int zero_segment_bss_tail(uint64_t base, const Elf64_Phdr *ph)
+static int zero_segment_bss_tail(uint64_t base, const ElfW(Phdr) *ph)
 {
     uint64_t zero_off;
     uint64_t zero_end;
@@ -36539,8 +36539,8 @@ static int zero_segment_bss_tail(uint64_t base, const Elf64_Phdr *ph)
  * by a readable PT_LOAD has one canonical in-image virtual address when it
  * is aligned and representable in phdr_off.  Every other unambiguous valid
  * layout uses a loader-owned aligned copy and exact 64-bit file provenance. */
-static int classify_program_header_table(const Elf64_Ehdr *ehdr,
-                                         const Elf64_Phdr *phdr,
+static int classify_program_header_table(const ElfW(Ehdr) *ehdr,
+                                         const ElfW(Phdr) *phdr,
                                          uint16_t phnum,
                                          uint64_t *vaddr_out,
                                          int *mapped_out)
@@ -36548,17 +36548,17 @@ static int classify_program_header_table(const Elf64_Ehdr *ehdr,
     uint64_t phdr_bytes;
     uint64_t phdr_file_end;
     uint64_t phdr_vaddr = UINT64_MAX;
-    const Elf64_Phdr *self = NULL;
+    const ElfW(Phdr) *self = NULL;
     int ambiguous = 0;
     int readable = 0;
     int saw_load = 0;
 
     if (!ehdr || !phdr || !vaddr_out || !mapped_out || phnum == 0 ||
-        !u64_mul_checked(phnum, sizeof(Elf64_Phdr), &phdr_bytes) ||
+        !u64_mul_checked(phnum, sizeof(ElfW(Phdr)), &phdr_bytes) ||
         !u64_add_checked(ehdr->e_phoff, phdr_bytes, &phdr_file_end))
         return -1;
     for (uint16_t i = 0; i < phnum; i++) {
-        const Elf64_Phdr *load = &phdr[i];
+        const ElfW(Phdr) *load = &phdr[i];
         uint64_t delta;
         uint64_t candidate;
 
@@ -36590,7 +36590,7 @@ static int classify_program_header_table(const Elf64_Ehdr *ehdr,
     *vaddr_out = phdr_vaddr;
     *mapped_out = phdr_vaddr != UINT64_MAX && readable &&
                   phdr_vaddr < DLFRZ_PHDR_EXTERNAL &&
-                  phdr_vaddr % _Alignof(Elf64_Phdr) == 0;
+                  phdr_vaddr % _Alignof(ElfW(Phdr)) == 0;
     /* Native rtld uses PT_PHDR's virtual address as a hint, but derives the
      * table extent from e_phnum/e_phentsize and separately discovers whether
      * those exact bytes are covered by a PT_LOAD.  In particular, reducing
@@ -36616,10 +36616,10 @@ static int map_object(const uint8_t *mem, uint64_t mem_foff, int srcfd,
     uint64_t phdr_bytes64;
     size_t phdr_bytes;
     const uint8_t *elf_base;
-    const Elf64_Ehdr *ehdr;
-    const Elf64_Phdr *phdr = NULL;
+    const ElfW(Ehdr) *ehdr;
+    const ElfW(Phdr) *phdr = NULL;
     void *phdr_mapping = MAP_FAILED;
-    const Elf64_Phdr *dynamic = NULL;
+    const ElfW(Phdr) *dynamic = NULL;
     struct dlfrz_gnu_property_profile property_profile = {0};
     struct object_reservation_bounds reservation_bounds;
     int phdr_is_mapped;
@@ -36637,19 +36637,19 @@ static int map_object(const uint8_t *mem, uint64_t mem_foff, int srcfd,
         return -1;
     elf_base = mem + (size_t)(ent->data_offset - mem_foff);
     if (!address_has_alignment((uintptr_t)elf_base,
-                               _Alignof(Elf64_Ehdr)) ||
-        ent->data_size < sizeof(Elf64_Ehdr))
+                               _Alignof(ElfW(Ehdr))) ||
+        ent->data_size < sizeof(ElfW(Ehdr)))
         return -1;
-    ehdr = (const Elf64_Ehdr *)elf_base;
-    if (meta->phdr_entsz != sizeof(Elf64_Phdr) || meta->phdr_num == 0 ||
+    ehdr = (const ElfW(Ehdr) *)elf_base;
+    if (meta->phdr_entsz != sizeof(ElfW(Phdr)) || meta->phdr_num == 0 ||
         ehdr->e_phnum == PN_XNUM ||
         ehdr->e_phnum != meta->phdr_num ||
         ehdr->e_phentsize != meta->phdr_entsz ||
         ehdr->e_phoff > ent->data_size ||
         (uint64_t)meta->phdr_num >
-            (ent->data_size - ehdr->e_phoff) / sizeof(Elf64_Phdr))
+            (ent->data_size - ehdr->e_phoff) / sizeof(ElfW(Phdr)))
         return -1;
-    if (!u64_mul_checked(meta->phdr_num, sizeof(Elf64_Phdr),
+    if (!u64_mul_checked(meta->phdr_num, sizeof(ElfW(Phdr)),
                          &phdr_bytes64) || phdr_bytes64 > SIZE_MAX)
         return -1;
     phdr_bytes = (size_t)phdr_bytes64;
@@ -36696,8 +36696,8 @@ static int map_object(const uint8_t *mem, uint64_t mem_foff, int srcfd,
          (mem == g_frozen_mem && g_frozen_phdr_source_admitted)) &&
         address_has_alignment(
             (uintptr_t)(elf_base + (size_t)ehdr->e_phoff),
-            _Alignof(Elf64_Phdr))) {
-        phdr = (const Elf64_Phdr *)(const void *)(
+            _Alignof(ElfW(Phdr)))) {
+        phdr = (const ElfW(Phdr) *)(const void *)(
             elf_base + (size_t)ehdr->e_phoff);
     } else {
         phdr_mapping = mmap(NULL, phdr_bytes, PROT_READ | PROT_WRITE,
@@ -36723,7 +36723,7 @@ static int map_object(const uint8_t *mem, uint64_t mem_foff, int srcfd,
         goto fail;
     }
     for (uint16_t i = 0; i < meta->phdr_num; i++) {
-        const Elf64_Phdr *header = &phdr[i];
+        const ElfW(Phdr) *header = &phdr[i];
 
         if (header->p_type == PT_DYNAMIC) {
             if (dynamic)
@@ -36765,7 +36765,7 @@ static int map_object(const uint8_t *mem, uint64_t mem_foff, int srcfd,
 
     /* Copy/map each PT_LOAD segment from the payload. */
     for (int i = 0; i < meta->phdr_num; i++) {
-        const Elf64_Phdr *ph = &phdr[i];
+        const ElfW(Phdr) *ph = &phdr[i];
         uint64_t populated_file_bytes = 0;
         int final_protection_already = 0;
         int final_protection;
@@ -36871,7 +36871,8 @@ static int map_object(const uint8_t *mem, uint64_t mem_foff, int srcfd,
             if (!anonymous_copy_mode &&
                 make_file_range_writable(base, ph) < 0)
                 goto fail;
-            memcpy((void *)(base + ph->p_vaddr + populated_file_bytes),
+            memcpy((void *)(uintptr_t)(base + ph->p_vaddr +
+                                       populated_file_bytes),
                    elf_base + ph->p_offset + populated_file_bytes,
                    ph->p_filesz - populated_file_bytes);
         }
@@ -36909,9 +36910,9 @@ static int map_object(const uint8_t *mem, uint64_t mem_foff, int srcfd,
     obj->gnu_property_stack_size_seen = property_profile.stack_size_seen;
     if (phdr_is_mapped) {
         obj->public_phdr =
-            (const Elf64_Phdr *)(uintptr_t)(base + phdr_vaddr);
+            (const ElfW(Phdr) *)(uintptr_t)(base + phdr_vaddr);
         if (!address_has_alignment((uintptr_t)obj->public_phdr,
-                                   _Alignof(Elf64_Phdr)))
+                                   _Alignof(ElfW(Phdr))))
             goto fail;
     } else {
         obj->public_phdr = phdr;
@@ -37089,7 +37090,7 @@ static int loaded_version_file_budgets(const struct loaded_obj *obj,
     size_t bytes = 0;
 
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        const Elf64_Phdr *ph = &obj->phdr[i];
+        const ElfW(Phdr) *ph = &obj->phdr[i];
 
         if (ph->p_type != PT_LOAD)
             continue;
@@ -37100,7 +37101,7 @@ static int loaded_version_file_budgets(const struct loaded_obj *obj,
     *record_bytes = bytes;
     /* Verdaux is the smaller of the two record forms and therefore gives a
      * conservative shared upper bound identical to the central parser. */
-    *auxiliary_budget = bytes / sizeof(Elf64_Verdaux);
+    *auxiliary_budget = bytes / sizeof(ElfW(Verdaux));
     return 0;
 }
 
@@ -37112,17 +37113,17 @@ static int validate_loaded_verdef_pages(struct loaded_obj *obj,
     uintptr_t cursor = (uintptr_t)obj->verdef;
     int have_base = 0;
 
-    if (obj->verdef_count > record_bytes / sizeof(Elf64_Verdef))
+    if (obj->verdef_count > record_bytes / sizeof(ElfW(Verdef)))
         return -1;
     for (uint32_t i = 0; i < obj->verdef_count; i++) {
-        const Elf64_Verdef *def;
+        const ElfW(Verdef) *def;
         uintptr_t aux_cursor;
         uint16_t version;
 
-        if (!address_has_alignment(cursor, _Alignof(Elf64_Verdef)) ||
+        if (!address_has_alignment(cursor, _Alignof(ElfW(Verdef))) ||
             !loaded_obj_file_contains(obj, cursor, sizeof(*def)))
             return -1;
-        def = (const Elf64_Verdef *)cursor;
+        def = (const ElfW(Verdef) *)cursor;
         version = def->vd_ndx & DL_VERSION_INDEX_MASK;
         if (def->vd_version != VER_DEF_CURRENT || def->vd_cnt == 0 ||
             (def->vd_flags & ~(VER_FLG_BASE | VER_FLG_WEAK |
@@ -37136,26 +37137,26 @@ static int validate_loaded_verdef_pages(struct loaded_obj *obj,
             (def->vd_next != 0 &&
              (def->vd_next < sizeof(*def) || def->vd_next % 4 != 0)) ||
             !mapped_pointer_add(obj, cursor, def->vd_aux,
-                                sizeof(Elf64_Verdaux), &aux_cursor) ||
-            !address_has_alignment(aux_cursor, _Alignof(Elf64_Verdaux)) ||
+                                sizeof(ElfW(Verdaux)), &aux_cursor) ||
+            !address_has_alignment(aux_cursor, _Alignof(ElfW(Verdaux))) ||
             !loaded_obj_file_contains(obj, aux_cursor,
-                                      sizeof(Elf64_Verdaux)))
+                                      sizeof(ElfW(Verdaux))))
             return -1;
         if (version == VER_NDX_GLOBAL)
             have_base = 1;
         loaded_version_page_mark(pages, def->vd_ndx);
 
         for (uint16_t a = 0; a < def->vd_cnt; a++) {
-            const Elf64_Verdaux *aux;
+            const ElfW(Verdaux) *aux;
             const char *name;
 
             if (!address_has_alignment(aux_cursor,
-                                       _Alignof(Elf64_Verdaux)) ||
+                                       _Alignof(ElfW(Verdaux))) ||
                 !loaded_obj_file_contains(obj, aux_cursor, sizeof(*aux)) ||
                 *auxiliary_budget == 0)
                 return -1;
             (*auxiliary_budget)--;
-            aux = (const Elf64_Verdaux *)aux_cursor;
+            aux = (const ElfW(Verdaux) *)aux_cursor;
             name = loaded_dynstr_value(obj, aux->vda_name);
             if (!name ||
                 (a == 0 &&
@@ -37186,17 +37187,17 @@ static int validate_loaded_verneed_pages(
 {
     uintptr_t cursor = (uintptr_t)obj->verneed;
 
-    if (obj->verneed_count > record_bytes / sizeof(Elf64_Verneed))
+    if (obj->verneed_count > record_bytes / sizeof(ElfW(Verneed)))
         return -1;
     for (uint32_t i = 0; i < obj->verneed_count; i++) {
-        const Elf64_Verneed *need;
+        const ElfW(Verneed) *need;
         const char *provider;
         uintptr_t aux_cursor;
 
-        if (!address_has_alignment(cursor, _Alignof(Elf64_Verneed)) ||
+        if (!address_has_alignment(cursor, _Alignof(ElfW(Verneed))) ||
             !loaded_obj_file_contains(obj, cursor, sizeof(*need)))
             return -1;
-        need = (const Elf64_Verneed *)cursor;
+        need = (const ElfW(Verneed) *)cursor;
         provider = loaded_dynstr_value(obj, need->vn_file);
         if (need->vn_version != VER_NEED_CURRENT || need->vn_cnt == 0 ||
             !provider || !provider[0] ||
@@ -37206,23 +37207,23 @@ static int validate_loaded_verneed_pages(
             (need->vn_next != 0 &&
              (need->vn_next < sizeof(*need) || need->vn_next % 4 != 0)) ||
             !mapped_pointer_add(obj, cursor, need->vn_aux,
-                                sizeof(Elf64_Vernaux), &aux_cursor) ||
-            !address_has_alignment(aux_cursor, _Alignof(Elf64_Vernaux)) ||
+                                sizeof(ElfW(Vernaux)), &aux_cursor) ||
+            !address_has_alignment(aux_cursor, _Alignof(ElfW(Vernaux))) ||
             !loaded_obj_file_contains(obj, aux_cursor,
-                                      sizeof(Elf64_Vernaux)))
+                                      sizeof(ElfW(Vernaux))))
             return -1;
 
         for (uint16_t a = 0; a < need->vn_cnt; a++) {
-            const Elf64_Vernaux *aux;
+            const ElfW(Vernaux) *aux;
             const char *name;
 
             if (!address_has_alignment(aux_cursor,
-                                       _Alignof(Elf64_Vernaux)) ||
+                                       _Alignof(ElfW(Vernaux))) ||
                 !loaded_obj_file_contains(obj, aux_cursor, sizeof(*aux)) ||
                 *auxiliary_budget == 0)
                 return -1;
             (*auxiliary_budget)--;
-            aux = (const Elf64_Vernaux *)aux_cursor;
+            aux = (const ElfW(Vernaux) *)aux_cursor;
             name = loaded_dynstr_value(obj, aux->vna_name);
             if ((aux->vna_flags &
                  ~(VER_FLG_WEAK | DL_VERSION_FLAG_INFO)) != 0 ||
@@ -37314,10 +37315,10 @@ static int build_loaded_version_index(struct loaded_obj *obj)
 
     cursor = (uintptr_t)obj->verdef;
     for (uint32_t i = 0; i < obj->verdef_count; i++) {
-        const Elf64_Verdef *def =
-            (const Elf64_Verdef *)(uintptr_t)cursor;
-        const Elf64_Verdaux *aux =
-            (const Elf64_Verdaux *)(uintptr_t)(cursor + def->vd_aux);
+        const ElfW(Verdef) *def =
+            (const ElfW(Verdef) *)(uintptr_t)cursor;
+        const ElfW(Verdaux) *aux =
+            (const ElfW(Verdaux) *)(uintptr_t)(cursor + def->vd_aux);
         uint16_t version = def->vd_ndx & DL_VERSION_INDEX_MASK;
         struct loaded_version_entry *entry =
             loaded_version_index_entry_mutable(index, version);
@@ -37336,13 +37337,13 @@ static int build_loaded_version_index(struct loaded_obj *obj)
 
     cursor = (uintptr_t)obj->verneed;
     for (uint32_t i = 0; i < obj->verneed_count; i++) {
-        const Elf64_Verneed *need =
-            (const Elf64_Verneed *)(uintptr_t)cursor;
+        const ElfW(Verneed) *need =
+            (const ElfW(Verneed) *)(uintptr_t)cursor;
         uintptr_t aux_cursor = cursor + need->vn_aux;
 
         for (uint16_t a = 0; a < need->vn_cnt; a++) {
-            const Elf64_Vernaux *aux =
-                (const Elf64_Vernaux *)(uintptr_t)aux_cursor;
+            const ElfW(Vernaux) *aux =
+                (const ElfW(Vernaux) *)(uintptr_t)aux_cursor;
             uint16_t version = aux->vna_other & DL_VERSION_INDEX_MASK;
             struct loaded_version_entry *entry =
                 loaded_version_index_entry_mutable(index, version);
@@ -37470,11 +37471,11 @@ static int publish_loaded_dynamic_semantics(
 static int parse_dynamic(struct loaded_obj *obj,
                          const struct dlfrz_lib_meta *meta)
 {
-    const Elf64_Phdr *dyn_ph = NULL;
-    const Elf64_Dyn *dyn;
-    const Elf64_Rela *raw_rela = NULL;
-    const Elf64_Rela *raw_jmprel = NULL;
-    const Elf64_Relr *raw_relr = NULL;
+    const ElfW(Phdr) *dyn_ph = NULL;
+    const ElfW(Dyn) *dyn;
+    const ElfW(Rela) *raw_rela = NULL;
+    const ElfW(Rela) *raw_jmprel = NULL;
+    const ElfW(Relr) *raw_relr = NULL;
     size_t raw_rela_count = 0;
     size_t raw_jmprel_count = 0;
     size_t raw_relr_count = 0;
@@ -37515,7 +37516,7 @@ static int parse_dynamic(struct loaded_obj *obj,
 
     if (!obj || !meta || !obj->phdr ||
         !address_has_alignment((uintptr_t)obj->phdr,
-                               _Alignof(Elf64_Phdr)))
+                               _Alignof(ElfW(Phdr))))
         return -1;
 
     obj->entry = (meta->flags & LDR_FLAG_MAIN_EXE)
@@ -37535,14 +37536,14 @@ static int parse_dynamic(struct loaded_obj *obj,
         return 0;
     if (dyn_ph->p_filesz == 0 || dyn_ph->p_filesz > dyn_ph->p_memsz ||
         dyn_ph->p_filesz > SIZE_MAX ||
-        dyn_ph->p_filesz % sizeof(Elf64_Dyn) != 0 ||
+        dyn_ph->p_filesz % sizeof(ElfW(Dyn)) != 0 ||
         !loaded_obj_file_vaddr_pointer(obj, dyn_ph->p_vaddr,
                                        (size_t)dyn_ph->p_filesz, &pointer) ||
-        !address_has_alignment((uintptr_t)pointer, _Alignof(Elf64_Dyn)))
+        !address_has_alignment((uintptr_t)pointer, _Alignof(ElfW(Dyn))))
         return -1;
 
-    dyn = (const Elf64_Dyn *)pointer;
-    dyn_slots = (size_t)dyn_ph->p_filesz / sizeof(Elf64_Dyn);
+    dyn = (const ElfW(Dyn) *)pointer;
+    dyn_slots = (size_t)dyn_ph->p_filesz / sizeof(ElfW(Dyn));
 
 #define SET_DYNAMIC_VALUE(seen, storage, value) do { \
         uint64_t _value = (uint64_t)(value); \
@@ -37643,27 +37644,27 @@ static int parse_dynamic(struct loaded_obj *obj,
     if (have_strtab != have_symtab || have_strtab != have_strsz ||
         have_symtab != have_syment ||
         (have_symtab && (symtab == 0 || strtab == 0 || strsz == 0 ||
-                         syment != sizeof(Elf64_Sym))))
+                         syment != sizeof(ElfW(Sym)))))
         return -1;
     if ((have_rela || have_relasz) &&
         (!have_rela || !have_relasz || !have_relaent || rela == 0 ||
-         rela_ent != sizeof(Elf64_Rela) ||
-         rela_sz % sizeof(Elf64_Rela) != 0))
+         rela_ent != sizeof(ElfW(Rela)) ||
+         rela_sz % sizeof(ElfW(Rela)) != 0))
         return -1;
-    if (have_relaent && rela_ent != sizeof(Elf64_Rela))
+    if (have_relaent && rela_ent != sizeof(ElfW(Rela)))
         return -1;
     if ((have_jmprel || have_pltrelsz) &&
         (!have_jmprel || !have_pltrelsz || !have_pltrel || jmprel == 0 ||
-         pltrel != DT_RELA || pltrelsz % sizeof(Elf64_Rela) != 0))
+         pltrel != DT_RELA || pltrelsz % sizeof(ElfW(Rela)) != 0))
         return -1;
     if (have_pltgot && pltgot == 0)
         return -1;
     if ((have_relr || have_relrsz) &&
         (!have_relr || !have_relrsz || !have_relrent || relr == 0 ||
-         relr_ent != sizeof(Elf64_Relr) ||
-         relr_sz % sizeof(Elf64_Relr) != 0))
+         relr_ent != sizeof(ElfW(Relr)) ||
+         relr_sz % sizeof(ElfW(Relr)) != 0))
         return -1;
-    if (have_relrent && relr_ent != sizeof(Elf64_Relr))
+    if (have_relrent && relr_ent != sizeof(ElfW(Relr)))
         return -1;
     if ((have_verdef != have_verdefnum) ||
         (have_verneed != have_verneednum) ||
@@ -37707,30 +37708,30 @@ static int parse_dynamic(struct loaded_obj *obj,
             !loaded_obj_file_vaddr_pointer(obj, rela, (size_t)rela_sz,
                                            &pointer) ||
             !address_has_alignment((uintptr_t)pointer,
-                                   _Alignof(Elf64_Rela)))
+                                   _Alignof(ElfW(Rela))))
             return -1;
-        raw_rela = (const Elf64_Rela *)pointer;
-        raw_rela_count = (size_t)rela_sz / sizeof(Elf64_Rela);
+        raw_rela = (const ElfW(Rela) *)pointer;
+        raw_rela_count = (size_t)rela_sz / sizeof(ElfW(Rela));
     }
     if (have_jmprel) {
         if (pltrelsz > SIZE_MAX ||
             !loaded_obj_file_vaddr_pointer(obj, jmprel, (size_t)pltrelsz,
                                            &pointer) ||
             !address_has_alignment((uintptr_t)pointer,
-                                   _Alignof(Elf64_Rela)))
+                                   _Alignof(ElfW(Rela))))
             return -1;
-        raw_jmprel = (const Elf64_Rela *)pointer;
-        raw_jmprel_count = (size_t)pltrelsz / sizeof(Elf64_Rela);
+        raw_jmprel = (const ElfW(Rela) *)pointer;
+        raw_jmprel_count = (size_t)pltrelsz / sizeof(ElfW(Rela));
     }
     if (have_relr) {
         if (relr_sz > SIZE_MAX ||
             !loaded_obj_file_vaddr_pointer(obj, relr, (size_t)relr_sz,
                                            &pointer) ||
             !address_has_alignment((uintptr_t)pointer,
-                                   _Alignof(Elf64_Relr)))
+                                   _Alignof(ElfW(Relr))))
             return -1;
-        raw_relr = (const Elf64_Relr *)pointer;
-        raw_relr_count = (size_t)relr_sz / sizeof(Elf64_Relr);
+        raw_relr = (const ElfW(Relr) *)pointer;
+        raw_relr_count = (size_t)relr_sz / sizeof(ElfW(Relr));
     }
     if (publish_loaded_relocation_authority(
             obj, raw_rela, raw_rela_count,
@@ -37753,17 +37754,17 @@ static int parse_dynamic(struct loaded_obj *obj,
             size_t count = loaded_rela_table_count(obj, table);
 
             for (size_t i = 0; i < count; i++) {
-                Elf64_Rela relocation;
+                ElfW(Rela) relocation;
                 uint32_t sidx;
 
                 if (!loaded_rela_read(obj, table, i, &relocation))
                     return -1;
-                sidx = ELF64_R_SYM(relocation.r_info);
+                sidx = ELFW(R_SYM)(relocation.r_info);
                 if (sidx == UINT32_MAX)
                     return -1;
                 if (table == LOADED_RELA_DYNAMIC &&
                     i < obj->rela_relative_count &&
-                    (ELF64_R_TYPE(relocation.r_info) != ARCH_RELOC_RELATIVE ||
+                    (ELFW(R_TYPE)(relocation.r_info) != ARCH_RELOC_RELATIVE ||
                      sidx != 0))
                     return -1;
                 if (sidx + 1 > obj->dynsym_count)
@@ -37777,12 +37778,12 @@ static int parse_dynamic(struct loaded_obj *obj,
          * admission pass below subsequently validates every record and every
          * symbol index against the hinted, mapped DYNSYM range. */
         for (size_t i = 0; i < obj->rela_relative_count; i++) {
-            Elf64_Rela relocation;
+            ElfW(Rela) relocation;
 
             if (!loaded_rela_read(
                     obj, LOADED_RELA_DYNAMIC, i, &relocation) ||
-                ELF64_R_TYPE(relocation.r_info) != ARCH_RELOC_RELATIVE ||
-                ELF64_R_SYM(relocation.r_info) != 0)
+                ELFW(R_TYPE)(relocation.r_info) != ARCH_RELOC_RELATIVE ||
+                ELFW(R_SYM)(relocation.r_info) != 0)
                 return -1;
         }
     }
@@ -37866,8 +37867,8 @@ static int parse_dynamic(struct loaded_obj *obj,
          * can include linker padding, so do not mistake it for the exact
          * symbol count when hashes/relocations already prove what is used. */
         if (strtab > symtab &&
-            (strtab - symtab) % sizeof(Elf64_Sym) == 0) {
-            span = (strtab - symtab) / sizeof(Elf64_Sym);
+            (strtab - symtab) % sizeof(ElfW(Sym)) == 0) {
+            span = (strtab - symtab) / sizeof(ElfW(Sym));
             if (span == 0 || span > UINT32_MAX)
                 return -1;
             if (obj->dynsym_count > span)
@@ -37877,12 +37878,12 @@ static int parse_dynamic(struct loaded_obj *obj,
         }
         if (obj->dynsym_count == 0)
             return -1;
-        bytes = (size_t)obj->dynsym_count * sizeof(Elf64_Sym);
+        bytes = (size_t)obj->dynsym_count * sizeof(ElfW(Sym));
         if (!loaded_obj_file_vaddr_pointer(obj, symtab, bytes, &pointer) ||
             !address_has_alignment((uintptr_t)pointer,
-                                   _Alignof(Elf64_Sym)))
+                                   _Alignof(ElfW(Sym))))
             return -1;
-        obj->dynsym = (const Elf64_Sym *)pointer;
+        obj->dynsym = (const ElfW(Sym) *)pointer;
         obj->dynsym_admitted_count = obj->dynsym_count;
     } else if (gnu_hash_addr || sysv_hash_addr || versym_addr ||
                have_verdef || have_verneed || obj->dynsym_count != 0) {
@@ -37905,20 +37906,20 @@ static int parse_dynamic(struct loaded_obj *obj,
     }
     if (have_verdef) {
         if (!loaded_obj_file_vaddr_pointer(obj, verdef_addr,
-                                           sizeof(Elf64_Verdef), &pointer) ||
+                                           sizeof(ElfW(Verdef)), &pointer) ||
             !address_has_alignment((uintptr_t)pointer,
-                                   _Alignof(Elf64_Verdef)))
+                                   _Alignof(ElfW(Verdef))))
             return -1;
-        obj->verdef = (const Elf64_Verdef *)pointer;
+        obj->verdef = (const ElfW(Verdef) *)pointer;
         obj->verdef_count = (uint32_t)verdef_num;
     }
     if (have_verneed) {
         if (!loaded_obj_file_vaddr_pointer(obj, verneed_addr,
-                                           sizeof(Elf64_Verneed), &pointer) ||
+                                           sizeof(ElfW(Verneed)), &pointer) ||
             !address_has_alignment((uintptr_t)pointer,
-                                   _Alignof(Elf64_Verneed)))
+                                   _Alignof(ElfW(Verneed))))
             return -1;
-        obj->verneed = (const Elf64_Verneed *)pointer;
+        obj->verneed = (const ElfW(Verneed) *)pointer;
         obj->verneed_count = (uint32_t)verneed_num;
     }
     if (build_loaded_version_index(obj) < 0)
@@ -37994,7 +37995,7 @@ static int parse_dynamic(struct loaded_obj *obj,
 static int install_public_debug_rendezvous(struct loaded_obj *objs, int nobj)
 {
     struct loaded_obj *main_obj = NULL;
-    Elf64_Dyn *debug_entry = NULL;
+    ElfW(Dyn) *debug_entry = NULL;
 
     for (int i = 0; i < nobj; i++) {
         if ((objs[i].flags & LDR_FLAG_MAIN_EXE) == 0)
@@ -38006,7 +38007,7 @@ static int install_public_debug_rendezvous(struct loaded_obj *objs, int nobj)
     if (!main_obj || !main_obj->dynamic)
         return -1;
     for (size_t i = 0; i < main_obj->dynamic_count; i++) {
-        Elf64_Dyn *entry = (Elf64_Dyn *)(uintptr_t)&main_obj->dynamic[i];
+        ElfW(Dyn) *entry = (ElfW(Dyn) *)(uintptr_t)&main_obj->dynamic[i];
         uintptr_t address = (uintptr_t)entry;
         uint64_t vaddr;
 
@@ -38049,11 +38050,11 @@ static int apply_relocs_rela(struct loaded_obj *obj,
     size_t count = loaded_rela_table_count(obj, table);
 
     for (size_t i = 0; i < count; i++) {
-        Elf64_Rela relocation;
-        const Elf64_Rela *r = &relocation;
+        ElfW(Rela) relocation;
+        const ElfW(Rela) *r = &relocation;
         uint32_t type;
         uint32_t sidx;
-        const Elf64_Sym *reference;
+        const ElfW(Sym) *reference;
         struct symbol_lookup_query symbol_query;
         void *relocation_slot;
         int ifunc_classification_stable = 1;
@@ -38063,8 +38064,8 @@ static int apply_relocs_rela(struct loaded_obj *obj,
 
         if (!loaded_rela_read(obj, table, i, &relocation))
             return -1;
-        type = ELF64_R_TYPE(r->r_info);
-        sidx = ELF64_R_SYM(r->r_info);
+        type = ELFW(R_TYPE)(r->r_info);
+        sidx = ELFW(R_SYM)(r->r_info);
 
         if (relocation_is_lazy_jump_slot(obj, table, r))
             continue;
@@ -38207,7 +38208,7 @@ static int apply_relocs_rela(struct loaded_obj *obj,
                 return -1;
             }
             if (reference && !resolved &&
-                ELF64_ST_BIND(reference->st_info) != STB_WEAK) {
+                ELFW(ST_BIND)(reference->st_info) != STB_WEAK) {
                 ldr_err_symbol_query(
                     "unresolved relocation symbol", &symbol_query);
                 return -1;
@@ -38227,7 +38228,7 @@ static int apply_relocs_rela(struct loaded_obj *obj,
         case ARCH_RELOC_TPOFF: {
             if (sidx != 0) {
                 struct loaded_obj *owner = NULL;
-                const Elf64_Sym *definition = lookup_relocation_definition(
+                const ElfW(Sym) *definition = lookup_relocation_definition(
                     obj, sidx, all, nobj, 0, &owner);
 
                 if (definition && owner) {
@@ -38241,7 +38242,7 @@ static int apply_relocs_rela(struct loaded_obj *obj,
                         return -1;
                     }
                     relocation_store_u64(relocation_slot, (uint64_t)value);
-                } else if (ELF64_ST_BIND(reference->st_info) != STB_WEAK) {
+                } else if (ELFW(ST_BIND)(reference->st_info) != STB_WEAK) {
                     ldr_err_symbol_query(
                         "unresolved TLS symbol", &symbol_query);
                     return -1;
@@ -38268,12 +38269,12 @@ static int apply_relocs_rela(struct loaded_obj *obj,
                 uint64_t value;
                 /* Find the defining object's module ID */
                 struct loaded_obj *owner = NULL;
-                const Elf64_Sym *definition = lookup_relocation_definition(
+                const ElfW(Sym) *definition = lookup_relocation_definition(
                     obj, sidx, all, nobj, 0, &owner);
 
                 if (definition && owner && owner->tls.modid) {
                     value = owner->tls.modid;
-                } else if (ELF64_ST_BIND(reference->st_info) != STB_WEAK) {
+                } else if (ELFW(ST_BIND)(reference->st_info) != STB_WEAK) {
                     ldr_err_symbol_query(
                         "unresolved TLS module symbol", &symbol_query);
                     return -1;
@@ -38295,12 +38296,12 @@ static int apply_relocs_rela(struct loaded_obj *obj,
                 uint64_t value;
                 struct loaded_obj *owner = obj;
                 if (reference->st_shndx == 0) {
-                    const Elf64_Sym *definition = lookup_relocation_definition(
+                    const ElfW(Sym) *definition = lookup_relocation_definition(
                         obj, sidx, all, nobj, 0, &owner);
 
                     if (definition)
                         off = definition->st_value;
-                    else if (ELF64_ST_BIND(reference->st_info) != STB_WEAK) {
+                    else if (ELFW(ST_BIND)(reference->st_info) != STB_WEAK) {
                         ldr_err_symbol_query(
                             "unresolved TLS offset symbol", &symbol_query);
                         return -1;
@@ -38398,7 +38399,7 @@ static int relr_writable_load_index_scan(
         return -1;
 
     for (uint16_t i = 0; i < obj->phdr_num; i++) {
-        const Elf64_Phdr *ph = &obj->phdr[i];
+        const ElfW(Phdr) *ph = &obj->phdr[i];
         uint64_t end;
 
 #ifdef DLFREEZE_RELR_REPLAY_GATE
@@ -38509,7 +38510,7 @@ static int relr_writable_load_index_contains(
     uint64_t vaddr, size_t size)
 {
     const struct loaded_obj *obj;
-    const Elf64_Phdr *ph;
+    const ElfW(Phdr) *ph;
     uintptr_t address;
     uint64_t offset;
     size_t low = 0;
@@ -38577,7 +38578,7 @@ static int walk_relr(struct loaded_obj *obj, int apply)
     uint64_t base = obj->base;
 
     for (size_t i = 0; i < obj->relr_count; i++) {
-        Elf64_Relr entry;
+        ElfW(Relr) entry;
 
         if (!loaded_relr_read(obj, i, &entry))
             goto out;
@@ -38678,7 +38679,7 @@ static int loaded_object_requires_native_glibc_gmon(
                 loaded_symbol_name_index_bucket(
                     query.key.fingerprint, index_view.bucket_mask)];
             while (link != 0 && steps < obj->dynsym_count) {
-                const Elf64_Sym *symbol;
+                const ElfW(Sym) *symbol;
                 uint32_t next;
 
                 if (link >= obj->dynsym_count)
@@ -38716,7 +38717,7 @@ static int loaded_object_requires_native_glibc_gmon(
         return 0;
     }
     for (uint32_t i = 1; i < obj->dynsym_count; i++) {
-        const Elf64_Sym *symbol = loaded_dynsym(obj, i);
+        const ElfW(Sym) *symbol = loaded_dynsym(obj, i);
         const char *name;
         struct symbol_lookup_query name_query;
 
@@ -38766,7 +38767,7 @@ static int validate_object_relocations(struct loaded_obj *obj)
         size_t count = loaded_rela_table_count(obj, table);
 
         for (size_t i = 0; i < count; i++) {
-            Elf64_Rela relocation;
+            ElfW(Rela) relocation;
 
             if (!loaded_rela_read(obj, table, i, &relocation) ||
                 validate_relocation_record_core(
@@ -38790,10 +38791,10 @@ extern void dlfreeze_x86_64_lazy_plt_resolver(void);
 extern void dlfreeze_aarch64_lazy_plt_resolver(void);
 
 static int lazy_plt_slot(
-    struct loaded_obj *obj, size_t index, Elf64_Rela *relocation_out,
+    struct loaded_obj *obj, size_t index, ElfW(Rela) *relocation_out,
     void **slot_out, uint64_t *original_out)
 {
-    Elf64_Rela relocation;
+    ElfW(Rela) relocation;
     void *slot;
     uint64_t got_end;
     uint64_t slot_end;
@@ -38804,7 +38805,7 @@ static int lazy_plt_slot(
         !relocation_is_lazy_jump_slot(
             obj, LOADED_RELA_PLT, &relocation))
         return 0;
-    if (ELF64_R_SYM(relocation.r_info) == 0 ||
+    if (ELFW(R_SYM)(relocation.r_info) == 0 ||
         validate_relocation_record_core(
             obj, &relocation, NULL, &slot) < 0 ||
         relocation_destination_overlaps_tls_template(
@@ -38878,14 +38879,14 @@ static int startup_admit_glibc_start_main_handoff(
 
         for (size_t i = 0; i < count; i++) {
             struct symbol_lookup_query query;
-            Elf64_Rela relocation;
+            ElfW(Rela) relocation;
             uint32_t symbol_index;
             uint32_t type;
             uint64_t address;
 
             if (!loaded_rela_read(obj, table, i, &relocation))
                 return -1;
-            type = ELF64_R_TYPE(relocation.r_info);
+            type = ELFW(R_TYPE)(relocation.r_info);
             /* The supported crt handoff is a zero-addend function binding.
              * An absolute relocation can merely take the symbol's address;
              * treating that as a call would suppress main constructors for a
@@ -38894,7 +38895,7 @@ static int startup_admit_glibc_start_main_handoff(
                  type != ARCH_RELOC_JUMP_SLOT) ||
                 relocation.r_addend != 0)
                 continue;
-            symbol_index = ELF64_R_SYM(relocation.r_info);
+            symbol_index = ELFW(R_SYM)(relocation.r_info);
             if (symbol_index == 0 ||
                 !symbol_lookup_query_init_dynsym(
                     obj, symbol_index, objs, nobj, &query))
@@ -39009,16 +39010,16 @@ static int lazy_plt_ranges_overlap(uint64_t left, size_t left_size,
 }
 
 static int lazy_plt_relocation_width(
-    struct loaded_obj *obj, const Elf64_Rela *relocation, size_t *width_out)
+    struct loaded_obj *obj, const ElfW(Rela) *relocation, size_t *width_out)
 {
-    const Elf64_Sym *reference = NULL;
+    const ElfW(Sym) *reference = NULL;
     uint32_t type;
 
     if (!obj || !relocation || !width_out ||
         validate_relocation_record_core(
             obj, relocation, &reference, NULL) < 0)
         return -1;
-    type = ELF64_R_TYPE(relocation->r_info);
+    type = ELFW(R_TYPE)(relocation->r_info);
     if (type == 0)
         *width_out = 0;
     else if (type == ARCH_RELOC_COPY) {
@@ -39048,7 +39049,7 @@ static int lazy_plt_has_relocation_alias(
         size_t count = loaded_rela_table_count(obj, table);
 
         for (size_t i = 0; i < count; i++) {
-            Elf64_Rela relocation;
+            ElfW(Rela) relocation;
             size_t width;
             int overlap;
 
@@ -39069,7 +39070,7 @@ static int lazy_plt_has_relocation_alias(
     }
 
     for (size_t i = 0; i < obj->relr_count; i++) {
-        Elf64_Relr entry;
+        ElfW(Relr) entry;
 
         if (!loaded_relr_read(obj, i, &entry))
             return -1;
@@ -39147,7 +39148,7 @@ static int admit_lazy_plt(struct loaded_obj *targets, int ntargets,
         if (!obj->lazy_plt)
             continue;
         for (size_t i = 0; i < obj->jmprel_count; i++) {
-            Elf64_Rela relocation;
+            ElfW(Rela) relocation;
 
             if (!loaded_rela_read(
                     obj, LOADED_RELA_PLT, i, &relocation))
@@ -39212,7 +39213,7 @@ static int admit_lazy_plt(struct loaded_obj *targets, int ntargets,
             lazy_offsets = offset_mapping;
         }
         for (size_t i = 0; i < obj->jmprel_count; i++) {
-            Elf64_Rela relocation;
+            ElfW(Rela) relocation;
 
             if (!loaded_rela_read(
                     obj, LOADED_RELA_PLT, i, &relocation))
@@ -39256,7 +39257,7 @@ static int lazy_plt_capture_initial_values(struct loaded_obj *obj)
         !obj->lazy_plt_resolutions)
         return 0;
     for (size_t i = 0; i < obj->jmprel_count; i++) {
-        Elf64_Rela relocation;
+        ElfW(Rela) relocation;
         uint64_t original;
 
         if (!loaded_rela_read(
@@ -39289,7 +39290,7 @@ static int lazy_plt_current_bytes_valid(struct loaded_obj *obj)
     if (got[1] != 0 || got[2] != 0)
         return 0;
     for (size_t i = 0; i < obj->jmprel_count; i++) {
-        Elf64_Rela relocation;
+        ElfW(Rela) relocation;
         void *slot;
         uint64_t original;
 
@@ -39334,7 +39335,7 @@ static int initialize_lazy_plt(struct loaded_obj *targets, int ntargets)
             return -1;
         got = got_pointer;
         for (size_t i = 0; i < obj->jmprel_count; i++) {
-            Elf64_Rela relocation;
+            ElfW(Rela) relocation;
             void *slot;
             uint64_t original;
             uint64_t target;
@@ -39530,8 +39531,8 @@ static int select_lazy_plt_target(
     uint64_t *target_out, uintptr_t *resolver_out,
     struct symbol_lookup_query *query_out)
 {
-    const Elf64_Sym *reference;
-    const Elf64_Sym *definition;
+    const ElfW(Sym) *reference;
+    const ElfW(Sym) *definition;
     struct loaded_obj *owner = NULL;
     void *resolver_pointer;
     uint64_t special;
@@ -39562,13 +39563,13 @@ static int select_lazy_plt_target(
     definition = lookup_relocation_definition(
         requester, symbol_index, g_all_objs, g_nobj, 0, &owner);
     if (!definition || !owner)
-        return ELF64_ST_BIND(reference->st_info) == STB_WEAK ? 1 : 0;
+        return ELFW(ST_BIND)(reference->st_info) == STB_WEAK ? 1 : 0;
     if (!indirect_access_binding_supported(
             requester, reference, owner, definition, 0))
         return -1;
     if (selected_definition_requires_native_glibc_gmon(owner, query_out))
         return -1;
-    if (ELF64_ST_TYPE(definition->st_info) == STT_GNU_IFUNC) {
+    if (ELFW(ST_TYPE)(definition->st_info) == STT_GNU_IFUNC) {
         if (definition->st_shndx == SHN_ABS ||
             definition->st_shndx >= SHN_LORESERVE ||
             !loaded_obj_vaddr_pointer(
@@ -39758,7 +39759,7 @@ static int lazy_plt_bind_now_preflight(
                 &obj->lazy_plt_resolutions[j];
             struct lazy_plt_now_entry *entry;
             struct symbol_lookup_query query;
-            Elf64_Rela relocation;
+            ElfW(Rela) relocation;
             uint64_t expected;
             uint64_t state;
             uint64_t target;
@@ -39790,7 +39791,7 @@ static int lazy_plt_bind_now_preflight(
             if (state != 0 || relocation_load_u64(slot) != expected)
                 goto fail;
             selected = select_lazy_plt_target(
-                obj, ELF64_R_SYM(relocation.r_info),
+                obj, ELFW(R_SYM)(relocation.r_info),
                 &target, &resolver, &query);
             if (selected <= 0)
                 goto fail;
@@ -39830,7 +39831,7 @@ static void lazy_plt_bind_now_invoke_ifunc(
         &g_runtime_loader_lock.process_id);
     uint32_t tid = runtime_loader_kernel_id(SYS_gettid);
     uint64_t owner = LAZY_PLT_RESOLUTION_OWNER(process_id, tid);
-    Elf64_Rela relocation;
+    ElfW(Rela) relocation;
     void *slot;
     uint64_t target;
 
@@ -39941,7 +39942,7 @@ static uintptr_t lazy_plt_fixup(
     uint64_t claimed_owner = 0;
     uint32_t claimed_process_id = 0;
     struct symbol_lookup_query query;
-    Elf64_Rela relocation;
+    ElfW(Rela) relocation;
     struct loaded_obj *obj = NULL;
     void *slot = NULL;
     uint64_t target = 0;
@@ -40102,7 +40103,7 @@ static uintptr_t lazy_plt_fixup(
             loader_exit(127);
         }
         selected = select_lazy_plt_target(
-            obj, ELF64_R_SYM(relocation.r_info),
+            obj, ELFW(R_SYM)(relocation.r_info),
             &target, &resolver, &query);
         if (selected <= 0) {
             runtime_loader_lock_release(lock_token);
@@ -40217,24 +40218,24 @@ static int preseed_rtld_got(struct loaded_obj *obj,
         size_t count = loaded_rela_table_count(obj, table);
 
         for (size_t i = 0; i < count; i++) {
-            Elf64_Rela relocation;
-            const Elf64_Rela *r = &relocation;
+            ElfW(Rela) relocation;
+            const ElfW(Rela) *r = &relocation;
             uint32_t type;
             uint32_t sidx;
             const char *canonical_name = NULL;
             struct symbol_lookup_query name_query;
             uint64_t addr = 0;
-            const Elf64_Sym *reference;
+            const ElfW(Sym) *reference;
             void *relocation_slot;
 
             if (!loaded_rela_read(obj, table, i, &relocation))
                 return -1;
-            type = ELF64_R_TYPE(r->r_info);
+            type = ELFW(R_TYPE)(r->r_info);
             if (type != ARCH_RELOC_GLOB_DAT && type != ARCH_RELOC_JUMP_SLOT)
                 continue;
             if (relocation_is_lazy_jump_slot(obj, table, r))
                 continue;
-            sidx = ELF64_R_SYM(r->r_info);
+            sidx = ELFW(R_SYM)(r->r_info);
             if (sidx == 0)
                 continue;
             if (validate_relocation_record(obj, r, &reference, &name_query,
@@ -40308,20 +40309,25 @@ struct musl_tls_module_state {
 
 _Static_assert(offsetof(struct musl_tls_module_state, next) == 0,
                "musl tls_module.next ABI");
-_Static_assert(offsetof(struct musl_tls_module_state, image) == 8,
+_Static_assert(offsetof(struct musl_tls_module_state, image) ==
+                   1 * sizeof(void *),
                "musl tls_module.image ABI");
-_Static_assert(offsetof(struct musl_tls_module_state, len) == 16,
+_Static_assert(offsetof(struct musl_tls_module_state, len) ==
+                   2 * sizeof(void *),
                "musl tls_module.len ABI");
-_Static_assert(offsetof(struct musl_tls_module_state, size) == 24,
+_Static_assert(offsetof(struct musl_tls_module_state, size) ==
+                   3 * sizeof(void *),
                "musl tls_module.size ABI");
-_Static_assert(offsetof(struct musl_tls_module_state, align) == 32,
+_Static_assert(offsetof(struct musl_tls_module_state, align) ==
+                   4 * sizeof(void *),
                "musl tls_module.align ABI");
-_Static_assert(offsetof(struct musl_tls_module_state, offset) == 40,
+_Static_assert(offsetof(struct musl_tls_module_state, offset) ==
+                   5 * sizeof(void *),
                "musl tls_module.offset ABI");
 
 static uintptr_t get_auxval(char **envp, unsigned long type);
-static Elf64_auxv_t *get_auxv_ptr(char **envp);
-static const Elf64_Sym *lookup_linear(const struct loaded_obj *obj,
+static ElfW(auxv_t) *get_auxv_ptr(char **envp);
+static const ElfW(Sym) *lookup_linear(const struct loaded_obj *obj,
                                       const char *name);
 static struct musl_tls_module_state g_musl_tls_modules[MAX_TOTAL_OBJS];
 
@@ -40556,8 +40562,8 @@ static int init_libc_process_state(struct loaded_obj *objs, int nobj,
         char **p = auxv_envp;
         while (*p) p++;
         p++;  /* skip NULL terminator of envp */
-        *(Elf64_auxv_t **)(g_fake_rtld_global_ro + GLRO_DL_AUXV_OFF) =
-            (Elf64_auxv_t *)p;
+        *(ElfW(auxv_t) **)(g_fake_rtld_global_ro + GLRO_DL_AUXV_OFF) =
+            (ElfW(auxv_t) *)p;
     }
 
     /* Call __libc_early_init(1) which performs all critical libc setup:
@@ -40623,11 +40629,11 @@ static int init_libc_process_state(struct loaded_obj *objs, int nobj,
 static int protect_object(struct loaded_obj *obj,
                           const struct dlfrz_lib_meta *meta)
 {
-    const Elf64_Phdr *phdr = obj ? obj->phdr : NULL;
+    const ElfW(Phdr) *phdr = obj ? obj->phdr : NULL;
 
     if (!obj || !meta || !phdr || obj->phdr_num != meta->phdr_num ||
         meta->phdr_entsz != sizeof(*phdr) ||
-        !address_has_alignment((uintptr_t)phdr, _Alignof(Elf64_Phdr)))
+        !address_has_alignment((uintptr_t)phdr, _Alignof(ElfW(Phdr))))
         return -1;
 
     /* Both packed-object and filesystem-object mapping paths restore every
@@ -40637,7 +40643,7 @@ static int protect_object(struct loaded_obj *obj,
      * GNU_RELRO alone remains writable while relocations are applied, then
      * becomes read-only before any constructor or application code runs. */
     for (int i = 0; i < meta->phdr_num; i++) {
-        const Elf64_Phdr *relro = &phdr[i];
+        const ElfW(Phdr) *relro = &phdr[i];
         uint64_t relro_start, relro_end;
 
         if (relro->p_type != PT_GNU_RELRO || relro->p_memsz == 0)
@@ -40671,7 +40677,7 @@ static void publish_dynamic_addresses(struct loaded_obj *obj)
         return;
     obj->dynamic_published = 1;
     for (size_t i = 0; i < obj->dynamic_count; i++) {
-        Elf64_Dyn *entry = (Elf64_Dyn *)(uintptr_t)&obj->dynamic[i];
+        ElfW(Dyn) *entry = (ElfW(Dyn) *)(uintptr_t)&obj->dynamic[i];
 
         switch (entry->d_tag) {
         case DT_HASH:
@@ -41325,7 +41331,7 @@ static int target_tunable_accessor_control_flow_safe(
                 int page_owned = 0;
 
                 for (uint16_t i = 0; i < obj->phdr_num; i++) {
-                    const Elf64_Phdr *phdr = &obj->phdr[i];
+                    const ElfW(Phdr) *phdr = &obj->phdr[i];
                     uint64_t segment_start, segment_end, mapped_end;
 
                     if (phdr->p_type != PT_LOAD ||
@@ -41459,7 +41465,7 @@ static int target_tunable_accessor_control_flow_safe(
 static int target_tunable_service_function(
     const struct loaded_obj *obj, const char *name, void **address_out)
 {
-    const Elf64_Sym *symbol;
+    const ElfW(Sym) *symbol;
     void *address = NULL;
     void *file_address = NULL;
 
@@ -41476,7 +41482,7 @@ static int target_tunable_service_function(
     if (!symbol)
         return -1;
     if (symbol->st_shndx == SHN_UNDEF ||
-        ELF64_ST_TYPE(symbol->st_info) != STT_FUNC ||
+        ELFW(ST_TYPE)(symbol->st_info) != STT_FUNC ||
         symbol->st_size == 0 || symbol->st_size > SIZE_MAX ||
         !loaded_obj_vaddr_pointer(obj, symbol->st_value,
                                   (size_t)symbol->st_size, PF_X, &address) ||
@@ -41493,7 +41499,7 @@ static int target_tunable_service_function(
 }
 
 static int target_service_local_relocation_value(
-    const struct loaded_obj *obj, const Elf64_Sym *symbol,
+    const struct loaded_obj *obj, const ElfW(Sym) *symbol,
     int64_t addend, uint32_t relocation_type, uint64_t *value_out)
 {
     unsigned int symbol_type;
@@ -41503,7 +41509,7 @@ static int target_service_local_relocation_value(
     if (!obj || !symbol || !value_out || symbol->st_shndx == SHN_UNDEF ||
         symbol->st_shndx == SHN_COMMON)
         return 0;
-    symbol_type = ELF64_ST_TYPE(symbol->st_info);
+    symbol_type = ELFW(ST_TYPE)(symbol->st_info);
     if (symbol_type == STT_GNU_IFUNC || symbol_type == STT_TLS)
         return 0;
     if (symbol->st_shndx == SHN_ABS) {
@@ -41531,26 +41537,26 @@ static int relocate_target_tunable_service(struct loaded_obj *obj)
         size_t count = loaded_rela_table_count(obj, table);
 
         for (size_t i = 0; i < count; i++) {
-            Elf64_Rela relocation;
-            const Elf64_Rela *rel = &relocation;
-            const Elf64_Sym *reference = NULL;
+            ElfW(Rela) relocation;
+            const ElfW(Rela) *rel = &relocation;
+            const ElfW(Sym) *reference = NULL;
             void *slot_pointer;
             uint64_t value;
             uint32_t type;
 
             if (!loaded_rela_read(obj, table, i, &relocation))
                 return -1;
-            type = ELF64_R_TYPE(rel->r_info);
+            type = ELFW(R_TYPE)(rel->r_info);
             if (validate_relocation_record_core(
                     obj, rel, &reference, &slot_pointer) < 0)
                 return -1;
             switch (type) {
             case 0:
-                if (ELF64_R_SYM(rel->r_info) != 0 || rel->r_addend != 0)
+                if (ELFW(R_SYM)(rel->r_info) != 0 || rel->r_addend != 0)
                     return -1;
                 break;
             case ARCH_RELOC_RELATIVE:
-                if (ELF64_R_SYM(rel->r_info) != 0 ||
+                if (ELFW(R_SYM)(rel->r_info) != 0 ||
                     !u64_add_i64_checked(obj->base, rel->r_addend, &value))
                     return -1;
                 relocation_store_u64(slot_pointer, value);
@@ -41564,7 +41570,7 @@ static int relocate_target_tunable_service(struct loaded_obj *obj)
                 relocation_store_u64(slot_pointer, value);
                 break;
             case ARCH_RELOC_IRELATIVE:
-                if (ELF64_R_SYM(rel->r_info) != 0 || rel->r_addend < 0 ||
+                if (ELFW(R_SYM)(rel->r_info) != 0 || rel->r_addend < 0 ||
                     !loaded_obj_vaddr_pointer(
                         obj, (uint64_t)rel->r_addend, 1, PF_X, NULL))
                     return -1;
@@ -41586,7 +41592,7 @@ static int relocate_target_tunable_service(struct loaded_obj *obj)
 static int initialize_target_x86_cpu_service_contract(
     const struct loaded_obj *obj)
 {
-    const Elf64_Sym *glro_symbol;
+    const ElfW(Sym) *glro_symbol;
     void *glro = NULL;
     void *wrapper = NULL;
     void *wrapper_file = NULL;
@@ -41612,7 +41618,7 @@ static int initialize_target_x86_cpu_service_contract(
             UNIQUE_DEFAULT_SYMBOL_FOUND ||
         !glro_symbol || glro_symbol->st_shndx == SHN_UNDEF ||
         glro_symbol->st_shndx >= SHN_LORESERVE ||
-        ELF64_ST_TYPE(glro_symbol->st_info) != STT_OBJECT ||
+        ELFW(ST_TYPE)(glro_symbol->st_info) != STT_OBJECT ||
         glro_symbol->st_size == 0 || glro_symbol->st_size > GLRO_SIZE ||
         glro_symbol->st_size > SIZE_MAX ||
         !loaded_obj_vaddr_pointer(
@@ -41641,7 +41647,7 @@ static int initialize_target_x86_cpu_service_contract(
     g_target_x86_service_glro_size = (size_t)glro_symbol->st_size;
     g_target_x86_cpu_wrapper = (target_x86_cpu_wrapper_fn)wrapper;
     {
-        const Elf64_Sym *threshold = NULL;
+        const ElfW(Sym) *threshold = NULL;
         void *address = NULL;
 
         if (unique_default_exported_symbol(
@@ -41649,7 +41655,7 @@ static int initialize_target_x86_cpu_service_contract(
                 UNIQUE_DEFAULT_SYMBOL_FOUND) {
             if (!threshold || threshold->st_shndx == SHN_UNDEF ||
                 threshold->st_shndx >= SHN_LORESERVE ||
-                ELF64_ST_TYPE(threshold->st_info) != STT_OBJECT ||
+                ELFW(ST_TYPE)(threshold->st_info) != STT_OBJECT ||
                 threshold->st_size != sizeof(uint64_t) ||
                 !loaded_obj_vaddr_pointer(
                     obj, threshold->st_value, sizeof(uint64_t), PF_R,
@@ -42040,7 +42046,7 @@ static void target_x86_cpu_probe_child(int result_fd, int result_read_fd,
      * to each data PT_LOAD only in this COW child: CPU initialization also
      * updates target-owned numeric state adjacent to _rtld_global_ro. */
     for (uint16_t i = 0; i < g_target_tunable_service.phdr_num; i++) {
-        const Elf64_Phdr *phdr = &g_target_tunable_service.phdr[i];
+        const ElfW(Phdr) *phdr = &g_target_tunable_service.phdr[i];
         uint64_t raw_start;
         uint64_t raw_end;
         uint64_t writable_end;
@@ -43025,7 +43031,7 @@ static int runtime_file_revision_matches(const struct stat *before,
  * Probe every file-backed segment with its exact requested protections, but
  * never dereference or retain the truncatable mapping. */
 static int runtime_probe_file_mapping_policy(
-    int fd, const Elf64_Phdr *ph,
+    int fd, const ElfW(Phdr) *ph,
     const struct dlfrz_gnu_property_profile *property_profile)
 {
     uint64_t page_offset;
@@ -43058,7 +43064,7 @@ static int runtime_probe_file_mapping_policy(
  * a malformed ELF identity/header.  Keep this classifier shared by the
  * cheap search-path probe and the full header reader so they cannot disagree
  * about OSABI, ABI version, architecture flags, or canonical padding. */
-static int runtime_dso_ehdr_compatible(const Elf64_Ehdr *eh)
+static int runtime_dso_ehdr_compatible(const ElfW(Ehdr) *eh)
 {
     if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0)
         return -1;
@@ -43068,15 +43074,15 @@ static int runtime_dso_ehdr_compatible(const Elf64_Ehdr *eh)
     /* glibc's searched-object admission treats only foreign ELF class and
      * architecture as a skippable ABI mismatch.  Test the class before
      * interpreting class-specific header fields; an ELF32 candidate does
-     * not lay those fields out like Elf64_Ehdr. */
-    if (eh->e_ident[EI_CLASS] != ELFCLASS64)
+     * not lay those fields out like ElfW(Ehdr). */
+    if (eh->e_ident[EI_CLASS] != DLFRZ_ELF_CLASS)
         return 0;
     for (size_t i = EI_PAD; i < EI_NIDENT; i++)
         if (eh->e_ident[i] != 0)
             return -1;
     if (eh->e_ehsize != sizeof(*eh) || eh->e_phnum == 0 ||
         eh->e_phnum == PN_XNUM ||
-        eh->e_phentsize != sizeof(Elf64_Phdr))
+        eh->e_phentsize != sizeof(ElfW(Phdr)))
         return -1;
     if (eh->e_machine != ARCH_ELF_MACHINE)
         return 0;
@@ -43089,15 +43095,15 @@ static int runtime_dso_ehdr_compatible(const Elf64_Ehdr *eh)
     return 1;
 }
 
-static int read_runtime_dso_headers(int fd, Elf64_Ehdr *eh,
-                                    Elf64_Phdr **ph_out,
+static int read_runtime_dso_headers(int fd, ElfW(Ehdr) *eh,
+                                    ElfW(Phdr) **ph_out,
                                     size_t *ph_size_out,
                                     uint64_t *file_size_out)
 {
     struct stat st;
     uint64_t phdr_bytes;
-    Elf64_Phdr *ph = MAP_FAILED;
-    const Elf64_Phdr *dynamic = NULL;
+    ElfW(Phdr) *ph = MAP_FAILED;
+    const ElfW(Phdr) *dynamic = NULL;
     unsigned int dynamic_count = 0;
     unsigned int load_count = 0;
     unsigned int gnu_stack_count = 0;
@@ -43110,7 +43116,7 @@ static int read_runtime_dso_headers(int fd, Elf64_Ehdr *eh,
         return -1;
     *file_size_out = (uint64_t)st.st_size;
     if (runtime_dso_ehdr_compatible(eh) != 1 ||
-        !u64_mul_checked(eh->e_phnum, sizeof(Elf64_Phdr), &phdr_bytes) ||
+        !u64_mul_checked(eh->e_phnum, sizeof(ElfW(Phdr)), &phdr_bytes) ||
         phdr_bytes > SIZE_MAX ||
         eh->e_phoff > *file_size_out ||
         phdr_bytes > *file_size_out - eh->e_phoff ||
@@ -43123,7 +43129,7 @@ static int read_runtime_dso_headers(int fd, Elf64_Ehdr *eh,
         goto fail;
 
     for (uint16_t i = 0; i < eh->e_phnum; i++) {
-        const Elf64_Phdr *header = &ph[i];
+        const ElfW(Phdr) *header = &ph[i];
 
         if (header->p_offset > *file_size_out ||
             header->p_filesz > *file_size_out - header->p_offset ||
@@ -43154,11 +43160,11 @@ static int read_runtime_dso_headers(int fd, Elf64_Ehdr *eh,
     if (load_count == 0 || dynamic_count != 1 || !dynamic ||
         gnu_stack_count != 1 ||
         dynamic->p_filesz == 0 ||
-        dynamic->p_filesz % sizeof(Elf64_Dyn) != 0)
+        dynamic->p_filesz % sizeof(ElfW(Dyn)) != 0)
         goto fail;
 
     for (uint16_t i = 0; i < eh->e_phnum; i++) {
-        const Elf64_Phdr *load = &ph[i];
+        const ElfW(Phdr) *load = &ph[i];
         uint64_t delta;
 
         if (load->p_type != PT_LOAD ||
@@ -43190,7 +43196,7 @@ fail:
     return -1;
 }
 
-static void release_runtime_dso_headers(Elf64_Phdr *ph, size_t ph_size)
+static void release_runtime_dso_headers(ElfW(Phdr) *ph, size_t ph_size)
 {
     if (ph)
         (void)munmap(ph, ph_size);
@@ -43201,8 +43207,8 @@ static void release_runtime_dso_headers(Elf64_Phdr *ph, size_t ph_size)
  * mismatches are skipped, while an explicit path and malformed files fail. */
 static int runtime_dso_fd_compatible(int fd)
 {
-    Elf64_Ehdr eh;
-    Elf64_Phdr *ph = NULL;
+    ElfW(Ehdr) eh;
+    ElfW(Phdr) *ph = NULL;
     size_t ph_size = 0;
     uint64_t file_size = 0;
     int compatible;
@@ -43237,10 +43243,10 @@ static int runtime_dso_fd_compatible(int fd)
  * TLS block" failure mode that callers already handle. */
 #define DL_DYNAMIC_READ_CHUNK_BYTES 4096U
 
-_Static_assert(DL_DYNAMIC_READ_CHUNK_BYTES % sizeof(Elf64_Dyn) == 0,
+_Static_assert(DL_DYNAMIC_READ_CHUNK_BYTES % sizeof(ElfW(Dyn)) == 0,
                "dynamic read chunks must contain complete entries");
 
-static int dynamic_has_static_tls_counted(int fd, const Elf64_Phdr *ph,
+static int dynamic_has_static_tls_counted(int fd, const ElfW(Phdr) *ph,
                                           uint16_t phnum,
                                           size_t *pread_count)
 {
@@ -43248,7 +43254,7 @@ static int dynamic_has_static_tls_counted(int fd, const Elf64_Phdr *ph,
      * if the object actually has a non-empty TLS template.  Some system
      * DSOs retain the flag while declaring zero TLS, which needs no new
      * static allocation. */
-    const Elf64_Phdr *dyn_ph = NULL;
+    const ElfW(Phdr) *dyn_ph = NULL;
     uint64_t tls_memsz = 0;
 
     if (pread_count)
@@ -43262,15 +43268,15 @@ static int dynamic_has_static_tls_counted(int fd, const Elf64_Phdr *ph,
     }
 
     if (dyn_ph->p_filesz == 0 ||
-        dyn_ph->p_filesz % sizeof(Elf64_Dyn) != 0 ||
+        dyn_ph->p_filesz % sizeof(ElfW(Dyn)) != 0 ||
         dyn_ph->p_offset > (uint64_t)INT64_MAX ||
         dyn_ph->p_filesz - 1 >
             (uint64_t)INT64_MAX - dyn_ph->p_offset)
         return -1;
 
     {
-        Elf64_Dyn entries[
-            DL_DYNAMIC_READ_CHUNK_BYTES / sizeof(Elf64_Dyn)];
+        ElfW(Dyn) entries[
+            DL_DYNAMIC_READ_CHUNK_BYTES / sizeof(ElfW(Dyn))];
         uint8_t *bytes = (uint8_t *)entries;
         uint64_t stream_offset = 0;
         size_t buffered = 0;
@@ -43295,9 +43301,9 @@ static int dynamic_has_static_tls_counted(int fd, const Elf64_Phdr *ph,
             stream_offset += (size_t)got;
             buffered += (size_t)got;
 
-            size_t complete = buffered / sizeof(Elf64_Dyn);
+            size_t complete = buffered / sizeof(ElfW(Dyn));
             for (size_t i = 0; i < complete; i++) {
-                Elf64_Dyn entry;
+                ElfW(Dyn) entry;
 
                 memcpy(&entry, bytes + i * sizeof(entry), sizeof(entry));
                 if (entry.d_tag == DT_NULL)
@@ -43307,7 +43313,7 @@ static int dynamic_has_static_tls_counted(int fd, const Elf64_Phdr *ph,
                     found = 1;
             }
             if (complete != 0) {
-                size_t consumed = complete * sizeof(Elf64_Dyn);
+                size_t consumed = complete * sizeof(ElfW(Dyn));
 
                 buffered -= consumed;
                 if (buffered != 0)
@@ -43322,7 +43328,7 @@ static int dynamic_has_static_tls_counted(int fd, const Elf64_Phdr *ph,
     }
 }
 
-static int dynamic_has_static_tls(int fd, const Elf64_Phdr *ph,
+static int dynamic_has_static_tls(int fd, const ElfW(Phdr) *ph,
                                   uint16_t phnum)
 {
     return dynamic_has_static_tls_counted(fd, ph, phnum, NULL);
@@ -43353,10 +43359,10 @@ static int dl_lazy_static_tls_admitted(const struct loaded_obj *obj,
             size_t count = loaded_rela_table_count(obj, table);
 
             for (size_t i = 0; i < count; i++) {
-                Elf64_Rela relocation;
-                const Elf64_Rela *rel = &relocation;
-                const Elf64_Sym *reference;
-                const Elf64_Sym *definition;
+                ElfW(Rela) relocation;
+                const ElfW(Rela) *rel = &relocation;
+                const ElfW(Sym) *reference;
+                const ElfW(Sym) *definition;
                 struct loaded_obj *owner = NULL;
                 uint32_t sym_index;
 
@@ -43364,9 +43370,9 @@ static int dl_lazy_static_tls_admitted(const struct loaded_obj *obj,
                     requires_static_tls = 1;
                     break;
                 }
-                if (ELF64_R_TYPE(rel->r_info) != ARCH_RELOC_TPOFF)
+                if (ELFW(R_TYPE)(rel->r_info) != ARCH_RELOC_TPOFF)
                     continue;
-                sym_index = ELF64_R_SYM(rel->r_info);
+                sym_index = ELFW(R_SYM)(rel->r_info);
                 reference = loaded_dynsym(obj, sym_index);
                 if (sym_index == 0) {
                     owner = (struct loaded_obj *)obj;
@@ -43385,7 +43391,7 @@ static int dl_lazy_static_tls_admitted(const struct loaded_obj *obj,
                 if (owner && owner->tls.memsz != 0 && owner->tls.tpoff != 0)
                     continue;
                 if (!definition && sym_index != 0 && reference &&
-                    ELF64_ST_BIND(reference->st_info) == STB_WEAK)
+                    ELFW(ST_BIND)(reference->st_info) == STB_WEAK)
                     continue;
                 requires_static_tls = 1;
                 break;
@@ -46890,7 +46896,7 @@ static int dl_transaction_discover_dependencies(void)
         }
 
         while (obj->dynamic && work->dynamic_cursor < obj->dynamic_count) {
-            const Elf64_Dyn *item =
+            const ElfW(Dyn) *item =
                 &obj->dynamic[work->dynamic_cursor++];
 
             if (item->d_tag != DT_NEEDED)
@@ -48704,8 +48710,8 @@ static struct loaded_obj *load_elf_from_file_fd(
         return NULL;
     }
 
-    Elf64_Ehdr ehdr;
-    Elf64_Phdr *phdr_buf;
+    ElfW(Ehdr) ehdr;
+    ElfW(Phdr) *phdr_buf;
     size_t phdr_size;
     uint64_t file_size;
 
@@ -48842,7 +48848,7 @@ static struct loaded_obj *load_elf_from_file_fd(
             continue;
         if (phdr_buf[i].p_filesz > 0) {
             if (runtime_pread_exact(
-                    fd, (void *)(base + phdr_buf[i].p_vaddr),
+                    fd, (void *)(uintptr_t)(base + phdr_buf[i].p_vaddr),
                     (size_t)phdr_buf[i].p_filesz,
                     phdr_buf[i].p_offset) < 0) {
                 munmap(reservation, (size_t)reservation_len);
@@ -48974,7 +48980,7 @@ static struct loaded_obj *load_elf_from_file_fd(
             return NULL;
         }
         obj->public_phdr =
-            (const Elf64_Phdr *)(uintptr_t)(base + phdr_vaddr);
+            (const ElfW(Phdr) *)(uintptr_t)(base + phdr_vaddr);
     } else {
         obj->public_phdr = phdr_buf;
     }
@@ -50034,7 +50040,7 @@ static int dl_lookup_handle_symbol(struct loaded_obj *root,
         return -1;
     for (uint16_t i = 0; i < root->lookup_scope_count; i++) {
         uint16_t index = root->lookup_scope_indices[i];
-        const Elf64_Sym *sym;
+        const ElfW(Sym) *sym;
         struct loaded_obj *owner;
 
         if (index >= g_nobj)
@@ -50091,7 +50097,7 @@ static int dl_lookup_order_symbol(const uint16_t *order, uint16_t count,
 
     for (uint16_t position = 0; position < count; position++) {
         uint16_t index = order[position];
-        const Elf64_Sym *sym;
+        const ElfW(Sym) *sym;
         struct loaded_obj *owner;
 
         if (index >= g_nobj)
@@ -50151,7 +50157,7 @@ static void *my_dlsym_locked(void *handle, const char *symbol,
         }
         for (uint16_t position = first; position < count; position++) {
             uint16_t i = order[position];
-            const Elf64_Sym *sym = lookup_dlsym_symbol_query(
+            const ElfW(Sym) *sym = lookup_dlsym_symbol_query(
                 &g_all_objs[i], &query);
             struct loaded_obj *owner = &g_all_objs[i];
             uint64_t addr;
@@ -50317,7 +50323,7 @@ static void *my_dlvsym_locked(void *handle, const char *symbol,
         }
         for (uint16_t position = first; position < count; position++) {
             uint16_t index = order[position];
-            const Elf64_Sym *sym = lookup_versioned_symbol_mode_query(
+            const ElfW(Sym) *sym = lookup_versioned_symbol_mode_query(
                 &g_all_objs[index], &query, &version_query, 0, 1, NULL);
             struct loaded_obj *owner = &g_all_objs[index];
             uint64_t addr;
@@ -50427,7 +50433,7 @@ static void *my_dlvsym_locked(void *handle, const char *symbol,
         if (scoped > 0) {
             for (uint16_t position = 0; position < count; position++) {
                 uint16_t index = order[position];
-                const Elf64_Sym *sym =
+                const ElfW(Sym) *sym =
                     lookup_versioned_symbol_mode_query(
                         &g_all_objs[index], &query, &version_query,
                         0, 1, NULL);
@@ -50469,7 +50475,7 @@ static void *my_dlvsym_locked(void *handle, const char *symbol,
     }
 
     for (int i = 0; i < g_nobj; i++) {
-        const Elf64_Sym *sym;
+        const ElfW(Sym) *sym;
         struct loaded_obj *owner;
 
         if (!dl_object_is_visible(&g_all_objs[i]))
@@ -50535,7 +50541,7 @@ enum dladdr_symbol_scan {
 };
 
 static int dladdr_symbol_is_candidate(const struct loaded_obj *obj,
-                                      const Elf64_Sym *symbol,
+                                      const ElfW(Sym) *symbol,
                                       enum dladdr_symbol_scan scan)
 {
     unsigned int binding;
@@ -50543,8 +50549,8 @@ static int dladdr_symbol_is_candidate(const struct loaded_obj *obj,
 
     if (!obj || !symbol)
         return 0;
-    binding = ELF64_ST_BIND(symbol->st_info);
-    type = ELF64_ST_TYPE(symbol->st_info);
+    binding = ELFW(ST_BIND)(symbol->st_info);
+    type = ELFW(ST_TYPE)(symbol->st_info);
     if (scan == DLADDR_SCAN_MUSL_LINEAR) {
         if (binding != STB_GLOBAL && binding != STB_WEAK &&
             binding != STB_GNU_UNIQUE)
@@ -50572,11 +50578,11 @@ static int dladdr_symbol_is_candidate(const struct loaded_obj *obj,
 }
 
 static void dladdr_consider_symbol(const struct loaded_obj *obj,
-                                   const Elf64_Sym *symbol,
+                                   const ElfW(Sym) *symbol,
                                    enum dladdr_symbol_scan scan,
                                    uintptr_t address,
                                    const char **best_name,
-                                   const Elf64_Sym **best_symbol,
+                                   const ElfW(Sym) **best_symbol,
                                    uintptr_t *best_address)
 {
     const char *name;
@@ -50612,7 +50618,7 @@ static void dladdr_consider_symbol(const struct loaded_obj *obj,
 static void dladdr_scan_symbols(const struct loaded_obj *obj,
                                 uintptr_t address,
                                 const char **best_name,
-                                const Elf64_Sym **best_symbol,
+                                const ElfW(Sym) **best_symbol,
                                 uintptr_t *best_address)
 {
     if (g_is_musl_runtime) {
@@ -50682,8 +50688,8 @@ static void dladdr_scan_symbols(const struct loaded_obj *obj,
 struct dladdr_virtual_symbol {
     uintptr_t replacement;
     const struct loaded_obj *owner;
-    const Elf64_Sym *provider_symbol;
-    Elf64_Sym absolute_symbol;
+    const ElfW(Sym) *provider_symbol;
+    ElfW(Sym) absolute_symbol;
 };
 
 static struct dladdr_virtual_symbol
@@ -50698,9 +50704,9 @@ static size_t g_dladdr_virtual_symbol_count;
  * st_value == dli_saddr instead of returning a real libc symbol whose value
  * describes different code.  Entries are append-only under the loader lock,
  * so pointers returned through RTLD_DL_SYMENT remain lifetime-stable. */
-static const Elf64_Sym *dladdr_virtual_symbol(
+static const ElfW(Sym) *dladdr_virtual_symbol(
     uintptr_t replacement, const struct loaded_obj *owner,
-    const Elf64_Sym *provider_symbol)
+    const ElfW(Sym) *provider_symbol)
 {
     struct dladdr_virtual_symbol *entry;
 
@@ -50738,16 +50744,16 @@ static const Elf64_Sym *dladdr_virtual_symbol(
 static int dladdr_loader_override_match_in(
     const struct loaded_obj *target_libc, const struct stub_sym *table,
     uintptr_t address, Dl_info *info,
-    struct loaded_obj **object_out, const Elf64_Sym **symbol_out)
+    struct loaded_obj **object_out, const ElfW(Sym) **symbol_out)
 {
     if (!table || !target_libc)
         return 0;
     for (const struct stub_sym *candidate = table;
          candidate->name; candidate++) {
         struct symbol_lookup_query query;
-        const Elf64_Sym *symbol;
-        const Elf64_Sym *best_symbol = NULL;
-        const Elf64_Sym *virtual_symbol;
+        const ElfW(Sym) *symbol;
+        const ElfW(Sym) *best_symbol = NULL;
+        const ElfW(Sym) *virtual_symbol;
         const char *symbol_name;
         const char *best_name = NULL;
         enum relocation_special_provider provider;
@@ -50812,7 +50818,7 @@ static int dladdr_loader_override_match_in(
 
 static int dladdr_loader_override_match(
     const struct stub_sym *table, uintptr_t address, Dl_info *info,
-    struct loaded_obj **object_out, const Elf64_Sym **symbol_out)
+    struct loaded_obj **object_out, const ElfW(Sym) **symbol_out)
 {
     const struct loaded_obj *target_libc =
         vfs_target_libc(g_all_objs, g_nobj);
@@ -50843,7 +50849,7 @@ static int dladdr_loader_override_match(
 
 static int dladdr_loader_override_query(
     uintptr_t address, Dl_info *info, struct loaded_obj **object_out,
-    const Elf64_Sym **symbol_out)
+    const ElfW(Sym) **symbol_out)
 {
     if (dladdr_loader_override_match(
             g_overrides, address, info, object_out, symbol_out))
@@ -50857,12 +50863,12 @@ static int dladdr_loader_override_query(
  * a target-libc-private symbol object. */
 static int my_dladdr_query_locked(const void *address_ptr, Dl_info *info,
                                   struct loaded_obj **object_out,
-                                  const Elf64_Sym **symbol_out)
+                                  const ElfW(Sym) **symbol_out)
 {
     uintptr_t address = (uintptr_t)address_ptr;
     struct loaded_obj *obj = NULL;
     const char *best_name = NULL;
-    const Elf64_Sym *best_symbol = NULL;
+    const ElfW(Sym) *best_symbol = NULL;
     uintptr_t best_address = 0;
 
     if (object_out)
@@ -50936,7 +50942,7 @@ static int my_dladdr1(const void *address_ptr, Dl_info *info,
                       void **extra_info, int flags)
 {
     struct loaded_obj *obj = NULL;
-    const Elf64_Sym *symbol = NULL;
+    const ElfW(Sym) *symbol = NULL;
     int result = 0;
     runtime_loader_lock_token lock_token =
         runtime_loader_lock_acquire();
@@ -51257,14 +51263,14 @@ static void glibc_split_dl_close(void *map)
 struct glibc_split_symbol_block {
     struct glibc_split_symbol_block *next;
     size_t used;
-    Elf64_Sym symbols[128];
+    ElfW(Sym) symbols[128];
 };
 static struct glibc_split_symbol_block g_glibc_split_first_symbols;
 
-static const Elf64_Sym *glibc_split_absolute_symbol(uint64_t address)
+static const ElfW(Sym) *glibc_split_absolute_symbol(uint64_t address)
 {
     struct glibc_split_symbol_block *block = &g_glibc_split_first_symbols;
-    Elf64_Sym *symbol;
+    ElfW(Sym) *symbol;
 
     for (;;) {
         for (size_t i = 0; i < block->used; i++)
@@ -51286,14 +51292,14 @@ static const Elf64_Sym *glibc_split_absolute_symbol(uint64_t address)
         block = block->next;
     }
     symbol = &block->symbols[block->used++];
-    symbol->st_info = ELF64_ST_INFO(STB_GLOBAL, STT_FUNC);
+    symbol->st_info = ELFW(ST_INFO)(STB_GLOBAL, STT_FUNC);
     symbol->st_shndx = SHN_ABS;
     symbol->st_value = address;
     return symbol;
 }
 
 static void *glibc_split_lookup_symbol(
-    const char *name, void *map, const Elf64_Sym **reference,
+    const char *name, void *map, const ElfW(Sym) **reference,
     void **scope, const void *version, int type_class, int flags,
     void *skip_map)
 {
@@ -51319,7 +51325,7 @@ static void *glibc_split_lookup_symbol(
  * time and gettimeofday, with the map standing for the vDSO.  Everything
  * else goes through the dlfcn hook. */
 static void *glibc_vdso_lookup_symbol(
-    const char *name, void *map, const Elf64_Sym **reference,
+    const char *name, void *map, const ElfW(Sym) **reference,
     void **scope, const void *version, int type_class, int flags,
     void *skip_map)
 {
@@ -51396,11 +51402,11 @@ static void write_perf_map(void)
         if (!obj->dynsym || !obj->dynstr) continue;
 
         for (uint32_t s = 0; s < obj->dynsym_count; s++) {
-            const Elf64_Sym *sym = loaded_dynsym(obj, s);
+            const ElfW(Sym) *sym = loaded_dynsym(obj, s);
             const char *name;
 
             if (!sym) continue;
-            unsigned char stype = ELF64_ST_TYPE(sym->st_info);
+            unsigned char stype = ELFW(ST_TYPE)(sym->st_info);
             if (stype != STT_FUNC && stype != STT_GNU_IFUNC) continue;
             if (sym->st_value == 0 || sym->st_shndx == SHN_UNDEF) continue;
 
@@ -51560,7 +51566,7 @@ static uintptr_t get_auxval(char **envp, unsigned long type)
     char **p = envp;
     while (*p) p++;
     p++;  /* skip NULL terminator of envp */
-    Elf64_auxv_t *a = (Elf64_auxv_t *)p;
+    ElfW(auxv_t) *a = (ElfW(auxv_t) *)p;
     while (a->a_type != AT_NULL) {
         if (a->a_type == type) return a->a_un.a_val;
         a++;
@@ -51579,7 +51585,7 @@ static int initialize_bootstrap_introspection(char **envp)
     uintptr_t phdr_address = get_auxval(envp, AT_PHDR);
     uintptr_t phnum_value = get_auxval(envp, AT_PHNUM);
     uintptr_t phent_value = get_auxval(envp, AT_PHENT);
-    const Elf64_Phdr *phdr;
+    const ElfW(Phdr) *phdr;
     size_t phdr_bytes;
     uintptr_t map_start = UINTPTR_MAX;
     uintptr_t map_end = 0;
@@ -51588,17 +51594,17 @@ static int initialize_bootstrap_introspection(char **envp)
 
     memset(obj, 0, sizeof(*obj));
     if (!phdr_address || phnum_value == 0 || phnum_value > UINT16_MAX ||
-        phent_value != sizeof(Elf64_Phdr) ||
-        (phdr_address & (_Alignof(Elf64_Phdr) - 1)) != 0 ||
-        phnum_value > SIZE_MAX / sizeof(Elf64_Phdr))
+        phent_value != sizeof(ElfW(Phdr)) ||
+        (phdr_address & (_Alignof(ElfW(Phdr)) - 1)) != 0 ||
+        phnum_value > SIZE_MAX / sizeof(ElfW(Phdr)))
         return 0;
-    phdr_bytes = (size_t)phnum_value * sizeof(Elf64_Phdr);
+    phdr_bytes = (size_t)phnum_value * sizeof(ElfW(Phdr));
     if (phdr_bytes > UINTPTR_MAX - phdr_address)
         return 0;
-    phdr = (const Elf64_Phdr *)phdr_address;
+    phdr = (const ElfW(Phdr) *)phdr_address;
 
     for (size_t i = 0; i < (size_t)phnum_value; i++) {
-        const Elf64_Phdr *load = &phdr[i];
+        const ElfW(Phdr) *load = &phdr[i];
         uint64_t alignment;
         uintptr_t start;
         uintptr_t end;
@@ -51671,12 +51677,12 @@ static int direct_page_size_from_auxv(char **envp, uint64_t *page_size_out)
     return 1;
 }
 
-static Elf64_auxv_t *get_auxv_ptr(char **envp)
+static ElfW(auxv_t) *get_auxv_ptr(char **envp)
 {
     char **p = envp;
     while (*p) p++;
     p++;
-    return (Elf64_auxv_t *)p;
+    return (ElfW(auxv_t) *)p;
 }
 
 /* The bootstrap was entered by the kernel with the same argc/argv/envp that
@@ -51690,7 +51696,7 @@ static uintptr_t *validated_initial_stack(int argc, char **argv, char **envp)
     uintptr_t argv_address;
     uintptr_t envp_address;
     uintptr_t initial_address;
-    uintptr_t vector_bytes;
+    uint64_t vector_bytes;
     uintptr_t *initial_sp;
 
     if (argc < 0 || !argv || !envp)
@@ -51722,16 +51728,16 @@ static int rewrite_target_auxv(char **envp, uintptr_t phdr, int phnum,
     struct auxv_rewrite {
         unsigned long type;
         uintptr_t value;
-        Elf64_auxv_t *slot;
+        ElfW(auxv_t) *slot;
     } rewrites[] = {
         { AT_PHDR, phdr, NULL },
         { AT_PHNUM, (uintptr_t)phnum, NULL },
-        { AT_PHENT, sizeof(Elf64_Phdr), NULL },
+        { AT_PHENT, sizeof(ElfW(Phdr)), NULL },
         { AT_BASE, at_base, NULL },
         { AT_ENTRY, at_entry, NULL },
         { AT_RANDOM, at_random, NULL },
     };
-    Elf64_auxv_t *auxv;
+    ElfW(auxv_t) *auxv;
     int terminated = 0;
 
     if (!envp || !phdr || phnum <= 0 || !at_entry || !at_random)
@@ -51853,11 +51859,11 @@ static uintptr_t setup_tls(struct loaded_obj *objs, int nobj,
     for (int oi = 0; oi < nobj; oi++) {
         /* Find the matching manifest index */
         int mi = idx_map[oi];
-        const Elf64_Phdr *phdrs = objs[oi].phdr;
+        const ElfW(Phdr) *phdrs = objs[oi].phdr;
 
         if (!phdrs || objs[oi].phdr_num != metas[mi].phdr_num ||
             !address_has_alignment((uintptr_t)phdrs,
-                                   _Alignof(Elf64_Phdr))) {
+                                   _Alignof(ElfW(Phdr)))) {
             ldr_err("invalid retained program headers in", objs[oi].name);
             return 0;
         }
@@ -52392,10 +52398,10 @@ static void copy_tdata(struct loaded_obj *objs, int nobj, uintptr_t tp)
 {
     for (int oi = 0; oi < nobj; oi++) {
         if (objs[oi].tls.memsz == 0) continue;
-        uint8_t *dst = (uint8_t *)(tp + objs[oi].tls.tpoff);
+        uint8_t *dst = (uint8_t *)(uintptr_t)(tp + objs[oi].tls.tpoff);
         if (objs[oi].tls.filesz != 0) {
-            const uint8_t *src = (const uint8_t *)(objs[oi].base +
-                                                   objs[oi].tls.vaddr);
+            const uint8_t *src = (const uint8_t *)(uintptr_t)(
+                objs[oi].base + objs[oi].tls.vaddr);
             memcpy(dst, src, objs[oi].tls.filesz);
         }
         if (objs[oi].tls.memsz > objs[oi].tls.filesz) {

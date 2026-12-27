@@ -1,21 +1,21 @@
 #ifndef DLFREEZE_ELF_PARSER_H
 #define DLFREEZE_ELF_PARSER_H
 
-#include <elf.h>
+#include "elf_class.h"
 #include <stddef.h>
 
 struct elf_version_requirement {
     char    *file;              /* pointer into elf_info's string snapshot */
     char    *name;              /* pointer into elf_info's string snapshot */
     uint32_t hash;              /* validated ELF version-name hash */
-    uint16_t flags;             /* exact Elf64_Vernaux vna_flags */
+    uint16_t flags;             /* exact ElfW(Vernaux) vna_flags */
     uint16_t index;             /* validated 15-bit version index */
 };
 
 struct elf_version_definition {
     char    *name;              /* pointer into elf_info's string snapshot */
     uint32_t hash;              /* validated ELF version-name hash */
-    uint16_t flags;             /* exact Elf64_Verdef vd_flags */
+    uint16_t flags;             /* exact ElfW(Verdef) vd_flags */
     uint16_t index;             /* validated 15-bit version index */
 };
 

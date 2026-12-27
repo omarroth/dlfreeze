@@ -27,7 +27,7 @@
 #include <sys/statvfs.h>
 #include <sys/vfs.h>
 #include <stdint.h>
-#include <elf.h>
+#include "elf_class.h"
 
 #include "common.h"
 #include "load_segments.h"
@@ -1756,13 +1756,13 @@ fail:
 
 static int bs_detect_secure_mode(char **envp)
 {
-    Elf64_auxv_t *auxv;
+    ElfW(auxv_t) *auxv;
 
     if (!envp)
         return 1;
     while (*envp)
         envp++;
-    auxv = (Elf64_auxv_t *)(envp + 1);
+    auxv = (ElfW(auxv_t) *)(envp + 1);
     for (size_t i = 0; i < 256; i++, auxv++) {
         if (auxv->a_type == AT_SECURE)
             return auxv->a_un.a_val != 0;
@@ -2314,7 +2314,7 @@ static int bs_live_phdr_table_from_env(
     const unsigned char *auxv_bytes =
         (const unsigned char *)(envp + env_count + 1);
     for (size_t i = 0; i < BS_MAX_AUXV_ENTRIES; i++) {
-        Elf64_auxv_t entry;
+        ElfW(auxv_t) entry;
 
         memcpy(&entry, auxv_bytes + i * sizeof(entry), sizeof(entry));
         if (entry.a_type == AT_NULL) {
@@ -2340,7 +2340,7 @@ static int bs_live_phdr_table_from_env(
     }
     if (!terminated || seen != required || !phdr_address ||
         phdr_count == 0 || phdr_count > UINT16_MAX ||
-        phdr_size != sizeof(Elf64_Phdr) ||
+        phdr_size != sizeof(ElfW(Phdr)) ||
         phdr_count > (UINTPTR_MAX - phdr_address) / phdr_size)
         return 0;
 
@@ -2352,7 +2352,7 @@ static int bs_live_phdr_table_from_env(
 }
 
 static int bs_live_phdr_read(const struct bs_live_phdr_table *table,
-                             size_t index, Elf64_Phdr *phdr)
+                             size_t index, ElfW(Phdr) *phdr)
 {
     size_t offset;
     uintptr_t bytes_address;
@@ -2376,14 +2376,14 @@ static int bs_live_phdr_table_size(const struct bs_live_phdr_table *table,
 {
     if (!table || !size_out || !table->bytes || table->count == 0 ||
         table->count > UINT16_MAX ||
-        table->entsize != sizeof(Elf64_Phdr) ||
+        table->entsize != sizeof(ElfW(Phdr)) ||
         table->count > UINT64_MAX / table->entsize)
         return 0;
     *size_out = (uint64_t)table->count * table->entsize;
     return *size_out != 0;
 }
 
-static int bs_load_geometry_valid(const Elf64_Phdr *load)
+static int bs_load_geometry_valid(const ElfW(Phdr) *load)
 {
     uint64_t alignment;
 
@@ -2402,7 +2402,7 @@ static int bs_load_geometry_valid(const Elf64_Phdr *load)
     return 1;
 }
 
-static int bs_range_within_load_file(const Elf64_Phdr *load,
+static int bs_range_within_load_file(const ElfW(Phdr) *load,
                                      uint64_t file_offset,
                                      uint64_t virtual_address,
                                      uint64_t size)
@@ -2422,7 +2422,7 @@ static int bs_range_within_load_file(const Elf64_Phdr *load,
            size <= load->p_filesz - file_delta;
 }
 
-static int bs_phdr_segment_geometry_valid(const Elf64_Phdr *phdr,
+static int bs_phdr_segment_geometry_valid(const ElfW(Phdr) *phdr,
                                           uint64_t table_size)
 {
     uint64_t alignment;
@@ -2449,7 +2449,7 @@ static int bs_phdr_segment_geometry_valid(const Elf64_Phdr *phdr,
 static int bs_live_phdr_load_bias(const struct bs_live_phdr_table *table,
                                   uint64_t *load_bias_out)
 {
-    Elf64_Phdr phdr_segment;
+    ElfW(Phdr) phdr_segment;
     uint64_t table_size;
     uint64_t load_bias = 0;
     size_t phdr_segment_count = 0;
@@ -2461,7 +2461,7 @@ static int bs_live_phdr_load_bias(const struct bs_live_phdr_table *table,
         return 0;
     memset(&phdr_segment, 0, sizeof(phdr_segment));
     for (size_t i = 0; i < table->count; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
 
         if (!bs_live_phdr_read(table, i, &phdr))
             return 0;
@@ -2485,7 +2485,7 @@ static int bs_live_phdr_load_bias(const struct bs_live_phdr_table *table,
             return 0;
 
         for (size_t i = 0; i < table->count; i++) {
-            Elf64_Phdr load;
+            ElfW(Phdr) load;
 
             if (!bs_live_phdr_read(table, i, &load))
                 return 0;
@@ -2500,7 +2500,7 @@ static int bs_live_phdr_load_bias(const struct bs_live_phdr_table *table,
         /* Fixed-address executables commonly omit PT_PHDR.  Bias zero is
          * proven only when the live table lies in one readable file extent. */
         for (size_t i = 0; i < table->count; i++) {
-            Elf64_Phdr load;
+            ElfW(Phdr) load;
 
             if (!bs_live_phdr_read(table, i, &load))
                 return 0;
@@ -2540,7 +2540,7 @@ static int bs_mapped_range_is_readable(
      * PT_PHDR.  Static PIEs provide PT_PHDR, allowing the same check after
      * relocation by the kernel. */
     for (size_t i = 0; i < table->count; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
         uint64_t segment_start;
         uint64_t segment_end;
 
@@ -2579,7 +2579,7 @@ static int bs_mapped_payload_file_translation(
         return 0;
 
     for (size_t i = 0; i < table->count; i++) {
-        Elf64_Phdr load;
+        ElfW(Phdr) load;
         uint64_t delta;
         uint64_t expected_address;
 
@@ -3363,8 +3363,8 @@ static int payload_descriptor_numbers_valid(uint64_t payload_vaddr,
     return payload_vaddr != 0 && payload_foff != 0 &&
            payload_filesz >= sizeof(struct dlfrz_footer) &&
            payload_vaddr <= UINTPTR_MAX &&
-           payload_vaddr % _Alignof(Elf64_Ehdr) == 0 &&
-           payload_foff % _Alignof(Elf64_Ehdr) == 0 &&
+           payload_vaddr % _Alignof(ElfW(Ehdr)) == 0 &&
+           payload_foff % _Alignof(ElfW(Ehdr)) == 0 &&
            payload_filesz <= UINTPTR_MAX - (uintptr_t)payload_vaddr &&
            payload_filesz <= UINT64_MAX - payload_foff;
 }
@@ -3764,12 +3764,12 @@ static int direct_elf_metadata_is_valid(
         return 0;
     if (entry->data_offset < mem_foff ||
         !embedded_address_aligned(mem, mem_foff, entry->data_offset,
-                                  _Alignof(Elf64_Ehdr)) ||
-        entry->data_size < sizeof(Elf64_Ehdr))
+                                  _Alignof(ElfW(Ehdr))) ||
+        entry->data_size < sizeof(ElfW(Ehdr)))
         return 0;
 
     const uint8_t *elf = mem + (entry->data_offset - mem_foff);
-    const Elf64_Ehdr *ehdr = (const Elf64_Ehdr *)elf;
+    const ElfW(Ehdr) *ehdr = (const ElfW(Ehdr) *)elf;
 #if defined(__x86_64__)
         const uint16_t expected_machine = EM_X86_64;
 #elif defined(__aarch64__)
@@ -3779,7 +3779,7 @@ static int direct_elf_metadata_is_valid(
 #endif
 
         if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
-            ehdr->e_ident[EI_CLASS] != ELFCLASS64 ||
+            ehdr->e_ident[EI_CLASS] != DLFRZ_ELF_CLASS ||
             ehdr->e_ident[EI_DATA] != ELFDATA2LSB ||
             ehdr->e_ident[EI_VERSION] != EV_CURRENT ||
             (ehdr->e_ident[EI_OSABI] != ELFOSABI_NONE &&
@@ -3794,19 +3794,19 @@ static int direct_elf_metadata_is_valid(
               meta->base_addr != 0)) ||
             (ehdr->e_type == ET_DYN && meta->base_addr == 0) ||
             ehdr->e_ehsize != sizeof(*ehdr) ||
-            ehdr->e_phentsize != sizeof(Elf64_Phdr) ||
+            ehdr->e_phentsize != sizeof(ElfW(Phdr)) ||
             ehdr->e_phnum == 0 || ehdr->e_phnum == PN_XNUM ||
             meta->phdr_num != ehdr->e_phnum ||
             meta->phdr_entsz != ehdr->e_phentsize ||
             ehdr->e_phoff > entry->data_size ||
             (uint64_t)ehdr->e_phnum >
-                (entry->data_size - ehdr->e_phoff) / sizeof(Elf64_Phdr))
+                (entry->data_size - ehdr->e_phoff) / sizeof(ElfW(Phdr)))
             return 0;
         for (size_t ident = EI_PAD; ident < EI_NIDENT; ident++)
             if (ehdr->e_ident[ident] != 0)
                 return 0;
 
-        /* e_phoff is not required to have Elf64_Phdr alignment.  Consume
+        /* e_phoff is not required to have ElfW(Phdr) alignment.  Consume
          * the bounded file table as bytes and copy each entry into aligned
          * local storage before interpreting it. */
         const uint8_t *phdrs = elf + ehdr->e_phoff;
@@ -3828,23 +3828,23 @@ static int direct_elf_metadata_is_valid(
          * presence guards with the whole-structure assignments below.  Keep
          * the inactive states defined as well; they are never consumed, but
          * doing so makes that invariant explicit to every supported compiler. */
-        Elf64_Phdr tls_phdr = {0};
+        ElfW(Phdr) tls_phdr = {0};
         int have_tls_phdr = 0;
-        Elf64_Phdr dynamic_phdr = {0};
+        ElfW(Phdr) dynamic_phdr = {0};
         int have_dynamic_phdr = 0;
-        Elf64_Phdr self_phdr = {0};
+        ElfW(Phdr) self_phdr = {0};
         int have_self_phdr = 0;
         uint64_t phdr_file_end;
 
         if (!u64_add_checked(
                 ehdr->e_phoff,
-                (uint64_t)ehdr->e_phnum * sizeof(Elf64_Phdr),
+                (uint64_t)ehdr->e_phnum * sizeof(ElfW(Phdr)),
                 &phdr_file_end))
             return 0;
 
         for (uint16_t p = 0; p < ehdr->e_phnum; p++) {
-            Elf64_Phdr ph_storage;
-            const Elf64_Phdr *ph = &ph_storage;
+            ElfW(Phdr) ph_storage;
+            const ElfW(Phdr) *ph = &ph_storage;
 
             memcpy(&ph_storage, phdrs + (size_t)p * ehdr->e_phentsize,
                    sizeof(ph_storage));
@@ -3946,8 +3946,8 @@ static int direct_elf_metadata_is_valid(
                 int template_contained = 0;
 
                 for (uint16_t p = 0; p < ehdr->e_phnum; p++) {
-                    Elf64_Phdr load_storage;
-                    const Elf64_Phdr *load = &load_storage;
+                    ElfW(Phdr) load_storage;
+                    const ElfW(Phdr) *load = &load_storage;
                     uint64_t delta;
 
                     memcpy(&load_storage,
@@ -3976,7 +3976,7 @@ static int direct_elf_metadata_is_valid(
         int phdr_has_canonical_mapping =
             phdr_vaddr != UINT64_MAX && phdr_translation_readable &&
             phdr_vaddr < DLFRZ_PHDR_EXTERNAL &&
-            phdr_vaddr % _Alignof(Elf64_Phdr) == 0;
+            phdr_vaddr % _Alignof(ElfW(Phdr)) == 0;
         int phdr_is_external = meta->phdr_off == DLFRZ_PHDR_EXTERNAL;
 
         if (lo >= hi || phdr_translation_ambiguous ||
@@ -3985,9 +3985,9 @@ static int direct_elf_metadata_is_valid(
               self_phdr.p_offset != ehdr->e_phoff ||
               self_phdr.p_vaddr != phdr_vaddr ||
               self_phdr.p_filesz !=
-                  (uint64_t)ehdr->e_phnum * sizeof(Elf64_Phdr) ||
+                  (uint64_t)ehdr->e_phnum * sizeof(ElfW(Phdr)) ||
               self_phdr.p_memsz !=
-                  (uint64_t)ehdr->e_phnum * sizeof(Elf64_Phdr) ||
+                  (uint64_t)ehdr->e_phnum * sizeof(ElfW(Phdr)) ||
               !(self_phdr.p_flags & PF_R) ||
               (self_phdr.p_align > 1 &&
                ((self_phdr.p_align & (self_phdr.p_align - 1)) != 0 ||
@@ -4333,7 +4333,7 @@ static int bs_startup_mremap_range(
     const uint8_t *mem, uint64_t mem_foff,
     const struct dlfrz_entry *entry,
     const struct dlfrz_lib_meta *meta,
-    const Elf64_Phdr *load, uint64_t page_size,
+    const ElfW(Phdr) *load, uint64_t page_size,
     struct bs_mremap_range *range)
 {
     uint64_t page_mask;
@@ -4450,7 +4450,7 @@ static int bs_startup_mremap_collect(
     for (uint32_t i = 0; i < num_entries; i++) {
         const struct dlfrz_entry *entry = &entries[i];
         const struct dlfrz_lib_meta *meta = &metas[i];
-        const Elf64_Ehdr *ehdr;
+        const ElfW(Ehdr) *ehdr;
         uint64_t entry_delta;
         int duplicate = 0;
 
@@ -4476,18 +4476,18 @@ static int bs_startup_mremap_collect(
         if (entry_delta > UINTPTR_MAX ||
             (uintptr_t)mem > UINTPTR_MAX - (uintptr_t)entry_delta)
             return 0;
-        ehdr = (const Elf64_Ehdr *)
+        ehdr = (const ElfW(Ehdr) *)
             ((uintptr_t)mem + (uintptr_t)entry_delta);
-        if (ehdr->e_phentsize != sizeof(Elf64_Phdr) ||
+        if (ehdr->e_phentsize != sizeof(ElfW(Phdr)) ||
             ehdr->e_phnum == 0 || ehdr->e_phnum == PN_XNUM ||
             ehdr->e_phoff > entry->data_size ||
             (uint64_t)ehdr->e_phnum >
                 (entry->data_size - ehdr->e_phoff) /
-                    sizeof(Elf64_Phdr))
+                    sizeof(ElfW(Phdr)))
             return 0;
 
         for (uint16_t p = 0; p < ehdr->e_phnum; p++) {
-            Elf64_Phdr load;
+            ElfW(Phdr) load;
             struct bs_mremap_range range;
             int eligible;
 

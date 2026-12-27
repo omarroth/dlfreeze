@@ -21,7 +21,7 @@
 static int probe_image_meta(const struct dlfrz_runtime_image *image,
                             struct dlfrz_lib_meta *meta)
 {
-    Elf64_Ehdr ehdr;
+    ElfW(Ehdr) ehdr;
     uint64_t low = UINT64_MAX;
     uint64_t high = 0;
     int have_phdr = 0;
@@ -30,18 +30,18 @@ static int probe_image_meta(const struct dlfrz_runtime_image *image,
         return -1;
     memcpy(&ehdr, image->bytes, sizeof(ehdr));
     if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_CLASS] != DLFRZ_ELF_CLASS ||
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr.e_type != ET_DYN ||
-        ehdr.e_phentsize != sizeof(Elf64_Phdr) ||
+        ehdr.e_phentsize != sizeof(ElfW(Phdr)) ||
         ehdr.e_phnum == 0 || ehdr.e_phnum == PN_XNUM ||
         ehdr.e_phoff > image->size ||
         ehdr.e_phnum >
-            (image->size - ehdr.e_phoff) / sizeof(Elf64_Phdr))
+            (image->size - ehdr.e_phoff) / sizeof(ElfW(Phdr)))
         return -1;
     for (size_t i = 0; i < ehdr.e_phnum; i++) {
-        uint64_t table_size = (uint64_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
-        Elf64_Phdr phdr;
+        uint64_t table_size = (uint64_t)ehdr.e_phnum * sizeof(ElfW(Phdr));
+        ElfW(Phdr) phdr;
         uint64_t end = 0;
 
         memcpy(&phdr, image->bytes + ehdr.e_phoff + i * sizeof(phdr),

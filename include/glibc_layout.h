@@ -1,7 +1,7 @@
 #ifndef DLFREEZE_GLIBC_LAYOUT_H
 #define DLFREEZE_GLIBC_LAYOUT_H
 
-#include <elf.h>
+#include "elf_class.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -308,8 +308,8 @@ dlfrz_glibc_layout_lookup(uint16_t machine, uint64_t glro_size,
 
 static inline int
 dlfrz_glibc_read_phdr(const unsigned char *elf, size_t elf_size,
-                      const Elf64_Ehdr *ehdr, uint16_t index,
-                      Elf64_Phdr *phdr)
+                      const ElfW(Ehdr) *ehdr, uint16_t index,
+                      ElfW(Phdr) *phdr)
 {
     size_t offset;
 
@@ -327,14 +327,14 @@ dlfrz_glibc_read_phdr(const unsigned char *elf, size_t elf_size,
 
 static inline int
 dlfrz_glibc_vaddr_file_range(const unsigned char *elf, size_t elf_size,
-                             const Elf64_Ehdr *ehdr, uint64_t vaddr,
+                             const ElfW(Ehdr) *ehdr, uint64_t vaddr,
                              uint64_t range_size, size_t *offset_out)
 {
     int found = 0;
     size_t result = 0;
 
     for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
         uint64_t delta;
         uint64_t file_offset;
 
@@ -370,7 +370,7 @@ dlfrz_glibc_vaddr_file_range(const unsigned char *elf, size_t elf_size,
 
 static inline int
 dlfrz_glibc_vaddr_file_available(const unsigned char *elf, size_t elf_size,
-                                 const Elf64_Ehdr *ehdr, uint64_t vaddr,
+                                 const ElfW(Ehdr) *ehdr, uint64_t vaddr,
                                  size_t *offset_out, size_t *available_out)
 {
     int found = 0;
@@ -378,7 +378,7 @@ dlfrz_glibc_vaddr_file_available(const unsigned char *elf, size_t elf_size,
     size_t result_available = 0;
 
     for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
         uint64_t delta;
         uint64_t file_offset;
         uint64_t available;
@@ -418,13 +418,13 @@ dlfrz_glibc_vaddr_file_available(const unsigned char *elf, size_t elf_size,
 static inline int
 dlfrz_glibc_vaddr_writable_mem_range(const unsigned char *elf,
                                      size_t elf_size,
-                                     const Elf64_Ehdr *ehdr,
+                                     const ElfW(Ehdr) *ehdr,
                                      uint64_t vaddr, uint64_t range_size)
 {
     int found = 0;
 
     for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
         uint64_t delta;
 
         if (!dlfrz_glibc_read_phdr(elf, elf_size, ehdr, i, &phdr))
@@ -442,14 +442,14 @@ dlfrz_glibc_vaddr_writable_mem_range(const unsigned char *elf,
 static inline int
 dlfrz_glibc_vaddr_executable_file_range(const unsigned char *elf,
                                         size_t elf_size,
-                                        const Elf64_Ehdr *ehdr,
+                                        const ElfW(Ehdr) *ehdr,
                                         uint64_t vaddr,
                                         uint64_t range_size)
 {
     int found = 0;
 
     for (uint16_t i = 0; i < ehdr->e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
         uint64_t delta;
 
         if (!dlfrz_glibc_read_phdr(elf, elf_size, ehdr, i, &phdr))
@@ -510,7 +510,7 @@ dlfrz_glibc_dynamic_value(int *seen, uint64_t *storage, uint64_t value)
 
 static inline int
 dlfrz_glibc_sysv_symbol_count(const unsigned char *elf, size_t elf_size,
-                              const Elf64_Ehdr *ehdr, uint64_t address,
+                              const ElfW(Ehdr) *ehdr, uint64_t address,
                               uint32_t max_symbols, uint32_t *count_out)
 {
     size_t offset;
@@ -557,7 +557,7 @@ dlfrz_glibc_sysv_symbol_count(const unsigned char *elf, size_t elf_size,
 
 static inline int
 dlfrz_glibc_gnu_symbol_count(const unsigned char *elf, size_t elf_size,
-                             const Elf64_Ehdr *ehdr, uint64_t address,
+                             const ElfW(Ehdr) *ehdr, uint64_t address,
                              uint32_t max_symbols, uint32_t *count_out)
 {
     size_t offset;
@@ -663,7 +663,7 @@ dlfrz_glibc_dynstr_name(const unsigned char *strtab, size_t strtab_size,
 
 static inline int
 dlfrz_glibc_version_is_private(const unsigned char *elf, size_t elf_size,
-                               const Elf64_Ehdr *ehdr,
+                               const ElfW(Ehdr) *ehdr,
                                const unsigned char *strtab,
                                size_t strtab_size, uint64_t verdef_address,
                                uint64_t verdef_count,
@@ -676,7 +676,7 @@ dlfrz_glibc_version_is_private(const unsigned char *elf, size_t elf_size,
         verdef_count > UINT16_MAX)
         return 0;
     for (uint64_t i = 0; i < verdef_count; i++) {
-        Elf64_Verdef verdef;
+        ElfW(Verdef) verdef;
         size_t offset;
 
         if (!dlfrz_glibc_vaddr_file_range(elf, elf_size, ehdr, address,
@@ -687,7 +687,7 @@ dlfrz_glibc_version_is_private(const unsigned char *elf, size_t elf_size,
             verdef.vd_aux == 0)
             return 0;
         if ((verdef.vd_ndx & UINT16_C(0x7fff)) == version_index) {
-            Elf64_Verdaux aux;
+            ElfW(Verdaux) aux;
             uint64_t aux_address;
 
             if (found || address > UINT64_MAX - verdef.vd_aux)
@@ -721,7 +721,7 @@ dlfrz_glibc_version_is_private(const unsigned char *elf, size_t elf_size,
 struct dlfrz_elf64_dyn_view {
     const unsigned char *elf;
     size_t elf_size;
-    Elf64_Ehdr ehdr;
+    ElfW(Ehdr) ehdr;
     size_t dynsym_offset;
     uint32_t dynsym_count;
     size_t dynstr_offset;
@@ -785,8 +785,8 @@ dlfrz_elf64_dyn_view_init(const void *data, size_t elf_size,
                           struct dlfrz_elf64_dyn_view *view)
 {
     const unsigned char *elf = (const unsigned char *)data;
-    Elf64_Ehdr ehdr;
-    Elf64_Phdr dynamic_phdr = {0};
+    ElfW(Ehdr) ehdr;
+    ElfW(Phdr) dynamic_phdr = {0};
     uint64_t symtab_address = 0, strtab_address = 0, strtab_size = 0;
     uint64_t syment = 0, sysv_hash_address = 0, gnu_hash_address = 0;
     uint64_t versym_address = 0, verdef_address = 0, verdef_count = 0;
@@ -827,20 +827,20 @@ dlfrz_elf64_dyn_view_init(const void *data, size_t elf_size,
         return 0;
     memcpy(&ehdr, elf, sizeof(ehdr));
     if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_CLASS] != DLFRZ_ELF_CLASS ||
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
         ehdr.e_version != EV_CURRENT || ehdr.e_type != ET_DYN ||
         (ehdr.e_machine != EM_X86_64 && ehdr.e_machine != EM_AARCH64) ||
         ehdr.e_ehsize != sizeof(ehdr) ||
-        ehdr.e_phentsize != sizeof(Elf64_Phdr) || ehdr.e_phnum == 0 ||
+        ehdr.e_phentsize != sizeof(ElfW(Phdr)) || ehdr.e_phnum == 0 ||
         ehdr.e_phnum == PN_XNUM || ehdr.e_phoff > elf_size ||
         (size_t)ehdr.e_phnum >
-            (elf_size - (size_t)ehdr.e_phoff) / sizeof(Elf64_Phdr))
+            (elf_size - (size_t)ehdr.e_phoff) / sizeof(ElfW(Phdr)))
         return 0;
 
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
 
         if (!dlfrz_glibc_read_phdr(elf, elf_size, &ehdr, i, &phdr) ||
             phdr.p_filesz > phdr.p_memsz || phdr.p_offset > elf_size ||
@@ -854,7 +854,7 @@ dlfrz_elf64_dyn_view_init(const void *data, size_t elf_size,
         if (phdr.p_type != PT_DYNAMIC)
             continue;
         if (dynamic_found || phdr.p_filesz == 0 ||
-            phdr.p_filesz % sizeof(Elf64_Dyn) != 0)
+            phdr.p_filesz % sizeof(ElfW(Dyn)) != 0)
             return 0;
         dynamic_phdr = phdr;
         dynamic_found = 1;
@@ -867,8 +867,8 @@ dlfrz_elf64_dyn_view_init(const void *data, size_t elf_size,
         return 0;
 
     for (uint64_t pos = 0; pos < dynamic_phdr.p_filesz;
-         pos += sizeof(Elf64_Dyn)) {
-        Elf64_Dyn dynamic;
+         pos += sizeof(ElfW(Dyn))) {
+        ElfW(Dyn) dynamic;
         size_t offset = (size_t)dynamic_phdr.p_offset + (size_t)pos;
 
         memcpy(&dynamic, elf + offset, sizeof(dynamic));
@@ -919,7 +919,7 @@ dlfrz_elf64_dyn_view_init(const void *data, size_t elf_size,
     if (!terminated || !have_symtab || !have_strtab || !have_strsz ||
         !have_syment || (!have_sysv_hash && !have_gnu_hash) ||
         symtab_address == 0 || strtab_address == 0 || strtab_size == 0 ||
-        strtab_size > SIZE_MAX || syment != sizeof(Elf64_Sym) ||
+        strtab_size > SIZE_MAX || syment != sizeof(ElfW(Sym)) ||
         have_verdef != have_verdef_count ||
         have_verneed != have_verneed_count ||
         (have_verdef && verdef_count == 0) ||
@@ -937,11 +937,11 @@ dlfrz_elf64_dyn_view_init(const void *data, size_t elf_size,
      * every in-range offset denotes a bounded, terminated suffix. */
     if (have_soname && soname_offset >= strtab_size)
         return 0;
-    if (symtab_available / sizeof(Elf64_Sym) > UINT32_MAX)
+    if (symtab_available / sizeof(ElfW(Sym)) > UINT32_MAX)
         max_symbols = UINT32_MAX;
     else
         max_symbols =
-            (uint32_t)(symtab_available / sizeof(Elf64_Sym));
+            (uint32_t)(symtab_available / sizeof(ElfW(Sym)));
     if (max_symbols == 0)
         return 0;
 
@@ -963,7 +963,7 @@ dlfrz_elf64_dyn_view_init(const void *data, size_t elf_size,
         symbol_count = gnu_count;
     }
     if (symbol_count == 0 || symbol_count > max_symbols ||
-        !dlfrz_glibc_size_mul(symbol_count, sizeof(Elf64_Sym),
+        !dlfrz_glibc_size_mul(symbol_count, sizeof(ElfW(Sym)),
                               &symbol_bytes) ||
         !dlfrz_glibc_vaddr_file_range(
             elf, elf_size, &ehdr, symtab_address, symbol_bytes,
@@ -979,7 +979,7 @@ dlfrz_elf64_dyn_view_init(const void *data, size_t elf_size,
     }
 
     for (uint32_t i = 0; i < symbol_count; i++) {
-        Elf64_Sym symbol;
+        ElfW(Sym) symbol;
 
         memcpy(&symbol,
                elf + symtab_offset + (size_t)i * sizeof(symbol),
@@ -1027,7 +1027,7 @@ dlfrz_elf64_dyn_view_init(const void *data, size_t elf_size,
 
 static inline void
 dlfrz_elf64_dyn_view_symbol(const struct dlfrz_elf64_dyn_view *view,
-                            uint32_t index, Elf64_Sym *symbol)
+                            uint32_t index, ElfW(Sym) *symbol)
 {
     memcpy(symbol,
            view->elf + view->dynsym_offset +
@@ -1183,15 +1183,15 @@ dlfrz_elf64_gnu_hash_exports(const struct dlfrz_elf64_dyn_view *view,
  * duplicates or hash metadata which does not export the matching entry. */
 static inline int
 dlfrz_elf64_dyn_view_find(const struct dlfrz_elf64_dyn_view *view,
-                          const char *name, Elf64_Sym *symbol_out,
+                          const char *name, ElfW(Sym) *symbol_out,
                           uint32_t *index_out)
 {
-    Elf64_Sym matched = {0};
+    ElfW(Sym) matched = {0};
     uint32_t matched_index = 0;
     int found = 0;
 
     for (uint32_t i = 0; i < view->dynsym_count; i++) {
-        Elf64_Sym symbol;
+        ElfW(Sym) symbol;
 
         dlfrz_elf64_dyn_view_symbol(view, i, &symbol);
         if (!dlfrz_glibc_dynstr_name(
@@ -1657,7 +1657,7 @@ dlfrz_glibc_x86_dlfcn_chain(
 
 static inline int
 dlfrz_glibc_x86_dlfcn_consumer(
-    const struct dlfrz_elf64_dyn_view *view, const Elf64_Sym *symbol,
+    const struct dlfrz_elf64_dyn_view *view, const ElfW(Sym) *symbol,
     uint64_t glro_got_vaddr, int hook_offset,
     struct dlfrz_glibc_dlfcn_consumer_evidence *evidence)
 {
@@ -1685,7 +1685,7 @@ dlfrz_glibc_sign_extend_21(uint32_t value)
 
 static inline int
 dlfrz_glibc_aarch64_dlfcn_consumer(
-    const struct dlfrz_elf64_dyn_view *view, const Elf64_Sym *symbol,
+    const struct dlfrz_elf64_dyn_view *view, const ElfW(Sym) *symbol,
     uint64_t glro_got_vaddr, int hook_offset,
     struct dlfrz_glibc_dlfcn_consumer_evidence *evidence)
 {
@@ -2756,22 +2756,22 @@ dlfrz_glibc_aarch64_dlfcn_internal_matches(
 static inline int
 dlfrz_glibc_function_definition(const struct dlfrz_elf64_dyn_view *view,
                                 const char *name,
-                                Elf64_Sym *definition)
+                                ElfW(Sym) *definition)
 {
-    Elf64_Sym matched = {0};
+    ElfW(Sym) matched = {0};
     int found = 0;
 
     for (uint32_t i = 0; i < view->dynsym_count; i++) {
-        Elf64_Sym symbol;
+        ElfW(Sym) symbol;
 
         dlfrz_elf64_dyn_view_symbol(view, i, &symbol);
         if (!dlfrz_glibc_dynstr_name(
                 view->elf + view->dynstr_offset, view->dynstr_size,
                 symbol.st_name, name))
             continue;
-        if (ELF64_ST_BIND(symbol.st_info) != STB_GLOBAL ||
-            ELF64_ST_TYPE(symbol.st_info) != STT_FUNC ||
-            ELF64_ST_VISIBILITY(symbol.st_other) != STV_DEFAULT ||
+        if (ELFW(ST_BIND)(symbol.st_info) != STB_GLOBAL ||
+            ELFW(ST_TYPE)(symbol.st_info) != STT_FUNC ||
+            ELFW(ST_VISIBILITY)(symbol.st_other) != STV_DEFAULT ||
             symbol.st_shndx == SHN_UNDEF ||
             symbol.st_shndx >= SHN_LORESERVE || symbol.st_value == 0 ||
             symbol.st_size == 0 || symbol.st_size > 2048 ||
@@ -2853,7 +2853,7 @@ dlfrz_glibc_dlfcn_public_name_slot(
  * removed. */
 static inline int
 dlfrz_glibc_dlfcn_public_definitions(
-    const struct dlfrz_elf64_dyn_view *view, Elf64_Sym definitions[9])
+    const struct dlfrz_elf64_dyn_view *view, ElfW(Sym) definitions[9])
 {
     unsigned int found = 0;
 
@@ -2861,7 +2861,7 @@ dlfrz_glibc_dlfcn_public_definitions(
         return 0;
     memset(definitions, 0, 9U * sizeof(definitions[0]));
     for (uint32_t i = 0; i < view->dynsym_count; i++) {
-        Elf64_Sym symbol;
+        ElfW(Sym) symbol;
         const char *name;
         int slot;
 
@@ -2870,9 +2870,9 @@ dlfrz_glibc_dlfcn_public_definitions(
         if (slot < 0)
             continue;
         name = dlfrz_glibc_dlfcn_public_name((unsigned int)slot);
-        if (ELF64_ST_BIND(symbol.st_info) != STB_GLOBAL ||
-            ELF64_ST_TYPE(symbol.st_info) != STT_FUNC ||
-            ELF64_ST_VISIBILITY(symbol.st_other) != STV_DEFAULT ||
+        if (ELFW(ST_BIND)(symbol.st_info) != STB_GLOBAL ||
+            ELFW(ST_TYPE)(symbol.st_info) != STT_FUNC ||
+            ELFW(ST_VISIBILITY)(symbol.st_other) != STV_DEFAULT ||
             symbol.st_shndx == SHN_UNDEF ||
             symbol.st_shndx >= SHN_LORESERVE || symbol.st_value == 0 ||
             symbol.st_size == 0 || symbol.st_size > 2048 ||
@@ -2900,7 +2900,7 @@ dlfrz_glibc_dlfcn_public_definitions(
 
 static inline int
 dlfrz_glibc_dlclose_definition(const struct dlfrz_elf64_dyn_view *view,
-                               Elf64_Sym *definition)
+                               ElfW(Sym) *definition)
 {
     return dlfrz_glibc_function_definition(view, "dlclose", definition);
 }
@@ -2909,7 +2909,7 @@ static inline int
 dlfrz_glibc_glro_got_relocation(const struct dlfrz_elf64_dyn_view *view,
                                 uint64_t *got_vaddr)
 {
-    Elf64_Phdr dynamic_phdr = {0};
+    ElfW(Phdr) dynamic_phdr = {0};
     uint64_t rela_address = 0;
     uint64_t rela_size = 0;
     uint64_t rela_entry_size = 0;
@@ -2921,7 +2921,7 @@ dlfrz_glibc_glro_got_relocation(const struct dlfrz_elf64_dyn_view *view,
     size_t rela_offset;
 
     for (uint32_t i = 0; i < view->dynsym_count; i++) {
-        Elf64_Sym symbol;
+        ElfW(Sym) symbol;
 
         dlfrz_elf64_dyn_view_symbol(view, i, &symbol);
         if (!dlfrz_glibc_dynstr_name(
@@ -2929,9 +2929,9 @@ dlfrz_glibc_glro_got_relocation(const struct dlfrz_elf64_dyn_view *view,
                 symbol.st_name, "_rtld_global_ro"))
             continue;
         if (++glro_symbol_seen != 1 || i == STN_UNDEF ||
-            ELF64_ST_BIND(symbol.st_info) != STB_GLOBAL ||
-            ELF64_ST_TYPE(symbol.st_info) != STT_OBJECT ||
-            ELF64_ST_VISIBILITY(symbol.st_other) != STV_DEFAULT ||
+            ELFW(ST_BIND)(symbol.st_info) != STB_GLOBAL ||
+            ELFW(ST_TYPE)(symbol.st_info) != STT_OBJECT ||
+            ELFW(ST_VISIBILITY)(symbol.st_other) != STV_DEFAULT ||
             symbol.st_shndx != SHN_UNDEF || symbol.st_value != 0)
             return 0;
         glro_symbol_index = i;
@@ -2940,7 +2940,7 @@ dlfrz_glibc_glro_got_relocation(const struct dlfrz_elf64_dyn_view *view,
         return 0;
 
     for (uint16_t i = 0; i < view->ehdr.e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
 
         if (!dlfrz_glibc_read_phdr(
                 view->elf, view->elf_size, &view->ehdr, i, &phdr))
@@ -2952,13 +2952,13 @@ dlfrz_glibc_glro_got_relocation(const struct dlfrz_elf64_dyn_view *view,
         }
     }
     if (dynamic_count != 1 || dynamic_phdr.p_filesz == 0 ||
-        dynamic_phdr.p_filesz % sizeof(Elf64_Dyn) != 0 ||
+        dynamic_phdr.p_filesz % sizeof(ElfW(Dyn)) != 0 ||
         dynamic_phdr.p_offset > view->elf_size ||
         dynamic_phdr.p_filesz > view->elf_size - dynamic_phdr.p_offset)
         return 0;
     for (uint64_t position = 0; position < dynamic_phdr.p_filesz;
-         position += sizeof(Elf64_Dyn)) {
-        Elf64_Dyn dynamic;
+         position += sizeof(ElfW(Dyn))) {
+        ElfW(Dyn) dynamic;
 
         memcpy(&dynamic,
                view->elf + (size_t)dynamic_phdr.p_offset + (size_t)position,
@@ -2983,16 +2983,16 @@ dlfrz_glibc_glro_got_relocation(const struct dlfrz_elf64_dyn_view *view,
     }
     if (!terminated || rela_seen != 1 || relasz_seen != 1 ||
         relaent_seen != 1 || rela_address == 0 || rela_size == 0 ||
-        rela_entry_size != sizeof(Elf64_Rela) ||
-        rela_size % sizeof(Elf64_Rela) != 0 || rela_size > SIZE_MAX ||
+        rela_entry_size != sizeof(ElfW(Rela)) ||
+        rela_size % sizeof(ElfW(Rela)) != 0 || rela_size > SIZE_MAX ||
         !dlfrz_glibc_vaddr_file_range(
             view->elf, view->elf_size, &view->ehdr,
             rela_address, rela_size, &rela_offset))
         return 0;
 
     for (size_t position = 0; position < (size_t)rela_size;
-         position += sizeof(Elf64_Rela)) {
-        Elf64_Rela relocation;
+         position += sizeof(ElfW(Rela))) {
+        ElfW(Rela) relocation;
         uint32_t symbol_index;
         uint32_t relocation_type;
         uint32_t expected_type = view->ehdr.e_machine == EM_X86_64
@@ -3000,8 +3000,8 @@ dlfrz_glibc_glro_got_relocation(const struct dlfrz_elf64_dyn_view *view,
 
         memcpy(&relocation, view->elf + rela_offset + position,
                sizeof(relocation));
-        symbol_index = (uint32_t)ELF64_R_SYM(relocation.r_info);
-        relocation_type = (uint32_t)ELF64_R_TYPE(relocation.r_info);
+        symbol_index = (uint32_t)ELFW(R_SYM)(relocation.r_info);
+        relocation_type = (uint32_t)ELFW(R_TYPE)(relocation.r_info);
         if (symbol_index >= view->dynsym_count)
             return 0;
         if (symbol_index != glro_symbol_index)
@@ -3020,7 +3020,7 @@ dlfrz_glibc_glro_got_relocation(const struct dlfrz_elf64_dyn_view *view,
 
 static inline int
 dlfrz_glibc_dlfcn_public_definition_valid(
-    const struct dlfrz_elf64_dyn_view *view, const Elf64_Sym *symbol,
+    const struct dlfrz_elf64_dyn_view *view, const ElfW(Sym) *symbol,
     unsigned int slot, uint64_t glro_got_vaddr, int hook_offset,
     size_t *hook_file_offset_out, size_t *slot_file_offset_out)
 {
@@ -3063,7 +3063,7 @@ dlfrz_glibc_dlfcn_public_member_valid(
     unsigned int slot, uint64_t glro_got_vaddr, int hook_offset,
     size_t *hook_file_offset_out, size_t *slot_file_offset_out)
 {
-    Elf64_Sym symbol;
+    ElfW(Sym) symbol;
 
     return dlfrz_glibc_function_definition(view, name, &symbol) &&
            dlfrz_glibc_dlfcn_public_definition_valid(
@@ -3089,7 +3089,7 @@ dlfrz_glibc_dlfcn_internal_member_valid(
     if (slot < 9U || slot >= DLFRZ_GLIBC_DLFCN_HOOK_SLOTS)
         return 0;
     for (uint16_t i = 0; i < view->ehdr.e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
         size_t hook_position = 0;
         size_t slot_position = 0;
         size_t matches;
@@ -3152,7 +3152,7 @@ dlfrz_glibc_dlfcn_internal_members_valid(
     if (!view || !hook_file_offsets || !slot_file_offsets)
         return 0;
     for (uint16_t i = 0; i < view->ehdr.e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
         size_t matches[DLFRZ_GLIBC_DLFCN_HOOK_SLOTS - 9U];
         size_t hook_positions[DLFRZ_GLIBC_DLFCN_HOOK_SLOTS - 9U];
         size_t slot_positions[DLFRZ_GLIBC_DLFCN_HOOK_SLOTS - 9U];
@@ -3222,7 +3222,7 @@ dlfrz_glibc_dlfcn_hook_consumer_valid(
 {
     struct dlfrz_elf64_dyn_view view;
     struct dlfrz_glibc_dlfcn_consumer_evidence result;
-    Elf64_Sym public_definitions[9];
+    ElfW(Sym) public_definitions[9];
     uint64_t glro_got_vaddr = 0;
     const char *soname;
     int strict_field_valid;
@@ -3285,8 +3285,8 @@ dlfrz_glibc_rtld_identity(const void *data, size_t elf_size,
 {
     const unsigned char *elf = (const unsigned char *)data;
     struct dlfrz_glibc_rtld_identity identity = {0};
-    Elf64_Ehdr ehdr;
-    Elf64_Phdr dynamic_phdr = {0};
+    ElfW(Ehdr) ehdr;
+    ElfW(Phdr) dynamic_phdr = {0};
     uint64_t symtab_address = 0, strtab_address = 0, strtab_size = 0;
     uint64_t syment = 0, sysv_hash_address = 0, gnu_hash_address = 0;
     uint64_t versym_address = 0, verdef_address = 0, verdef_count = 0;
@@ -3308,8 +3308,8 @@ dlfrz_glibc_rtld_identity(const void *data, size_t elf_size,
      * definitions before the glibc-specific layout facts below are read. */
     {
         struct dlfrz_elf64_dyn_view view;
-        Elf64_Sym global_symbol;
-        Elf64_Sym global_ro_symbol;
+        ElfW(Sym) global_symbol;
+        ElfW(Sym) global_ro_symbol;
         uint32_t view_global_index;
         uint32_t view_global_ro_index;
         uint16_t global_version;
@@ -3322,12 +3322,12 @@ dlfrz_glibc_rtld_identity(const void *data, size_t elf_size,
             dlfrz_elf64_dyn_view_find(
                 &view, "_rtld_global_ro", &global_ro_symbol,
                 &view_global_ro_index) != 1 ||
-            ELF64_ST_BIND(global_symbol.st_info) != STB_GLOBAL ||
-            ELF64_ST_BIND(global_ro_symbol.st_info) != STB_GLOBAL ||
-            ELF64_ST_TYPE(global_symbol.st_info) != STT_OBJECT ||
-            ELF64_ST_TYPE(global_ro_symbol.st_info) != STT_OBJECT ||
-            ELF64_ST_VISIBILITY(global_symbol.st_other) != STV_DEFAULT ||
-            ELF64_ST_VISIBILITY(global_ro_symbol.st_other) != STV_DEFAULT ||
+            ELFW(ST_BIND)(global_symbol.st_info) != STB_GLOBAL ||
+            ELFW(ST_BIND)(global_ro_symbol.st_info) != STB_GLOBAL ||
+            ELFW(ST_TYPE)(global_symbol.st_info) != STT_OBJECT ||
+            ELFW(ST_TYPE)(global_ro_symbol.st_info) != STT_OBJECT ||
+            ELFW(ST_VISIBILITY)(global_symbol.st_other) != STV_DEFAULT ||
+            ELFW(ST_VISIBILITY)(global_ro_symbol.st_other) != STV_DEFAULT ||
             global_symbol.st_shndx == SHN_UNDEF ||
             global_ro_symbol.st_shndx == SHN_UNDEF ||
             global_symbol.st_shndx >= SHN_LORESERVE ||
@@ -3369,20 +3369,20 @@ dlfrz_glibc_rtld_identity(const void *data, size_t elf_size,
         return 0;
     memcpy(&ehdr, elf, sizeof(ehdr));
     if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_CLASS] != DLFRZ_ELF_CLASS ||
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
         ehdr.e_version != EV_CURRENT || ehdr.e_type != ET_DYN ||
         (ehdr.e_machine != EM_X86_64 && ehdr.e_machine != EM_AARCH64) ||
         ehdr.e_ehsize != sizeof(ehdr) ||
-        ehdr.e_phentsize != sizeof(Elf64_Phdr) || ehdr.e_phnum == 0 ||
+        ehdr.e_phentsize != sizeof(ElfW(Phdr)) || ehdr.e_phnum == 0 ||
         ehdr.e_phnum == PN_XNUM || ehdr.e_phoff > elf_size ||
         (size_t)ehdr.e_phnum >
-            (elf_size - (size_t)ehdr.e_phoff) / sizeof(Elf64_Phdr))
+            (elf_size - (size_t)ehdr.e_phoff) / sizeof(ElfW(Phdr)))
         return 0;
 
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
 
         if (!dlfrz_glibc_read_phdr(elf, elf_size, &ehdr, i, &phdr) ||
             phdr.p_filesz > phdr.p_memsz || phdr.p_offset > elf_size ||
@@ -3394,7 +3394,7 @@ dlfrz_glibc_rtld_identity(const void *data, size_t elf_size,
         if (phdr.p_type != PT_DYNAMIC)
             continue;
         if (dynamic_found || phdr.p_filesz == 0 ||
-            phdr.p_filesz % sizeof(Elf64_Dyn) != 0)
+            phdr.p_filesz % sizeof(ElfW(Dyn)) != 0)
             return 0;
         dynamic_phdr = phdr;
         dynamic_found = 1;
@@ -3407,8 +3407,8 @@ dlfrz_glibc_rtld_identity(const void *data, size_t elf_size,
         return 0;
 
     for (uint64_t pos = 0; pos < dynamic_phdr.p_filesz;
-         pos += sizeof(Elf64_Dyn)) {
-        Elf64_Dyn dynamic;
+         pos += sizeof(ElfW(Dyn))) {
+        ElfW(Dyn) dynamic;
         size_t offset = (size_t)dynamic_phdr.p_offset + (size_t)pos;
 
         memcpy(&dynamic, elf + offset, sizeof(dynamic));
@@ -3449,7 +3449,7 @@ dlfrz_glibc_rtld_identity(const void *data, size_t elf_size,
         !have_verdef_count || (!have_sysv_hash && !have_gnu_hash) ||
         symtab_address == 0 || strtab_address == 0 ||
         strtab_size == 0 || strtab_size > SIZE_MAX ||
-        syment != sizeof(Elf64_Sym) || verdef_count == 0 ||
+        syment != sizeof(ElfW(Sym)) || verdef_count == 0 ||
         !dlfrz_glibc_vaddr_file_range(
             elf, elf_size, &ehdr, strtab_address, strtab_size,
             &strtab_offset) || elf[strtab_offset] != '\0' ||
@@ -3458,11 +3458,11 @@ dlfrz_glibc_rtld_identity(const void *data, size_t elf_size,
             elf, elf_size, &ehdr, symtab_address, &symtab_offset,
             &symtab_available))
         return 0;
-    if (symtab_available / sizeof(Elf64_Sym) > UINT32_MAX)
+    if (symtab_available / sizeof(ElfW(Sym)) > UINT32_MAX)
         max_symbols = UINT32_MAX;
     else
         max_symbols =
-            (uint32_t)(symtab_available / sizeof(Elf64_Sym));
+            (uint32_t)(symtab_available / sizeof(ElfW(Sym)));
     if (max_symbols == 0)
         return 0;
 
@@ -3484,7 +3484,7 @@ dlfrz_glibc_rtld_identity(const void *data, size_t elf_size,
         symbol_count = gnu_count;
     }
     if (symbol_count == 0 || symbol_count > max_symbols ||
-        !dlfrz_glibc_size_mul(symbol_count, sizeof(Elf64_Sym),
+        !dlfrz_glibc_size_mul(symbol_count, sizeof(ElfW(Sym)),
                               &symbol_bytes) ||
         !dlfrz_glibc_vaddr_file_range(
             elf, elf_size, &ehdr, symtab_address, symbol_bytes,
@@ -3497,7 +3497,7 @@ dlfrz_glibc_rtld_identity(const void *data, size_t elf_size,
         return 0;
 
     for (uint32_t i = 0; i < symbol_count; i++) {
-        Elf64_Sym symbol;
+        ElfW(Sym) symbol;
         int is_global;
         int is_global_ro;
 
@@ -3514,9 +3514,9 @@ dlfrz_glibc_rtld_identity(const void *data, size_t elf_size,
             "_rtld_global_ro");
         if (!is_global && !is_global_ro)
             continue;
-        if (ELF64_ST_BIND(symbol.st_info) != STB_GLOBAL ||
-            ELF64_ST_TYPE(symbol.st_info) != STT_OBJECT ||
-            ELF64_ST_VISIBILITY(symbol.st_other) != STV_DEFAULT ||
+        if (ELFW(ST_BIND)(symbol.st_info) != STB_GLOBAL ||
+            ELFW(ST_TYPE)(symbol.st_info) != STT_OBJECT ||
+            ELFW(ST_VISIBILITY)(symbol.st_other) != STV_DEFAULT ||
             symbol.st_shndx == SHN_UNDEF ||
             symbol.st_shndx >= SHN_LORESERVE || symbol.st_value == 0 ||
             symbol.st_size == 0 ||
@@ -5453,7 +5453,7 @@ dlfrz_glibc_x86_2_31_cpu_contract_valid(
 {
     struct dlfrz_glibc_x86_cpu_contract contract;
     struct dlfrz_elf64_dyn_view view;
-    Elf64_Sym accessor;
+    ElfW(Sym) accessor;
     const unsigned char *code;
     uint64_t cpu_vaddr;
     size_t offset;
@@ -5504,7 +5504,7 @@ dlfrz_glibc_x86_cpu_contract_valid(
     struct dlfrz_glibc_x86_cpu_layout alternative;
     struct dlfrz_glibc_x86_cpu_contract contract;
     struct dlfrz_glibc_x86_cpu_evidence evidence;
-    Elf64_Sym accessor;
+    ElfW(Sym) accessor;
     const unsigned char *accessor_code;
     const unsigned char *wrapper_code;
     const unsigned char *initializer_code;
@@ -5549,9 +5549,9 @@ dlfrz_glibc_x86_cpu_contract_valid(
             &view, compact ? "__x86_get_cpu_features"
                            : "_dl_x86_get_cpu_features",
             &accessor, NULL) != 1 ||
-        ELF64_ST_BIND(accessor.st_info) != STB_GLOBAL ||
-        ELF64_ST_TYPE(accessor.st_info) != STT_FUNC ||
-        ELF64_ST_VISIBILITY(accessor.st_other) != STV_DEFAULT ||
+        ELFW(ST_BIND)(accessor.st_info) != STB_GLOBAL ||
+        ELFW(ST_TYPE)(accessor.st_info) != STT_FUNC ||
+        ELFW(ST_VISIBILITY)(accessor.st_other) != STV_DEFAULT ||
         accessor.st_shndx == SHN_UNDEF ||
         accessor.st_shndx >= SHN_LORESERVE ||
         accessor.st_size < 8 || accessor.st_size > (compact ? 26 : 14) ||
@@ -5763,7 +5763,7 @@ dlfrz_glibc_x86_getauxval_contract_valid(
     struct dlfrz_glibc_getauxval_contract contract;
     struct dlfrz_glibc_x86_getauxval_evidence evidence = {0};
     struct dlfrz_elf64_dyn_view view;
-    Elf64_Sym function;
+    ElfW(Sym) function;
     const unsigned char *code;
     uint64_t glro_got_vaddr = 0;
     uint64_t load_next;
@@ -6039,7 +6039,7 @@ dlfrz_glibc_aarch64_getauxval_contract_valid(
     struct dlfrz_glibc_aarch64_getauxval_evidence evidence;
     struct dlfrz_glibc_aarch64_getauxval_leaf leaves[2];
     struct dlfrz_elf64_dyn_view view;
-    Elf64_Sym function;
+    ElfW(Sym) function;
     const unsigned char *code;
     uint64_t glro_got_vaddr = 0;
     uint64_t targets[2];
@@ -6057,9 +6057,9 @@ dlfrz_glibc_aarch64_getauxval_contract_valid(
         view.ehdr.e_machine != EM_AARCH64 ||
         dlfrz_elf64_dyn_view_find(
             &view, "__getauxval", &function, NULL) != 1 ||
-        ELF64_ST_BIND(function.st_info) != STB_GLOBAL ||
-        ELF64_ST_TYPE(function.st_info) != STT_FUNC ||
-        ELF64_ST_VISIBILITY(function.st_other) != STV_DEFAULT ||
+        ELFW(ST_BIND)(function.st_info) != STB_GLOBAL ||
+        ELFW(ST_TYPE)(function.st_info) != STT_FUNC ||
+        ELFW(ST_VISIBILITY)(function.st_other) != STV_DEFAULT ||
         function.st_shndx == SHN_UNDEF ||
         function.st_shndx >= SHN_LORESERVE || function.st_value == 0 ||
         function.st_size < 8U * sizeof(uint32_t) ||
@@ -6456,9 +6456,9 @@ dlfrz_musl_rtld_identity(const void *data, size_t elf_size)
         { "pthread_self", STB_WEAK },
     };
     struct dlfrz_elf64_dyn_view view;
-    Elf64_Sym dlstart;
-    Elf64_Sym dls3;
-    Elf64_Sym debug_addr;
+    ElfW(Sym) dlstart;
+    ElfW(Sym) dls3;
+    ElfW(Sym) debug_addr;
     const char *soname;
     const char *expected_soname;
     const char *interpreter_soname;
@@ -6497,27 +6497,27 @@ dlfrz_musl_rtld_identity(const void *data, size_t elf_size)
 
     dlstart_size = dlstart.st_size ? dlstart.st_size : 1;
     dls3_size = dls3.st_size ? dls3.st_size : 1;
-    if (ELF64_ST_BIND(dlstart.st_info) != STB_GLOBAL ||
-        (ELF64_ST_TYPE(dlstart.st_info) != STT_FUNC &&
-         ELF64_ST_TYPE(dlstart.st_info) != STT_NOTYPE) ||
-        ELF64_ST_VISIBILITY(dlstart.st_other) != STV_DEFAULT ||
+    if (ELFW(ST_BIND)(dlstart.st_info) != STB_GLOBAL ||
+        (ELFW(ST_TYPE)(dlstart.st_info) != STT_FUNC &&
+         ELFW(ST_TYPE)(dlstart.st_info) != STT_NOTYPE) ||
+        ELFW(ST_VISIBILITY)(dlstart.st_other) != STV_DEFAULT ||
         dlstart.st_shndx == SHN_UNDEF ||
         dlstart.st_shndx >= SHN_LORESERVE || dlstart.st_value == 0 ||
         dlstart.st_value != view.ehdr.e_entry ||
         !dlfrz_glibc_vaddr_executable_file_range(
             view.elf, view.elf_size, &view.ehdr, dlstart.st_value,
             dlstart_size) ||
-        ELF64_ST_BIND(dls3.st_info) != STB_GLOBAL ||
-        ELF64_ST_TYPE(dls3.st_info) != STT_FUNC ||
-        ELF64_ST_VISIBILITY(dls3.st_other) != STV_DEFAULT ||
+        ELFW(ST_BIND)(dls3.st_info) != STB_GLOBAL ||
+        ELFW(ST_TYPE)(dls3.st_info) != STT_FUNC ||
+        ELFW(ST_VISIBILITY)(dls3.st_other) != STV_DEFAULT ||
         dls3.st_shndx == SHN_UNDEF || dls3.st_shndx >= SHN_LORESERVE ||
         dls3.st_value == 0 ||
         !dlfrz_glibc_vaddr_executable_file_range(
             view.elf, view.elf_size, &view.ehdr, dls3.st_value,
             dls3_size) ||
-        ELF64_ST_BIND(debug_addr.st_info) != STB_GLOBAL ||
-        ELF64_ST_TYPE(debug_addr.st_info) != STT_OBJECT ||
-        ELF64_ST_VISIBILITY(debug_addr.st_other) != STV_DEFAULT ||
+        ELFW(ST_BIND)(debug_addr.st_info) != STB_GLOBAL ||
+        ELFW(ST_TYPE)(debug_addr.st_info) != STT_OBJECT ||
+        ELFW(ST_VISIBILITY)(debug_addr.st_other) != STV_DEFAULT ||
         debug_addr.st_shndx == SHN_UNDEF ||
         debug_addr.st_shndx >= SHN_LORESERVE ||
         debug_addr.st_value == 0 || debug_addr.st_size != sizeof(uint64_t) ||
@@ -6532,13 +6532,13 @@ dlfrz_musl_rtld_identity(const void *data, size_t elf_size)
      * combined musl object from a small marker-bearing loader-shaped DSO. */
     for (size_t i = 0;
          i < sizeof(libc_functions) / sizeof(libc_functions[0]); i++) {
-        Elf64_Sym symbol;
+        ElfW(Sym) symbol;
 
         if (dlfrz_elf64_dyn_view_find(
                 &view, libc_functions[i].name, &symbol, NULL) != 1 ||
-            ELF64_ST_BIND(symbol.st_info) != libc_functions[i].binding ||
-            ELF64_ST_TYPE(symbol.st_info) != STT_FUNC ||
-            ELF64_ST_VISIBILITY(symbol.st_other) != STV_DEFAULT ||
+            ELFW(ST_BIND)(symbol.st_info) != libc_functions[i].binding ||
+            ELFW(ST_TYPE)(symbol.st_info) != STT_FUNC ||
+            ELFW(ST_VISIBILITY)(symbol.st_other) != STV_DEFAULT ||
             symbol.st_shndx == SHN_UNDEF ||
             symbol.st_shndx >= SHN_LORESERVE || symbol.st_value == 0 ||
             symbol.st_size == 0 ||
@@ -6572,8 +6572,8 @@ dlfrz_glibc_glro_relocations_valid(
 {
     const unsigned char *elf = (const unsigned char *)data;
     struct dlfrz_glibc_glro_reloc_profile profile;
-    Elf64_Ehdr ehdr;
-    Elf64_Phdr dynamic_phdr = {0};
+    ElfW(Ehdr) ehdr;
+    ElfW(Phdr) dynamic_phdr = {0};
     uint64_t targets[6];
     int offsets[6];
     size_t target_count = 0;
@@ -6591,15 +6591,15 @@ dlfrz_glibc_glro_relocations_valid(
         return 0;
     memcpy(&ehdr, elf, sizeof(ehdr));
     if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_CLASS] != DLFRZ_ELF_CLASS ||
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
         ehdr.e_version != EV_CURRENT || ehdr.e_type != ET_DYN ||
         ehdr.e_machine != profile.machine ||
-        ehdr.e_phentsize != sizeof(Elf64_Phdr) || ehdr.e_phnum == 0 ||
+        ehdr.e_phentsize != sizeof(ElfW(Phdr)) || ehdr.e_phnum == 0 ||
         ehdr.e_phnum == PN_XNUM || ehdr.e_phoff > elf_size ||
         (size_t)ehdr.e_phnum >
-            (elf_size - (size_t)ehdr.e_phoff) / sizeof(Elf64_Phdr))
+            (elf_size - (size_t)ehdr.e_phoff) / sizeof(ElfW(Phdr)))
         return 0;
 
     offsets[0] = profile.debug_printf;
@@ -6625,7 +6625,7 @@ dlfrz_glibc_glro_relocations_valid(
     required_mask = (1U << target_count) - 1U;
 
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
 
         if (!dlfrz_glibc_read_phdr(elf, elf_size, &ehdr, i, &phdr))
             return 0;
@@ -6634,7 +6634,7 @@ dlfrz_glibc_glro_relocations_valid(
         if (dynamic_found || phdr.p_offset > elf_size ||
             phdr.p_filesz > (uint64_t)elf_size - phdr.p_offset ||
             phdr.p_filesz == 0 ||
-            phdr.p_filesz % sizeof(Elf64_Dyn) != 0)
+            phdr.p_filesz % sizeof(ElfW(Dyn)) != 0)
             return 0;
         dynamic_phdr = phdr;
         dynamic_found = 1;
@@ -6643,8 +6643,8 @@ dlfrz_glibc_glro_relocations_valid(
         return 0;
 
     for (uint64_t pos = 0; pos < dynamic_phdr.p_filesz;
-         pos += sizeof(Elf64_Dyn)) {
-        Elf64_Dyn dyn;
+         pos += sizeof(ElfW(Dyn))) {
+        ElfW(Dyn) dyn;
         size_t offset = (size_t)dynamic_phdr.p_offset + (size_t)pos;
         uint64_t value;
 
@@ -6681,16 +6681,16 @@ dlfrz_glibc_glro_relocations_valid(
         uint32_t relative_type = profile.machine == EM_X86_64 ? 8U : 1027U;
 
         if (!have_rela_vaddr || !have_rela_size || !have_rela_ent ||
-            rela_ent != sizeof(Elf64_Rela) ||
-            rela_size % sizeof(Elf64_Rela) != 0 ||
+            rela_ent != sizeof(ElfW(Rela)) ||
+            rela_size % sizeof(ElfW(Rela)) != 0 ||
             !dlfrz_glibc_vaddr_file_range(elf, elf_size, &ehdr, rela_vaddr,
                                           rela_size, &rela_offset))
             return 0;
-        for (uint64_t pos = 0; pos < rela_size; pos += sizeof(Elf64_Rela)) {
-            Elf64_Rela rela;
+        for (uint64_t pos = 0; pos < rela_size; pos += sizeof(ElfW(Rela))) {
+            ElfW(Rela) rela;
 
             memcpy(&rela, elf + rela_offset + (size_t)pos, sizeof(rela));
-            if (ELF64_R_TYPE(rela.r_info) == relative_type)
+            if (ELFW(R_TYPE)(rela.r_info) == relative_type)
                 dlfrz_glibc_mark_glro_reloc_target(
                     targets, target_count, rela.r_offset, &found_mask);
         }
@@ -6933,9 +6933,9 @@ dlfrz_glibc_release_profile(const void *data, size_t size,
  * configuration paths use exactly the same admission contract. */
 static inline int
 dlfrz_glibc_immutable_elf_loads(const unsigned char *elf, size_t elf_size,
-                                Elf64_Ehdr *ehdr_out)
+                                ElfW(Ehdr) *ehdr_out)
 {
-    Elf64_Ehdr ehdr;
+    ElfW(Ehdr) ehdr;
     uint64_t previous_load_vaddr = 0;
     uint64_t previous_file_end = 0;
     uint64_t previous_memory_end = 0;
@@ -6947,21 +6947,21 @@ dlfrz_glibc_immutable_elf_loads(const unsigned char *elf, size_t elf_size,
         return 0;
     memcpy(&ehdr, elf, sizeof(ehdr));
     if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_CLASS] != DLFRZ_ELF_CLASS ||
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
         ehdr.e_version != EV_CURRENT || ehdr.e_type != ET_DYN ||
         (ehdr.e_machine != EM_X86_64 &&
          ehdr.e_machine != EM_AARCH64) ||
         ehdr.e_ehsize != sizeof(ehdr) ||
-        ehdr.e_phentsize != sizeof(Elf64_Phdr) || ehdr.e_phnum == 0 ||
+        ehdr.e_phentsize != sizeof(ElfW(Phdr)) || ehdr.e_phnum == 0 ||
         ehdr.e_phnum == PN_XNUM || ehdr.e_phoff > elf_size ||
         (size_t)ehdr.e_phnum >
-            (elf_size - (size_t)ehdr.e_phoff) / sizeof(Elf64_Phdr))
+            (elf_size - (size_t)ehdr.e_phoff) / sizeof(ElfW(Phdr)))
         return 0;
 
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
 
         if (!dlfrz_glibc_read_phdr(elf, elf_size, &ehdr, i, &phdr))
             return 0;
@@ -7134,7 +7134,7 @@ dlfrz_glibc_elf_config_paths(const void *data, size_t elf_size,
     const unsigned char *elf = (const unsigned char *)data;
     struct dlfrz_glibc_config_path_match cache = {0};
     struct dlfrz_glibc_config_path_match preload = {0};
-    Elf64_Ehdr ehdr;
+    ElfW(Ehdr) ehdr;
     size_t cache_copy_size = 0;
     size_t preload_copy_size = 0;
 
@@ -7151,7 +7151,7 @@ dlfrz_glibc_elf_config_paths(const void *data, size_t elf_size,
         return 0;
 
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
 
         if (!dlfrz_glibc_read_phdr(elf, elf_size, &ehdr, i, &phdr))
             return 0;
@@ -7235,14 +7235,14 @@ dlfrz_glibc_elf_release_profile(const void *data, size_t elf_size,
 {
     const unsigned char *elf = (const unsigned char *)data;
     struct dlfrz_glibc_release_profile_state state;
-    Elf64_Ehdr ehdr;
+    ElfW(Ehdr) ehdr;
 
     dlfrz_glibc_release_profile_state_init(&state);
     if (!dlfrz_glibc_immutable_elf_loads(elf, elf_size, &ehdr))
         goto invalid;
 
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
-        Elf64_Phdr phdr;
+        ElfW(Phdr) phdr;
 
         if (!dlfrz_glibc_read_phdr(elf, elf_size, &ehdr, i, &phdr))
             goto invalid;

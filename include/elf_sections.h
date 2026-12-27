@@ -1,7 +1,7 @@
 #ifndef DLFREEZE_ELF_SECTIONS_H
 #define DLFREEZE_ELF_SECTIONS_H
 
-#include <elf.h>
+#include "elf_class.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -9,9 +9,9 @@
  * their true count in section header zero instead.  Keep writers and tests on
  * the same ABI rule rather than imposing an implementation-specific cap. */
 static inline int dlfrz_elf64_encode_section_count(
-    Elf64_Ehdr *ehdr, Elf64_Shdr *section_zero, size_t count)
+    ElfW(Ehdr) *ehdr, ElfW(Shdr) *section_zero, size_t count)
 {
-    Elf64_Xword encoded = (Elf64_Xword)count;
+    ElfW(Xword) encoded = (ElfW(Xword))count;
 
     if (!ehdr || !section_zero || count == 0 ||
         (size_t)encoded != count)
@@ -22,7 +22,7 @@ static inline int dlfrz_elf64_encode_section_count(
         ehdr->e_shnum = 0;
         section_zero->sh_size = encoded;
     } else {
-        ehdr->e_shnum = (Elf64_Half)count;
+        ehdr->e_shnum = (ElfW(Half))count;
     }
     return 1;
 }
@@ -31,7 +31,7 @@ static inline int dlfrz_elf64_encode_section_count(
  * SHN_XINDEX and stores the actual index in its parallel SHT_SYMTAB_SHNDX
  * word.  Callers need not allocate that table while all indices are direct. */
 static inline int dlfrz_elf64_encode_symbol_section(
-    Elf64_Sym *symbol, Elf32_Word *extended_index, size_t section_index)
+    ElfW(Sym) *symbol, Elf32_Word *extended_index, size_t section_index)
 {
     Elf32_Word encoded = (Elf32_Word)section_index;
 
@@ -44,7 +44,7 @@ static inline int dlfrz_elf64_encode_symbol_section(
         symbol->st_shndx = SHN_XINDEX;
         *extended_index = encoded;
     } else {
-        symbol->st_shndx = (Elf64_Section)section_index;
+        symbol->st_shndx = (ElfW(Section))section_index;
     }
     return 1;
 }

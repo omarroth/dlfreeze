@@ -1,7 +1,7 @@
 #ifndef DLFREEZE_LOAD_SEGMENTS_H
 #define DLFREEZE_LOAD_SEGMENTS_H
 
-#include <elf.h>
+#include "elf_class.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -17,12 +17,12 @@
  * callers with an unaligned on-disk e_phoff free of typed-load UB. */
 static inline int dlfrz_segment_is_contained_by_load_bytes(
     const uint8_t *phdr, size_t phnum, size_t phentsize,
-    const Elf64_Phdr *subject_pointer)
+    const ElfW(Phdr) *subject_pointer)
 {
-    Elf64_Phdr subject;
+    ElfW(Phdr) subject;
 
     if (!phdr || !subject_pointer ||
-        phentsize != sizeof(Elf64_Phdr) ||
+        phentsize != sizeof(ElfW(Phdr)) ||
         phnum > SIZE_MAX / phentsize)
         return 0;
     memcpy(&subject, subject_pointer, sizeof(subject));
@@ -32,7 +32,7 @@ static inline int dlfrz_segment_is_contained_by_load_bytes(
         return 0;
 
     for (size_t i = 0; i < phnum; i++) {
-        Elf64_Phdr load;
+        ElfW(Phdr) load;
         uint64_t file_delta;
         uint64_t memory_delta;
 
@@ -59,8 +59,8 @@ static inline int dlfrz_segment_is_contained_by_load_bytes(
 }
 
 static inline int dlfrz_segment_is_contained_by_load(
-    const Elf64_Phdr *phdr, size_t phnum,
-    const Elf64_Phdr *subject)
+    const ElfW(Phdr) *phdr, size_t phnum,
+    const ElfW(Phdr) *subject)
 {
     return dlfrz_segment_is_contained_by_load_bytes(
         (const uint8_t *)phdr, phnum, sizeof(*phdr), subject);
@@ -83,14 +83,14 @@ static inline int dlfrz_load_file_range_bytes(
     int saw_load = 0;
 
     if (!phdr || !file_offset_out || length == 0 ||
-        phentsize != sizeof(Elf64_Phdr) ||
+        phentsize != sizeof(ElfW(Phdr)) ||
         phnum > SIZE_MAX / phentsize ||
         (uint64_t)length > UINT64_MAX - vaddr)
         return 0;
     end = vaddr + (uint64_t)length;
 
     for (size_t i = 0; i < phnum; i++) {
-        Elf64_Phdr load;
+        ElfW(Phdr) load;
         uint64_t file_end;
         uint64_t intersection;
         uint64_t candidate;
@@ -134,7 +134,7 @@ static inline int dlfrz_load_file_range_bytes(
 }
 
 static inline int dlfrz_load_file_range(
-    const Elf64_Phdr *phdr, size_t phnum, uint64_t vaddr,
+    const ElfW(Phdr) *phdr, size_t phnum, uint64_t vaddr,
     size_t length, uint32_t required_flags, uint64_t *file_offset_out)
 {
     return dlfrz_load_file_range_bytes(
@@ -158,14 +158,14 @@ static inline int dlfrz_load_pages_do_not_overlap_bytes(
     int saw_load = 0;
     int saw_nonempty_load = 0;
 
-    if (!phdr || phentsize != sizeof(Elf64_Phdr) ||
+    if (!phdr || phentsize != sizeof(ElfW(Phdr)) ||
         page_size < 4096 || page_size > 65536 ||
         (page_size & (page_size - 1)) != 0 ||
         phnum > SIZE_MAX / phentsize)
         return 0;
 
     for (size_t i = 0; i < phnum; i++) {
-        Elf64_Phdr load;
+        ElfW(Phdr) load;
         uint64_t page_start;
         uint64_t end_value;
         uint64_t page_end;
@@ -197,7 +197,7 @@ static inline int dlfrz_load_pages_do_not_overlap_bytes(
     return 1;
 }
 
-static inline int dlfrz_load_pages_do_not_overlap(const Elf64_Phdr *phdr,
+static inline int dlfrz_load_pages_do_not_overlap(const ElfW(Phdr) *phdr,
                                                    size_t phnum,
                                                    uint64_t page_size)
 {

@@ -1,7 +1,7 @@
 #ifndef DLFREEZE_GNU_PROPERTIES_H
 #define DLFREEZE_GNU_PROPERTIES_H
 
-#include <elf.h>
+#include "elf_class.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -61,8 +61,8 @@ struct dlfrz_gnu_property_profile {
  * and runtime admission. */
 static inline int dlfrz_gnu_property_binding_supported(
     uint32_t requester_needed_1, uint32_t provider_needed_1,
-    int requester_is_executable, const Elf64_Sym *reference,
-    const Elf64_Sym *definition, int is_copy)
+    int requester_is_executable, const ElfW(Sym) *reference,
+    const ElfW(Sym) *definition, int is_copy)
 {
     const uint32_t indirect =
         DLFRZ_GNU_PROPERTY_1_NEEDED_INDIRECT_EXTERN_ACCESS;
@@ -76,7 +76,7 @@ static inline int dlfrz_gnu_property_binding_supported(
         reference->st_value != 0)
         return 0;
     return !is_copy ||
-           ELF64_ST_VISIBILITY(definition->st_other) != STV_PROTECTED;
+           ELFW(ST_VISIBILITY)(definition->st_other) != STV_PROTECTED;
 }
 
 static inline int dlfrz_aarch64_bti_mapping_required(
@@ -133,15 +133,15 @@ static inline int dlfrz_gnu_property_profile_matches_phdrs(
     const uint8_t *phdr, size_t phdr_size, size_t phnum, size_t phentsize,
     const struct dlfrz_gnu_property_profile *profile)
 {
-    Elf64_Phdr stack = {0};
+    ElfW(Phdr) stack = {0};
     int stack_count = 0;
 
-    if (!phdr || !profile || phentsize != sizeof(Elf64_Phdr) ||
+    if (!phdr || !profile || phentsize != sizeof(ElfW(Phdr)) ||
         phnum == 0 || phnum > SIZE_MAX / phentsize ||
         phnum * phentsize > phdr_size)
         return 0;
     for (size_t i = 0; i < phnum; i++) {
-        Elf64_Phdr current;
+        ElfW(Phdr) current;
 
         memcpy(&current, phdr + i * phentsize, sizeof(current));
         if (current.p_type != PT_GNU_STACK)
@@ -165,7 +165,7 @@ static inline int dlfrz_gnu_property_segment_parse(
 {
     const uint8_t *bytes = (const uint8_t *)segment;
     struct dlfrz_gnu_property_profile profile = {0};
-    Elf64_Nhdr header;
+    ElfW(Nhdr) header;
     size_t cursor = 0;
     size_t name_bytes;
     size_t desc_bytes;

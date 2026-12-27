@@ -38,8 +38,8 @@ struct elf64_load_translation {
 };
 
 struct elf64_image {
-    Elf64_Ehdr ehdr;
-    Elf64_Phdr *phdr;
+    ElfW(Ehdr) ehdr;
+    ElfW(Phdr) *phdr;
     size_t phnum;
     struct elf64_load_translation *load_index;
     size_t load_index_count;
@@ -107,7 +107,7 @@ static int power_of_two_or_zero(uint64_t value)
     return value == 0 || (value & (value - 1)) == 0;
 }
 
-static int segment_coordinates_are_congruent(const Elf64_Phdr *phdr)
+static int segment_coordinates_are_congruent(const ElfW(Phdr) *phdr)
 {
     return phdr->p_align <= 1 ||
            phdr->p_offset % phdr->p_align ==
@@ -115,9 +115,9 @@ static int segment_coordinates_are_congruent(const Elf64_Phdr *phdr)
 }
 
 static int elf64_section_headers_valid(const struct elf64_header_source *source,
-                                       const Elf64_Ehdr *ehdr)
+                                       const ElfW(Ehdr) *ehdr)
 {
-    Elf64_Shdr section_zero;
+    ElfW(Shdr) section_zero;
     size_t count;
     size_t stride;
     size_t size = source->size;
@@ -126,10 +126,10 @@ static int elf64_section_headers_valid(const struct elf64_header_source *source,
     if (ehdr->e_shoff == 0) {
         return ehdr->e_shnum == 0 && ehdr->e_shstrndx == SHN_UNDEF &&
                (ehdr->e_shentsize == 0 ||
-                ehdr->e_shentsize == sizeof(Elf64_Shdr));
+                ehdr->e_shentsize == sizeof(ElfW(Shdr)));
     }
     if (ehdr->e_shoff < sizeof(*ehdr) ||
-        ehdr->e_shentsize < sizeof(Elf64_Shdr) ||
+        ehdr->e_shentsize < sizeof(ElfW(Shdr)) ||
         !range_in_file(ehdr->e_shoff, sizeof(section_zero), size))
         return 0;
     stride = ehdr->e_shentsize;
@@ -163,7 +163,7 @@ static int elf64_section_headers_valid(const struct elf64_header_source *source,
         return 0;
 
     for (size_t i = 0; i < count; i++) {
-        Elf64_Shdr section;
+        ElfW(Shdr) section;
 
         if (!elf64_read_headers(source, ehdr->e_shoff + i * stride,
                                 &section, sizeof(section)) ||
@@ -182,17 +182,17 @@ static int elf64_section_headers_valid(const struct elf64_header_source *source,
 }
 
 static int elf64_dynamic_terminated(const struct elf64_header_source *source,
-                                    const Elf64_Phdr *dynamic)
+                                    const ElfW(Phdr) *dynamic)
 {
     size_t count;
 
-    if (dynamic->p_filesz < sizeof(Elf64_Dyn) ||
-        dynamic->p_filesz % sizeof(Elf64_Dyn) != 0 ||
+    if (dynamic->p_filesz < sizeof(ElfW(Dyn)) ||
+        dynamic->p_filesz % sizeof(ElfW(Dyn)) != 0 ||
         !range_in_file(dynamic->p_offset, dynamic->p_filesz, source->size))
         return 0;
-    count = (size_t)(dynamic->p_filesz / sizeof(Elf64_Dyn));
+    count = (size_t)(dynamic->p_filesz / sizeof(ElfW(Dyn)));
     for (size_t i = 0; i < count;) {
-        Elf64_Dyn entries[16];
+        ElfW(Dyn) entries[16];
         size_t batch = count - i;
 
         if (batch > sizeof(entries) / sizeof(entries[0]))
@@ -216,7 +216,7 @@ static int elf64_dynamic_terminated(const struct elf64_header_source *source,
 }
 
 static int elf64_interp_valid(const uint8_t *data, size_t size,
-                              const Elf64_Phdr *interp)
+                              const ElfW(Phdr) *interp)
 {
     const uint8_t *value;
     size_t length;
@@ -239,7 +239,7 @@ static int elf64_image_open(const struct elf64_header_source *source,
 {
     const uint8_t *data = source->data;
     size_t size = source->size;
-    Elf64_Ehdr ehdr;
+    ElfW(Ehdr) ehdr;
     size_t phdr_bytes;
     unsigned int interp_count = 0;
     unsigned int dynamic_count = 0;
@@ -248,14 +248,14 @@ static int elf64_image_open(const struct elf64_header_source *source,
     unsigned int nonempty_load_count = 0;
     uint64_t previous_load_vaddr = 0;
     int saw_load = 0;
-    const Elf64_Phdr *dynamic_phdr = NULL;
+    const ElfW(Phdr) *dynamic_phdr = NULL;
 
     memset(image, 0, sizeof(*image));
     if (!elf64_read_headers(source, 0, &ehdr, sizeof(ehdr)))
         return -1;
 
     if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
-        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_CLASS] != DLFRZ_ELF_CLASS ||
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
         (ehdr.e_ident[EI_OSABI] != ELFOSABI_NONE &&
@@ -265,7 +265,7 @@ static int elf64_image_open(const struct elf64_header_source *source,
         ehdr.e_machine != DLFREEZE_ELF_MACHINE ||
         ehdr.e_version != EV_CURRENT || ehdr.e_flags != 0 ||
         ehdr.e_ehsize != sizeof(ehdr) ||
-        ehdr.e_phentsize != sizeof(Elf64_Phdr) ||
+        ehdr.e_phentsize != sizeof(ElfW(Phdr)) ||
         ehdr.e_phoff < sizeof(ehdr) || ehdr.e_phnum == 0 ||
         ehdr.e_phnum == PN_XNUM)
         return -1;
@@ -273,7 +273,7 @@ static int elf64_image_open(const struct elf64_header_source *source,
         if (ehdr.e_ident[i] != 0)
             return -1;
 
-    phdr_bytes = (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
+    phdr_bytes = (size_t)ehdr.e_phnum * sizeof(ElfW(Phdr));
     if (!range_in_file(ehdr.e_phoff, phdr_bytes, size) ||
         !elf64_section_headers_valid(source, &ehdr))
         return -1;
@@ -290,7 +290,7 @@ static int elf64_image_open(const struct elf64_header_source *source,
         goto fail;
 
     for (size_t i = 0; i < image->phnum; i++) {
-        const Elf64_Phdr *ph = &image->phdr[i];
+        const ElfW(Phdr) *ph = &image->phdr[i];
 
         if (!power_of_two_or_zero(ph->p_align) ||
             (ph->p_filesz != 0 &&
@@ -637,16 +637,16 @@ static int elf64_parse_verneed(const uint8_t *data, size_t size,
                                uint64_t version_indices[
                                    ELF_VERSION_INDEX_WORDS])
 {
-    const size_t maximum = size / sizeof(Elf64_Vernaux);
+    const size_t maximum = size / sizeof(ElfW(Vernaux));
     size_t capacity = 0;
     uint64_t record_address = address;
 
     if ((address == 0) != (record_count == 0) ||
-        record_count > size / sizeof(Elf64_Verneed))
+        record_count > size / sizeof(ElfW(Verneed)))
         return -1;
     for (uint64_t i = 0; i < record_count; i++) {
         const uint8_t *raw;
-        Elf64_Verneed need;
+        ElfW(Verneed) need;
         const char *file;
         uint64_t aux_address;
         int provider_present;
@@ -671,7 +671,7 @@ static int elf64_parse_verneed(const uint8_t *data, size_t size,
         aux_address = record_address + need.vn_aux;
 
         for (uint16_t j = 0; j < need.vn_cnt; j++) {
-            Elf64_Vernaux aux;
+            ElfW(Vernaux) aux;
             const char *name;
             uint32_t calculated_hash;
             uint16_t version_index;
@@ -730,16 +730,16 @@ static int elf64_parse_verdef(const uint8_t *data, size_t size,
                               uint64_t version_indices[
                                   ELF_VERSION_INDEX_WORDS])
 {
-    const size_t maximum = size / sizeof(Elf64_Verdef);
+    const size_t maximum = size / sizeof(ElfW(Verdef));
     size_t capacity = 0;
     uint64_t record_address = address;
 
     if ((address == 0) != (record_count == 0) ||
-        record_count > size / sizeof(Elf64_Verdef))
+        record_count > size / sizeof(ElfW(Verdef)))
         return -1;
     for (uint64_t i = 0; i < record_count; i++) {
         const uint8_t *raw;
-        Elf64_Verdef definition;
+        ElfW(Verdef) definition;
         uint64_t aux_address;
         const char *name = NULL;
         uint32_t calculated_hash;
@@ -769,7 +769,7 @@ static int elf64_parse_verdef(const uint8_t *data, size_t size,
             return -1;
         aux_address = record_address + definition.vd_aux;
         for (uint16_t j = 0; j < definition.vd_cnt; j++) {
-            Elf64_Verdaux aux;
+            ElfW(Verdaux) aux;
 
             if (*auxiliary_budget == 0)
                 return -1;
@@ -886,21 +886,21 @@ static int elf64_rela_has_tpoff(const uint8_t *data, size_t size,
 
     if (bytes == 0)
         return 0;
-    if (address == 0 || entsz != sizeof(Elf64_Rela) ||
-        bytes % sizeof(Elf64_Rela) != 0 || bytes > SIZE_MAX)
+    if (address == 0 || entsz != sizeof(ElfW(Rela)) ||
+        bytes % sizeof(ElfW(Rela)) != 0 || bytes > SIZE_MAX)
         return -1;
     rela = elf64_vaddr_file(data, size, image, address, bytes);
     if (!rela)
         return -1;
-    count = (size_t)(bytes / sizeof(Elf64_Rela));
+    count = (size_t)(bytes / sizeof(ElfW(Rela)));
     for (size_t i = 0; i < count; i++) {
-        Elf64_Xword r_info;
+        ElfW(Xword) r_info;
 
         memcpy(&r_info,
-               rela + i * sizeof(Elf64_Rela) + offsetof(Elf64_Rela, r_info),
+               rela + i * sizeof(ElfW(Rela)) + offsetof(ElfW(Rela), r_info),
                sizeof(r_info));
         if (elf64_tpoff_relocation(image->ehdr.e_machine,
-                                   ELF64_R_TYPE(r_info))) {
+                                   ELFW(R_TYPE)(r_info))) {
             *found_out = 1;
             break;
         }
@@ -922,15 +922,15 @@ static int elf64_rela_names_dlopen(const uint8_t *data, size_t size,
     if (bytes == 0 || symbols == 0 ||
         !(rela = elf64_vaddr_file(data, size, image, address, bytes)))
         return 0;
-    for (size_t i = 0; i < bytes / sizeof(Elf64_Rela); i++) {
-        Elf64_Rela entry;
-        Elf64_Sym symbol;
+    for (size_t i = 0; i < bytes / sizeof(ElfW(Rela)); i++) {
+        ElfW(Rela) entry;
+        ElfW(Sym) symbol;
         const uint8_t *view;
         const char *name;
         uint32_t index;
 
         memcpy(&entry, rela + i * sizeof(entry), sizeof(entry));
-        index = ELF64_R_SYM(entry.r_info);
+        index = ELFW(R_SYM)(entry.r_info);
         if (index == 0 || index == previous)
             continue;
         previous = index;
@@ -959,8 +959,8 @@ static int parse_elf64(const uint8_t *data, size_t size, struct elf_info *info)
     };
     struct elf64_image image;
     struct dynamic_string_table dyn_strtab;
-    const Elf64_Phdr *dynamic_phdr = NULL;
-    Elf64_Dyn *dynamic = NULL;
+    const ElfW(Phdr) *dynamic_phdr = NULL;
+    ElfW(Dyn) *dynamic = NULL;
     struct needed_name_index *needed_names = NULL;
     uint64_t version_indices[ELF_VERSION_INDEX_WORDS] = {0};
     size_t dynamic_count = 0;
@@ -971,12 +971,12 @@ static int parse_elf64(const uint8_t *data, size_t size, struct elf_info *info)
     if (elf64_image_open(&source, &image) < 0)
         return -1;
 
-    info->ei_class = ELFCLASS64;
+    info->ei_class = DLFRZ_ELF_CLASS;
     info->e_machine = image.ehdr.e_machine;
     info->is_pie = image.ehdr.e_type == ET_DYN;
 
     for (size_t i = 0; i < image.phnum; i++) {
-        const Elf64_Phdr *ph = &image.phdr[i];
+        const ElfW(Phdr) *ph = &image.phdr[i];
 
         if (ph->p_type == PT_INTERP) {
             info->interp = strdup((const char *)data + ph->p_offset);
@@ -995,7 +995,7 @@ static int parse_elf64(const uint8_t *data, size_t size, struct elf_info *info)
         goto out;
     }
 
-    dynamic_count = (size_t)(dynamic_phdr->p_filesz / sizeof(Elf64_Dyn));
+    dynamic_count = (size_t)(dynamic_phdr->p_filesz / sizeof(ElfW(Dyn)));
     dynamic = malloc((size_t)dynamic_phdr->p_filesz);
     if (!dynamic)
         goto out;
@@ -1008,7 +1008,7 @@ static int parse_elf64(const uint8_t *data, size_t size, struct elf_info *info)
     uint64_t declared_strtab_size = 0;
     uint64_t rela_addr = 0;
     uint64_t rela_size = 0;
-    uint64_t rela_ent = sizeof(Elf64_Rela);
+    uint64_t rela_ent = sizeof(ElfW(Rela));
     uint64_t jmprel_addr = 0;
     uint64_t pltrel_size = 0;
     uint64_t pltrel_kind = DT_RELA;
@@ -1020,7 +1020,7 @@ static int parse_elf64(const uint8_t *data, size_t size, struct elf_info *info)
     uint64_t rpath_offset = 0;
     uint64_t runpath_offset = 0;
     uint64_t soname_offset = 0;
-    size_t version_auxiliary_budget = size / sizeof(Elf64_Verdaux);
+    size_t version_auxiliary_budget = size / sizeof(ElfW(Verdaux));
     int has_df_static_tls = 0;
     int has_tpoff = 0;
     int strtab_seen = 0;
@@ -1140,13 +1140,13 @@ static int parse_elf64(const uint8_t *data, size_t size, struct elf_info *info)
      * groups, so admit only complete RELA/JMPREL tuples here. */
     if ((rela_seen || rela_size_seen || rela_ent_seen) &&
         (!rela_seen || !rela_size_seen || !rela_ent_seen || rela_addr == 0 ||
-         rela_ent != sizeof(Elf64_Rela) ||
-         rela_size % sizeof(Elf64_Rela) != 0))
+         rela_ent != sizeof(ElfW(Rela)) ||
+         rela_size % sizeof(ElfW(Rela)) != 0))
         goto out;
     if ((jmprel_seen || pltrel_size_seen || pltrel_kind_seen) &&
         (!jmprel_seen || !pltrel_size_seen || !pltrel_kind_seen ||
          jmprel_addr == 0 || pltrel_kind != DT_RELA ||
-         pltrel_size % sizeof(Elf64_Rela) != 0))
+         pltrel_size % sizeof(ElfW(Rela)) != 0))
         goto out;
     if (elf64_rela_has_tpoff(data, size, &image, rela_addr, rela_size,
                              rela_ent, &has_tpoff) < 0)
@@ -1154,7 +1154,7 @@ static int parse_elf64(const uint8_t *data, size_t size, struct elf_info *info)
     if (pltrel_size != 0 &&
         (pltrel_kind != DT_RELA ||
          elf64_rela_has_tpoff(data, size, &image, jmprel_addr,
-                              pltrel_size, sizeof(Elf64_Rela),
+                              pltrel_size, sizeof(ElfW(Rela)),
                               &has_tpoff) < 0))
         goto out;
     /* A TPOFF relocation constrains the defining TLS module, not
@@ -1413,7 +1413,7 @@ static int map_fd(int fd, uint8_t **data_out, size_t *size_out,
             perror("fstat");
         return -1;
     }
-    if (st.st_size < (off_t)sizeof(Elf64_Ehdr) ||
+    if (st.st_size < (off_t)sizeof(ElfW(Ehdr)) ||
         (uintmax_t)st.st_size > SIZE_MAX) {
         errno = ENOEXEC;
         if (report_error)
@@ -1509,7 +1509,7 @@ int elf_parse_fd_range(int fd, uint64_t offset, size_t length,
     uint8_t *mapping;
     int ret;
 
-    if (fd < 0 || !info || length < sizeof(Elf64_Ehdr))
+    if (fd < 0 || !info || length < sizeof(ElfW(Ehdr)))
         return -1;
     memset(info, 0, sizeof(*info));
     if (fstat(fd, &st) < 0 || st.st_size < 0 ||
