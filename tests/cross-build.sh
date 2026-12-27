@@ -819,6 +819,12 @@ elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
         # /bin/true and so on; the tests freeze and inspect real programs.
         "$PKG" install -y -q --allowerasing coreutils >>"$pkg_log" 2>&1 ||
             true
+    elif grep -q '^ID="*\(amzn\|openEuler\)' /etc/os-release; then
+        # Amazon Linux has the same scripts; openEuler's image lacks the
+        # runtime linker's cache, which packing reads.
+        "$PKG" install -y -q --allowerasing coreutils findutils \
+            >"$pkg_log" 2>&1 || true
+        ldconfig
     fi
     if ! "$PKG" install -y -q \
         gcc gcc-c++ make bash python3 file binutils diffutils glibc-static \
@@ -834,11 +840,27 @@ elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
     # Fedora exposes a real musl compiler wrapper in current releases.  Use it
     # when available so the static bootstrap has the audited post-handoff TLS
     # runtime required by direct mode; older releases may lack these packages.
-    "$PKG" install -y -q musl-gcc musl-libc-static 2>/dev/null || true
+    # openEuler's musl is modified: its loader is ld-musl.so.1, which packing
+    # does not recognize.
+    grep -q '^ID="*openEuler' /etc/os-release ||
+        "$PKG" install -y -q musl-gcc musl-libc-static 2>/dev/null || true
     # Fedora's core repos do not include UPX, so the package install is
     # expected to fail.  Fall through to the GitHub fetch helper below.
     "$PKG" install -y -q upx 2>/dev/null || true
     "$PKG" install -y -q curl tar xz 2>/dev/null || true
+    fetch_upx_from_github || true
+elif command -v zypper >/dev/null 2>&1; then
+    zypper_log=/tmp/dlfreeze-zypper.log
+    if ! zypper -n install --no-recommends \
+        gcc gcc-c++ make bash python3 file binutils diffutils glibc-devel-static \
+        findutils gawk git openssl sqlite3 >"$zypper_log" 2>&1; then
+        echo "ERROR: required package installation failed" >&2
+        tail -50 "$zypper_log" >&2
+        exit 1
+    fi
+    tail -3 "$zypper_log"
+    zypper -n install --no-recommends strace 2>/dev/null || true
+    zypper -n install --no-recommends curl tar xz 2>/dev/null || true
     fetch_upx_from_github || true
 elif [ -f /etc/debian_version ]; then
     export DEBIAN_FRONTEND=noninteractive

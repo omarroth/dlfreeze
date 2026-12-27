@@ -111,9 +111,11 @@ arm64. CI runs the test suite on many of them, not all:
 |---|---|
 | Debian, Ubuntu | Debian 11–13 and testing; Ubuntu 20.04, 22.04, 24.04, 25.04 and 25.10 |
 | RHEL | AlmaLinux 8–10; Rocky Linux and Oracle Linux 8–9 |
-| Fedora, Amazon | Fedora 40–43; Amazon Linux 2023 |
+| Fedora, Amazon | Fedora 40–43; Amazon Linux 2023 and 2027 |
+| SUSE | openSUSE Leap 15.3, 15.5, 15.6 and 16.0; SLES 16.0; openSUSE Tumbleweed (arm64 only) |
+| openEuler, Anolis | openEuler 22.03 and 24.03; current Anolis OS 8 and 23 |
 | Alpine | 3.14, 3.16, 3.18, 3.20–3.22 and edge |
-| Rolling and others | Arch Linux, Void (glibc and musl), Wolfi, openSUSE Leap 15.6, openSUSE Tumbleweed (arm64 only) |
+| Rolling and others | Arch Linux, CachyOS, Manjaro, Void (glibc and musl), Wolfi, Azure Linux 3 |
 
 These use extraction instead:
 
@@ -162,6 +164,15 @@ pass the script or module arguments directly. Trace-time arguments and
 environment variables are not baked into the artifact; provide them again
 when running it. This rule also applies to shell launchers and other wrappers,
 including `bash -c '...'`, which replaces itself with the last command.
+
+dlfreeze's own code needs only a baseline x86-64 CPU. Some distributions build
+their C library for newer ones (x86-64-v2 on Leap 16, x86-64-v3 on Amazon
+Linux 2027), and programs frozen there need the same CPU level.
+
+A library with static TLS, such as `libgomp`, can be loaded at run time only
+when it was recorded: freeze a program which imports NumPy built with OpenMP
+using `-t`, or `dlopen` reports that the library cannot be loaded after
+startup.
 
 Before glibc 2.34, `dlopen` lives in `libdl`. Tracing is refused there for a
 program which tests whether `dlopen` exists without loading `libdl`, because

@@ -134,7 +134,9 @@ BOOTSTRAP_CC := $(STATIC_CC)
 # defaults (or prefixing hardening wrappers) impose a control-flow state on
 # this temporary runtime before the target takes over.  Guarded XSAVE code
 # truthfully contributes a v3 USED note; the post-link gate rejects only an
-# ISA level which the ELF declares NEEDED.
+# ISA level which the ELF declares NEEDED.  Some distributions build their C
+# library above the baseline and say so in its startup file; a static link
+# there cannot do better, so that level is their baseline.
 BOOTSTRAP_X86_CFLAGS := $(if $(filter x86_64,$(STATIC_CC_ARCH)),$(strip \
 	-march=x86-64 \
 	$(call supported_cc_option,$(BOOTSTRAP_CC),-mtune=generic) \
@@ -192,15 +194,17 @@ $(BOOTSTRAP): $(SRC)/bootstrap.c $(SRC)/loader.c $(SRC)/lazy_trampoline.S $(INC)
 			$(RM) "$@"; \
 			exit 1; \
 		fi; \
-		isa_needed=$$(printf '%s\n' "$$notes" | awk \
-			'/x86 ISA needed:/ { \
-			 line=$$0; \
-			 sub(/^.*x86 ISA needed:[[:space:]]*/, "", line); \
-			 sub(/,[[:space:]]*x86 (feature|ISA) (needed|used):.*/, "", line); \
-			 print line \
-			}'); \
-		if [ "$(STATIC_CC_ARCH)" = x86_64 ] && \
-		   printf '%s\n' "$$isa_needed" | grep -Eqi 'x86-64-v[234]'; then \
+		startup=$$($(BOOTSTRAP_CC) -print-file-name=crt1.o); \
+		libc_notes=$$(LC_ALL=C $(READELF) -nW "$$startup" 2>/dev/null || :); \
+		isa_excess=; \
+		for level in x86-64-v2 x86-64-v3 x86-64-v4; do \
+			needed="x86 ISA needed:([[:space:]]*x86-64-[a-z0-9]+,)*[[:space:]]*$$level"; \
+			if printf '%s\n' "$$notes" | grep -Eqi "$$needed" && \
+			   ! printf '%s\n' "$$libc_notes" | grep -Eqi "$$needed"; then \
+				isa_excess=$$level; \
+			fi; \
+		done; \
+		if [ "$(STATIC_CC_ARCH)" = x86_64 ] && [ -n "$$isa_excess" ]; then \
 			echo "dlfreeze-bootstrap: final ELF must not require an x86-64 ISA level above baseline" >&2; \
 			$(RM) "$@"; \
 			exit 1; \

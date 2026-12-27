@@ -38,6 +38,9 @@ on:
           - almalinux-8
           - almalinux-9
           - almalinux-10
+          - amazonlinux-2027
+          - opensuse-16.0
+          - openeuler-24.03
           - arch-latest
       test_start_at:
         description: Optional first tests/run_tests.sh function
@@ -83,6 +86,9 @@ jobs:
           - { env: almalinux-8,    image: "almalinux:8",            arch: amd64, direct: "1" }
           - { env: almalinux-9,    image: "almalinux:9",            arch: amd64, direct: "1" }
           - { env: almalinux-10,   image: "almalinux:10",           arch: amd64, direct: "1" }
+          - { env: amazonlinux-2027, image: "amazonlinux:2027",       arch: amd64, direct: "1" }
+          - { env: opensuse-16.0,  image: "opensuse/leap:16.0",     arch: amd64, direct: "1" }
+          - { env: openeuler-24.03, image: "openeuler/openeuler:24.03-lts", arch: amd64, direct: "1" }
           - { env: arch-latest,    image: "archlinux:latest",        arch: amd64, direct: "1" }
           # aarch64 (native GitHub-hosted arm64 runner)
           - { env: ubuntu-18.04,   image: "ubuntu:18.04",            arch: arm64, direct: "0" }
@@ -103,6 +109,9 @@ jobs:
           - { env: almalinux-8,    image: "almalinux:8",            arch: arm64, direct: "1" }
           - { env: almalinux-9,    image: "almalinux:9",            arch: arm64, direct: "1" }
           - { env: almalinux-10,   image: "almalinux:10",           arch: arm64, direct: "1" }
+          - { env: amazonlinux-2027, image: "amazonlinux:2027",       arch: arm64, direct: "1" }
+          - { env: opensuse-16.0,  image: "opensuse/leap:16.0",     arch: arm64, direct: "1" }
+          - { env: openeuler-24.03, image: "openeuler/openeuler:24.03-lts", arch: arm64, direct: "1" }
           # Arch's official image only ships amd64; arm64 requires
           # the community-maintained menci/archlinuxarm fork.
           - { env: arch-latest,    image: "menci/archlinuxarm:base", arch: arm64, direct: "1" }
