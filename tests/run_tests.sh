@@ -4149,7 +4149,7 @@ C
 .p2align 3
 .long 0xc0008002
 .long 4
-.long 4
+.long 8
 .long 0
 .section .note.GNU-stack,"",@progbits
 ASM
@@ -4160,7 +4160,7 @@ ASM
         rm -rf "$root"
         return
     fi
-    if ! grep -Eqi 'x86 ISA needed:.*x86-64-v3' <<<"$notes"; then
+    if ! grep -Eqi 'x86 ISA needed:.*x86-64-v4' <<<"$notes"; then
         skip "$reject_label" "readelf cannot decode ISA_1_NEEDED"
         rm -rf "$root"
         return
@@ -9690,6 +9690,76 @@ test_trace_without_libdl() {
         pass "weak dlopen reference traced when libc defines it"
     else
         fail "weak dlopen reference" "output=$actual $(cat "$root/log")"
+    fi
+    rm -rf "$root"
+}
+
+# libc reads time, gettimeofday, and sched_getcpu through words of rtld's
+# private state which direct loading has to publish itself.  With the matching
+# system calls refused, only the vDSO (or rseq) can answer.
+test_direct_vdso_functions() {
+    echo "--- vDSO functions without system calls ---"
+
+    local root="$BUILD/vdso_functions" native rc=0 frozen frozen_rc=0
+
+    rm -rf "$root"; mkdir -p "$root"
+    if ! gcc -O2 -Wall -Wextra -Werror -o "$root/target" \
+            tests/vdso_functions.c; then
+        fail "vDSO functions" "fixture compile failed"
+        return
+    fi
+    native=$("$root/target" 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        skip "vDSO functions" "unavailable natively: $native"
+        rm -rf "$root"
+        return
+    fi
+    freeze_require_direct "vDSO functions" "$root/log" "$root/out" \
+        "$root/target" || rc=$?
+    if [ "$rc" -eq 77 ]; then
+        skip "vDSO functions" "$DIRECT_FREEZE_REASON"
+    elif [ "$rc" -eq 0 ]; then
+        frozen=$("$root/out" 2>&1) || frozen_rc=$?
+        if [ "$frozen_rc" -eq 0 ] && [ "$frozen" = "$native" ]; then
+            pass "vDSO functions need no system call"
+        else
+            fail "vDSO functions" "exit=$frozen_rc $frozen (native $native)"
+        fi
+    fi
+    rm -rf "$root"
+}
+
+# glibc makes some of a loaded object's dynamic entries absolute in place, and
+# libraries which check their own integrity (SymCrypt) read them back.
+test_direct_dynamic_addresses() {
+    echo "--- published dynamic section addresses ---"
+
+    local root="$BUILD/dynamic_addresses" native frozen rc=0
+
+    rm -rf "$root"; mkdir -p "$root"
+    if ! gcc -O2 -Wall -Wextra -Werror -o "$root/target" \
+            tests/dynamic_addresses.c -ldl ||
+       ! printf 'int value = 1;\nint *get(void) { return &value; }\n' |
+            gcc -shared -fPIC -x c -o "$root/plugin.so" -; then
+        fail "dynamic addresses" "fixture compile failed"
+        return
+    fi
+    if ! native=$("$root/target" "$root/plugin.so" 2>&1); then
+        fail "dynamic addresses" "native run failed: $native"
+        rm -rf "$root"
+        return
+    fi
+    freeze_require_direct "dynamic addresses" "$root/log" "$root/out" \
+        "$root/target" || rc=$?
+    if [ "$rc" -eq 77 ]; then
+        skip "dynamic addresses" "$DIRECT_FREEZE_REASON"
+    elif [ "$rc" -eq 0 ]; then
+        frozen=$("$root/out" "$root/plugin.so" 2>"$root/err") || rc=$?
+        if [ "$rc" -eq 0 ] && [ "$frozen" = "$native" ]; then
+            pass "dynamic section addresses match native"
+        else
+            fail "dynamic addresses" "exit=$rc $frozen (native $native)"
+        fi
     fi
     rm -rf "$root"
 }
@@ -34328,6 +34398,8 @@ test_glibc_2_31_cpu_features
 test_direct_isa_level_refusal
 test_preload_split_device_identity
 test_trace_without_libdl
+test_direct_vdso_functions
+test_direct_dynamic_addresses
 test_trace_helper_symbol_version_compatibility
 test_trace_helper_main_rpath_ancestry
 test_aux_dependency_lookup_status

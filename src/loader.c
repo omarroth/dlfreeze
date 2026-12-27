@@ -2991,6 +2991,183 @@ static const struct glibc_ver_offsets glibc_aarch64_rtld_672_4512 = {
     .gl_make_stack_executable = -1,
 };
 
+/* openEuler 22.03 (x86-64): glibc 2.34-149.oe2203. */
+static const struct glibc_ver_offsets glibc_x86_rtld_904_4176 = {
+    .glro_tls_static_size     = 680,
+    .glro_tls_static_align    = 688,
+    .glro_debug_printf        = 808,
+    .glro_mcount              = 816,
+    .glro_open                = 832,
+    .glro_close               = 840,
+    .glro_catch_error         = 848,
+    .glro_error_free          = 856,
+    .glro_find_object         = -1,
+    .gl_tls_static_size       = -1,
+    .gl_tls_static_align      = -1,
+    .gl_stack_flags           = 4032,
+    .gl_stack_used            = 4104,
+    .gl_stack_user            = 4120,
+    .gl_stack_cache           = 4136,
+    .gl_rtld_lock_recursive   = -1,
+    .gl_rtld_unlock_recursive = -1,
+    .gl_make_stack_executable = -1,
+};
+
+/* openEuler 24.03 as first released (x86-64): glibc 2.38-29.oe2403. */
+static const struct glibc_ver_offsets glibc_x86_rtld_904_4336 = {
+    .glro_tls_static_size     = 680,
+    .glro_tls_static_align    = 688,
+    .glro_debug_printf        = 800,
+    .glro_mcount              = 808,
+    .glro_open                = 824,
+    .glro_close               = 832,
+    .glro_catch_error         = 840,
+    .glro_error_free          = 848,
+    .glro_find_object         = 872,
+    .gl_tls_static_size       = -1,
+    .gl_tls_static_align      = -1,
+    .gl_stack_flags           = 4192,
+    .gl_stack_used            = 4264,
+    .gl_stack_user            = 4280,
+    .gl_stack_cache           = 4296,
+    .gl_rtld_lock_recursive   = -1,
+    .gl_rtld_unlock_recursive = -1,
+    .gl_make_stack_executable = -1,
+};
+
+/* Anolis OS 23 (x86-64): glibc 2.38-26.an23, with 2.39's memset threshold. */
+static const struct glibc_ver_offsets glibc_x86_rtld_912_4328 = {
+    .glro_tls_static_size     = 688,
+    .glro_tls_static_align    = 696,
+    .glro_debug_printf        = 808,
+    .glro_mcount              = 816,
+    .glro_open                = 832,
+    .glro_close               = 840,
+    .glro_catch_error         = 848,
+    .glro_error_free          = 856,
+    .glro_find_object         = 880,
+    .gl_tls_static_size       = -1,
+    .gl_tls_static_align      = -1,
+    .gl_stack_flags           = 4184,
+    .gl_stack_used            = 4256,
+    .gl_stack_user            = 4272,
+    .gl_stack_cache           = 4288,
+    .gl_rtld_lock_recursive   = -1,
+    .gl_rtld_unlock_recursive = -1,
+    .gl_make_stack_executable = -1,
+};
+
+/* openEuler 24.03 updates (x86-64): glibc 2.38-98.oe2403, which also has the
+ * _dl_x86_tlsdesc_dynamic backport. */
+static const struct glibc_ver_offsets glibc_x86_rtld_928_4336 = {
+    .glro_tls_static_size     = 704,
+    .glro_tls_static_align    = 712,
+    .glro_debug_printf        = 824,
+    .glro_mcount              = 832,
+    .glro_open                = 848,
+    .glro_close               = 856,
+    .glro_catch_error         = 864,
+    .glro_error_free          = 872,
+    .glro_find_object         = 896,
+    .gl_tls_static_size       = -1,
+    .gl_tls_static_align      = -1,
+    .gl_stack_flags           = 4192,
+    .gl_stack_used            = 4264,
+    .gl_stack_user            = 4280,
+    .gl_stack_cache           = 4296,
+    .gl_rtld_lock_recursive   = -1,
+    .gl_rtld_unlock_recursive = -1,
+    .gl_make_stack_executable = -1,
+};
+
+/* openSUSE Leap 16.0 and SLES 16.0 (x86-64): glibc 2.40-160000.7.1. */
+static const struct glibc_ver_offsets glibc_x86_rtld_944_4352 = {
+    .glro_tls_static_size     = 704,
+    .glro_tls_static_align    = 712,
+    .glro_debug_printf        = 840,
+    .glro_mcount              = 848,
+    .glro_open                = 864,
+    .glro_close               = 872,
+    .glro_catch_error         = 880,
+    .glro_error_free          = 888,
+    .glro_find_object         = 912,
+    .gl_tls_static_size       = -1,
+    .gl_tls_static_align      = -1,
+    .gl_stack_flags           = 4208,
+    .gl_stack_used            = 4280,
+    .gl_stack_user            = 4296,
+    .gl_stack_cache           = 4312,
+    .gl_rtld_lock_recursive   = -1,
+    .gl_rtld_unlock_recursive = -1,
+    .gl_make_stack_executable = -1,
+};
+
+/* openEuler 22.03 (AArch64): glibc 2.34-149.oe2203. */
+static const struct glibc_ver_offsets glibc_aarch64_rtld_680_4360 = {
+    .glro_tls_static_size     = 472,
+    .glro_tls_static_align    = 480,
+    .glro_debug_printf        = 584,
+    .glro_mcount              = 592,
+    .glro_open                = 608,
+    .glro_close               = 616,
+    .glro_catch_error         = 624,
+    .glro_error_free          = 632,
+    .glro_find_object         = -1,
+    .gl_tls_static_size       = -1,
+    .gl_tls_static_align      = -1,
+    .gl_stack_flags           = 4216,
+    .gl_stack_used            = 4288,
+    .gl_stack_user            = 4304,
+    .gl_stack_cache           = 4320,
+    .gl_rtld_lock_recursive   = -1,
+    .gl_rtld_unlock_recursive = -1,
+    .gl_make_stack_executable = -1,
+};
+
+/* openEuler 24.03 (AArch64): glibc 2.38-29 and 2.38-98.oe2403. */
+static const struct glibc_ver_offsets glibc_aarch64_rtld_680_4520 = {
+    .glro_tls_static_size     = 472,
+    .glro_tls_static_align    = 480,
+    .glro_debug_printf        = 576,
+    .glro_mcount              = 584,
+    .glro_open                = 600,
+    .glro_close               = 608,
+    .glro_catch_error         = 616,
+    .glro_error_free          = 624,
+    .glro_find_object         = 648,
+    .gl_tls_static_size       = -1,
+    .gl_tls_static_align      = -1,
+    .gl_stack_flags           = 4376,
+    .gl_stack_used            = 4448,
+    .gl_stack_user            = 4464,
+    .gl_stack_cache           = 4480,
+    .gl_rtld_lock_recursive   = -1,
+    .gl_rtld_unlock_recursive = -1,
+    .gl_make_stack_executable = -1,
+};
+
+/* openSUSE Leap 16.0 and SLES 16.0 (AArch64): glibc 2.40-160000.7.1. */
+static const struct glibc_ver_offsets glibc_aarch64_rtld_696_4504 = {
+    .glro_tls_static_size     = 472,
+    .glro_tls_static_align    = 480,
+    .glro_debug_printf        = 592,
+    .glro_mcount              = 600,
+    .glro_open                = 616,
+    .glro_close               = 624,
+    .glro_catch_error         = 632,
+    .glro_error_free          = 640,
+    .glro_find_object         = 664,
+    .gl_tls_static_size       = -1,
+    .gl_tls_static_align      = -1,
+    .gl_stack_flags           = 4360,
+    .gl_stack_used            = 4432,
+    .gl_stack_user            = 4448,
+    .gl_stack_cache           = 4464,
+    .gl_rtld_lock_recursive   = -1,
+    .gl_rtld_unlock_recursive = -1,
+    .gl_make_stack_executable = -1,
+};
+
 /* glibc 2.42 (AArch64): Fedora 43 2.42-17.  2.43 adds one glro word. */
 static const struct glibc_ver_offsets glibc_aarch64_2_42 = {
     .glro_tls_static_size     = 152,
@@ -3019,6 +3196,12 @@ static const struct glibc_ver_offsets *g_glibc_off;
 static size_t g_glibc_rtld_global_ro_size;
 static int g_glibc_vdso_clock_offset = -1;
 static void *g_glibc_vdso_clock;
+/* The words after the clock's: gettimeofday, then x86-64's time and getcpu.
+ * A null entry is one which the target does not read. */
+#define GLIBC_VDSO_MORE 3
+static void *g_glibc_vdso_more[GLIBC_VDSO_MORE];
+/* Set when 2.34 and later look time and gettimeofday up by name instead. */
+static int g_glibc_vdso_by_name;
 static size_t g_glibc_pthread_size;
 static size_t g_glibc_pthread_tid_off;
 static size_t g_glibc_pthread_list_off;
@@ -4352,6 +4535,10 @@ static void *glibc_split_lookup_symbol(
     const char *name, void *map, const Elf64_Sym **reference,
     void **scope, const void *version, int type_class, int flags,
     void *skip_map);
+static void *glibc_vdso_lookup_symbol(
+    const char *name, void *map, const Elf64_Sym **reference,
+    void **scope, const void *version, int type_class, int flags,
+    void *skip_map);
 
 /* _dl_error_free — no-op (our error strings are static) */
 static void glro_dl_error_free(void *ptr) { (void)ptr; }
@@ -5216,6 +5403,20 @@ static void fixup_rtld_for_glibc(const struct glibc_ver_offsets *o)
         *(void **)(g_fake_rtld_global_ro +
                    (size_t)g_glibc_vdso_clock_offset) =
             g_glibc_vdso_clock;
+    for (int i = 0; i < GLIBC_VDSO_MORE; i++)
+        if (g_glibc_vdso_more[i])
+            *(void **)(g_fake_rtld_global_ro +
+                       (size_t)g_glibc_vdso_clock_offset +
+                       (size_t)(i + 1) * sizeof(void *)) =
+                g_glibc_vdso_more[i];
+    if (g_glibc_vdso_by_name) {
+        *(void **)(g_fake_rtld_global_ro +
+                   (size_t)g_glibc_vdso_clock_offset - sizeof(void *)) =
+            g_fake_link_map;
+        *(void **)(g_fake_rtld_global_ro +
+                   (size_t)o->glro_mcount + sizeof(void *)) =
+            (void *)glibc_vdso_lookup_symbol;
+    }
 
     /* Install glibc's complete static-loader hook only at an exact validated
      * layout/release offset.  In 2.34/2.35 a NULL _dl_init_all_dirs selects
@@ -5367,6 +5568,22 @@ glibc_offsets_for_layout(enum dlfrz_glibc_layout_id layout, int glibc_minor)
         return &glibc_x86_rtld_688_4152;
     case DLFRZ_GLIBC_AARCH64_RTLD_584_4336:
         return &glibc_aarch64_rtld_584_4336;
+    case DLFRZ_GLIBC_X86_RTLD_904_4176:
+        return &glibc_x86_rtld_904_4176;
+    case DLFRZ_GLIBC_X86_RTLD_904_4336:
+        return &glibc_x86_rtld_904_4336;
+    case DLFRZ_GLIBC_X86_RTLD_912_4328:
+        return &glibc_x86_rtld_912_4328;
+    case DLFRZ_GLIBC_X86_RTLD_928_4336:
+        return &glibc_x86_rtld_928_4336;
+    case DLFRZ_GLIBC_X86_RTLD_944_4352:
+        return &glibc_x86_rtld_944_4352;
+    case DLFRZ_GLIBC_AARCH64_RTLD_680_4360:
+        return &glibc_aarch64_rtld_680_4360;
+    case DLFRZ_GLIBC_AARCH64_RTLD_680_4520:
+        return &glibc_aarch64_rtld_680_4520;
+    case DLFRZ_GLIBC_AARCH64_RTLD_696_4504:
+        return &glibc_aarch64_rtld_696_4504;
     case DLFRZ_GLIBC_LAYOUT_UNKNOWN:
         break;
     }
@@ -5551,6 +5768,8 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
     g_glibc_rtld_global_ro_size = 0;
     g_glibc_vdso_clock_offset = -1;
     g_glibc_vdso_clock = NULL;
+    memset(g_glibc_vdso_more, 0, sizeof(g_glibc_vdso_more));
+    g_glibc_vdso_by_name = 0;
     memset(&g_glibc_getauxval_contract, 0,
            sizeof(g_glibc_getauxval_contract));
     g_glibc_getauxval_contract_ready = 0;
@@ -6809,6 +7028,7 @@ struct loaded_obj {
     /* Bounded PT_DYNAMIC view, including its terminating DT_NULL entry. */
     const Elf64_Dyn  *dynamic;
     size_t            dynamic_count;
+    int               dynamic_published; /* addresses made absolute */
     /* Loader-owned semantic snapshot.  PT_DYNAMIC remains exposed through
      * link_map for native introspection, but post-admission policy must not be
      * redirected by later writes to its tags/values.  Immutable DT_STRTAB
@@ -11865,14 +12085,14 @@ static int aarch64_musl_gpr_writes(uint32_t insn, uint32_t *writes_out)
         return 1;
     }
 
-    /* Exclusive load/store.  STLXR writes its status register Rs; LDAXR
-     * writes Rt. */
-    if ((insn & 0xfffffc00u) == 0x885ffc00u) {
+    /* Exclusive load/store of any size.  STXR and STLXR write their status
+     * register Rs; LDXR and LDAXR write Rt. */
+    if ((insn & 0x3fff7c00u) == 0x085f7c00u) {
         RECORD_WRITE(insn & 0x1f);
         *writes_out = writes;
         return 1;
     }
-    if ((insn & 0xffe0fc00u) == 0x8800fc00u) {
+    if ((insn & 0x3fe07c00u) == 0x08007c00u) {
         RECORD_WRITE((insn >> 16) & 0x1f);
         *writes_out = writes;
         return 1;
@@ -27875,8 +28095,8 @@ static int initialize_glibc_aarch64_private_contract(
  * Both functions must be exact, bounded, file-backed executable definitions
  * in the selected target libc.  Unknown compiler instruction streams decline
  * direct loading; a release number is not private-ABI evidence. */
-static int glibc_target_function_view(
-    const struct loaded_obj *libc_obj, const char *name,
+static int glibc_target_code_view(
+    const struct loaded_obj *libc_obj, const char *name, unsigned int type,
     size_t minimum, size_t maximum, const uint8_t **code_out,
     size_t *length_out)
 {
@@ -27892,7 +28112,7 @@ static int glibc_target_function_view(
             UNIQUE_DEFAULT_SYMBOL_FOUND ||
         symbol->st_shndx == SHN_UNDEF ||
         symbol->st_shndx >= SHN_LORESERVE ||
-        ELF64_ST_TYPE(symbol->st_info) != STT_FUNC ||
+        ELF64_ST_TYPE(symbol->st_info) != type ||
         symbol->st_size < minimum || symbol->st_size > maximum ||
         symbol->st_size > SIZE_MAX)
         return 0;
@@ -27906,6 +28126,15 @@ static int glibc_target_function_view(
     *code_out = (const uint8_t *)mapped;
     *length_out = length;
     return 1;
+}
+
+static int glibc_target_function_view(
+    const struct loaded_obj *libc_obj, const char *name,
+    size_t minimum, size_t maximum, const uint8_t **code_out,
+    size_t *length_out)
+{
+    return glibc_target_code_view(libc_obj, name, STT_FUNC, minimum, maximum,
+                                  code_out, length_out);
 }
 
 #if defined(__x86_64__)
@@ -27939,6 +28168,22 @@ static int glibc_x86_unique_fs_absolute_disp(
     return 1;
 }
 
+/* Whether any %fs-relative instruction with an absolute address occurs. */
+static int glibc_x86_uses_fs_absolute(const uint8_t *code, size_t length)
+{
+    for (size_t i = 0; i + 9 <= length; i++) {
+        size_t p = i + 1;
+
+        if (code[i] != 0x64)
+            continue;
+        if ((code[p] & 0xf0) == 0x40)
+            p++;
+        if ((code[p + 1] & 0xc7) == 0x04 && code[p + 2] == 0x25)
+            return 1;
+    }
+    return 0;
+}
+
 static int glibc_x86_tcb_contract(const struct loaded_obj *libc_obj)
 {
     const uint8_t *code;
@@ -27969,8 +28214,14 @@ static int glibc_x86_tcb_contract(const struct loaded_obj *libc_obj)
     if (!glibc_target_function_view(
             libc_obj, g_glibc_split_pthread ? "__libc_dlopen_mode"
                                             : "__libc_early_init",
-            64, 512, &code, &length) ||
-        !glibc_x86_unique_fs_absolute_disp(
+            64, 512, &code, &length))
+        return 0;
+    /* Compilers fix where the canary lives, so a libc built without stack
+     * protection (Azure Linux) has nothing to prove, provided that this body
+     * really uses no thread-pointer-relative word at all. */
+    if (!glibc_x86_uses_fs_absolute(code, length))
+        return self_offset == GLIBC_TCB_OFF_SELF;
+    if (!glibc_x86_unique_fs_absolute_disp(
             code, length, 0x8b, 1, &stack_load_offset) ||
         /* Older compilers check with xor instead of sub. */
         (!glibc_x86_unique_fs_absolute_disp(
@@ -28192,6 +28443,16 @@ static int glibc_x86_private_instruction(
     instruction->target = SIZE_MAX;
     instruction->flow = GLIBC_PRIVATE_FLOW_NORMAL;
     instruction->writes = 0;
+    if (code[p] == UINT8_C(0xc4) || code[p] == UINT8_C(0xc5) ||
+        code[p] == UINT8_C(0x62)) {
+        size_t size;
+
+        if (!dlfrz_x86_vector_instruction(
+                code + p, length - p, &size, &instruction->writes))
+            return 0;
+        instruction->end = p + size;
+        return 1;
+    }
     while (p < length && glibc_x86_legacy_prefix(code[p])) {
         operand16 |= code[p] == UINT8_C(0x66);
         address_override |= code[p] == UINT8_C(0x67);
@@ -28674,7 +28935,23 @@ static int glibc_x86_private_memory_operand(
         if (p >= length)
             return 0;
     }
-    if (code[p] == UINT8_C(0x0f)) {
+    if (p + 3 < length && !rex && !legacy_prefix &&
+        ((code[p] == UINT8_C(0xc5) &&
+          code[p + 2] == UINT8_C(0x6f)) ||
+         (code[p] == UINT8_C(0xc4) &&
+          (code[p + 1] & 0x1f) == 1 && code[p + 3] == UINT8_C(0x6f)))) {
+        /* VMOVDQA/VMOVDQU xmm: L=0 and a 66 or F3 prefix. */
+        size_t opcode_position = p + (code[p] == UINT8_C(0xc5) ? 2 : 3);
+        uint8_t vex = code[opcode_position - 1] & 7U;
+
+        if (vex != 1U && vex != 2U)
+            return 0;
+        if (code[p] == UINT8_C(0xc4) &&
+            (code[p + 1] & UINT8_C(0x20)) == 0)
+            rex = 1; /* extends the base register */
+        width = 16;
+        p = opcode_position + 1;
+    } else if (code[p] == UINT8_C(0x0f)) {
         if (p + 1 >= length)
             return 0;
         if (code[p + 1] == UINT8_C(0x6f)) {
@@ -29451,33 +29728,112 @@ static int glibc_aarch64_private_field_at(
            base == expected_base;
 }
 
-/* Compilers schedule GOT loads after unrelated instructions, or keep a GOT
- * page in a callee-saved register and reuse it across calls. Follow only
- * real edges from a reachable ADRP while its page register is still live.
- * Then prove the field access from the exact relocation-backed GOT load. */
-static int glibc_aarch64_rtld_access_from_page(
-    const uint8_t *code, size_t length, uint64_t function_vaddr,
-    uint64_t got_vaddr, size_t position, size_t expected_offset,
-    size_t expected_width, int word_pair)
+static int glibc_aarch64_rtld_access_from_register(
+    const uint8_t *code, size_t length, size_t start, unsigned int page_reg,
+    uint64_t slot, size_t expected_offset, size_t expected_width,
+    int word_pair, int follow_spill);
+
+/* Whether an instruction may change the stack pointer or the word at
+ * SP + offset.  Stores through other registers cannot reach a compiler's
+ * own spill slot. */
+static int glibc_aarch64_may_change_spill(uint32_t insn, size_t offset)
+{
+    size_t start;
+    size_t size;
+
+    /* ADD/SUB SP,... (immediate) */
+    if ((insn & UINT32_C(0xbf80001f)) == UINT32_C(0x9100001f))
+        return 1;
+    /* Loads and stores based on SP */
+    if ((insn & UINT32_C(0x0a0003e0)) != UINT32_C(0x080003e0))
+        return 0;
+    if ((insn & UINT32_C(0x3b000000)) == UINT32_C(0x39000000)) {
+        /* Unsigned scaled immediate; the size field is log2, and a 128-bit
+         * vector register uses size 0 with opc 1x. */
+        unsigned int scale = insn >> 30;
+
+        if ((insn & UINT32_C(0x04800000)) == UINT32_C(0x04800000))
+            scale = 4;
+        if (insn & UINT32_C(0x00400000))
+            return 0; /* load */
+        size = (size_t)1 << scale;
+        start = (size_t)((insn >> 10) & UINT32_C(0xfff)) << scale;
+    } else if ((insn & UINT32_C(0x3b800000)) == UINT32_C(0x29000000)) {
+        /* Register pair with a signed offset */
+        unsigned int scale = insn & UINT32_C(0x04000000)
+            ? 2U + (insn >> 30) : 2U + (insn >> 31);
+        unsigned int immediate = (insn >> 15) & 127U;
+
+        if (insn & UINT32_C(0x00400000))
+            return 0; /* load */
+        if (immediate & 64U)
+            return 0; /* below SP */
+        size = (size_t)2 << scale;
+        start = (size_t)immediate << scale;
+    } else {
+        return 1; /* writeback, and forms not decoded here */
+    }
+    return start < offset + 8 && offset < start + size;
+}
+
+/* A large function may keep the GOT page in its frame instead. */
+static int glibc_aarch64_rtld_access_from_spill(
+    const uint8_t *code, size_t length, size_t start, size_t spill_offset,
+    uint64_t slot, size_t expected_offset, size_t expected_width,
+    int word_pair)
 {
     unsigned char seen[GLIBC_PRIVATE_CFG_LIMIT];
     uint16_t queue[2 * GLIBC_PRIVATE_CFG_LIMIT + 1];
     size_t head = 0;
     size_t tail = 0;
-    uint32_t adrp = read_u32_le(code + position);
-    unsigned int page_reg = adrp & 31U;
-    uint64_t page;
-    uint64_t slot;
 
-    if (page_reg == 31U || function_vaddr > UINT64_MAX - position ||
-        !glibc_aarch64_adrp_page(adrp, function_vaddr + position, &page) ||
-        got_vaddr < page || (slot = got_vaddr - page) > 4095U * 8 ||
-        (slot & 7U) != 0 ||
-        !glibc_private_offset_reachable(
-            code, length, position, glibc_aarch64_private_instruction))
-        return 0;
     ldr_memset(seen, 0, length);
-    queue[tail++] = (uint16_t)(position + 4);
+    queue[tail++] = (uint16_t)start;
+    while (head < tail) {
+        struct glibc_private_instruction decoded;
+        size_t pos = queue[head++];
+        uint32_t encoded;
+
+        if (seen[pos])
+            continue;
+        seen[pos] = 1;
+        if (!glibc_aarch64_private_instruction(code, length, pos, &decoded))
+            continue;
+        encoded = read_u32_le(code + pos);
+        /* ldr Xn,[sp,#imm] */
+        if ((encoded & UINT32_C(0xffc003e0)) == UINT32_C(0xf94003e0) &&
+            (size_t)((encoded >> 10) & UINT32_C(0xfff)) * 8 ==
+                spill_offset &&
+            (encoded & 31U) != 31U &&
+            glibc_aarch64_rtld_access_from_register(
+                code, length, decoded.end, encoded & 31U, slot,
+                expected_offset, expected_width, word_pair, 0))
+            return 1;
+        if (!glibc_aarch64_may_change_spill(encoded, spill_offset) &&
+            !glibc_private_enqueue_successors(
+                &decoded, length, queue, sizeof(queue) / sizeof(queue[0]),
+                &tail))
+            return 0;
+    }
+    return 0;
+}
+
+/* Compilers schedule GOT loads after unrelated instructions, or keep a GOT
+ * page in a callee-saved register and reuse it across calls. Follow only
+ * real edges from a reachable ADRP while its page register is still live.
+ * Then prove the field access from the exact relocation-backed GOT load. */
+static int glibc_aarch64_rtld_access_from_register(
+    const uint8_t *code, size_t length, size_t start, unsigned int page_reg,
+    uint64_t slot, size_t expected_offset, size_t expected_width,
+    int word_pair, int follow_spill)
+{
+    unsigned char seen[GLIBC_PRIVATE_CFG_LIMIT];
+    uint16_t queue[2 * GLIBC_PRIVATE_CFG_LIMIT + 1];
+    size_t head = 0;
+    size_t tail = 0;
+
+    ldr_memset(seen, 0, length);
+    queue[tail++] = (uint16_t)start;
     while (head < tail) {
         struct glibc_private_instruction decoded;
         size_t pos = queue[head++];
@@ -29504,6 +29860,15 @@ static int glibc_aarch64_rtld_access_from_page(
                     glibc_aarch64_private_field_at))
                 return 1;
         }
+        /* str Xpage,[sp,#imm] */
+        if (follow_spill &&
+            (encoded & UINT32_C(0xffc003ff)) ==
+                (UINT32_C(0xf90003e0) | page_reg) &&
+            glibc_aarch64_rtld_access_from_spill(
+                code, length, decoded.end,
+                (size_t)((encoded >> 10) & UINT32_C(0xfff)) * 8, slot,
+                expected_offset, expected_width, word_pair))
+            return 1;
         if (!(decoded.writes & (UINT32_C(1) << page_reg)) &&
             !glibc_private_enqueue_successors(
                 &decoded, length, queue, sizeof(queue) / sizeof(queue[0]),
@@ -29513,17 +29878,41 @@ static int glibc_aarch64_rtld_access_from_page(
     return 0;
 }
 
+static int glibc_aarch64_rtld_access_from_page(
+    const uint8_t *code, size_t length, uint64_t function_vaddr,
+    uint64_t got_vaddr, size_t position, size_t expected_offset,
+    size_t expected_width, int word_pair, int follow_spill)
+{
+    uint32_t adrp = read_u32_le(code + position);
+    unsigned int page_reg = adrp & 31U;
+    uint64_t page;
+    uint64_t slot;
+
+    if (page_reg == 31U || function_vaddr > UINT64_MAX - position ||
+        !glibc_aarch64_adrp_page(adrp, function_vaddr + position, &page) ||
+        got_vaddr < page || (slot = got_vaddr - page) > 4095U * 8 ||
+        (slot & 7U) != 0 ||
+        !glibc_private_offset_reachable(
+            code, length, position, glibc_aarch64_private_instruction))
+        return 0;
+    return glibc_aarch64_rtld_access_from_register(
+        code, length, position + 4, page_reg, slot, expected_offset,
+        expected_width, word_pair, follow_spill);
+}
+
 static int glibc_aarch64_rtld_field_access(
     const uint8_t *code, size_t length, uint64_t function_vaddr,
     uint64_t got_vaddr, size_t expected_offset, size_t expected_width)
 {
     if (length > GLIBC_PRIVATE_CFG_LIMIT)
         return 0;
-    for (size_t pos = 0; pos + 8 <= length; pos += 4)
-        if (glibc_aarch64_rtld_access_from_page(
-                code, length, function_vaddr, got_vaddr, pos, expected_offset,
-                expected_width, 0))
-            return 1;
+    /* Following spills costs more and is rarely needed. */
+    for (int follow_spill = 0; follow_spill <= 1; follow_spill++)
+        for (size_t pos = 0; pos + 8 <= length; pos += 4)
+            if (glibc_aarch64_rtld_access_from_page(
+                    code, length, function_vaddr, got_vaddr, pos,
+                    expected_offset, expected_width, 0, follow_spill))
+                return 1;
     return 0;
 }
 
@@ -29537,7 +29926,7 @@ static int glibc_aarch64_rtld_word_pair_access(
     for (size_t pos = 0; pos + 8 <= length; pos += 4)
         if (glibc_aarch64_rtld_access_from_page(
                 code, length, function_vaddr, got_vaddr, pos, first_offset,
-                sizeof(size_t), 1))
+                sizeof(size_t), 1, 0))
             return 1;
     return 0;
 }
@@ -30092,6 +30481,9 @@ static int glibc_aarch64_live_state(
             size_t load_offset;
             uint32_t initial;
             uint32_t detached;
+            uint32_t swap;
+            unsigned int desired_register = 1;
+            int inline_swap;
             uintptr_t helper_target;
             size_t compare_position = load_position + 4;
             size_t branch_position = load_position + 8;
@@ -30113,23 +30505,37 @@ static int glibc_aarch64_live_state(
             if (!address_live ||
                 !glibc_aarch64_load_word(
                     read_u32_le(code + load_position), address_register,
-                    &loaded_register, &load_offset) ||
-                loaded_register != 0U || load_offset != 0 ||
+                    &loaded_register, &load_offset) || load_offset != 0)
+                continue;
+            /* A libc built for ARMv8.1 swaps inline instead of calling:
+             * CASA/CASAL Wloaded, Wdesired, [Xaddress]. */
+            swap = read_u32_le(code + call_position);
+            inline_swap =
+                (swap & UINT32_C(0xffe07c00)) == UINT32_C(0x88e07c00) &&
+                ((swap >> 16) & 31U) == loaded_register &&
+                ((swap >> 5) & 31U) == address_register;
+            if (inline_swap)
+                desired_register = swap & 31U;
+            if ((!inline_swap && loaded_register != 0U) ||
+                desired_register == loaded_register ||
+                desired_register == address_register ||
                 !glibc_aarch64_compare_immediate(
-                    read_u32_le(code + compare_position), 0,
+                    read_u32_le(code + compare_position), loaded_register,
                     &initial) || initial == 0 ||
                 (read_u32_le(code + branch_position) &
                     UINT32_C(0xff000010)) != UINT32_C(0x54000000) ||
                 !aarch64_decode_movz_u32(
-                    read_u32_le(code + move_position), 1, &detached) ||
+                    read_u32_le(code + move_position), desired_register,
+                    &detached) ||
                 detached == 0 || detached == initial ||
-                !glibc_aarch64_direct_call_target(
-                    code, length, call_position, &helper_target) ||
-                !glibc_aarch64_cas32_helper(obj, helper_target))
+                (!inline_swap &&
+                 (!glibc_aarch64_direct_call_target(
+                      code, length, call_position, &helper_target) ||
+                  !glibc_aarch64_cas32_helper(obj, helper_target))))
                 continue;
             if (call_position + 12 > length ||
                 !glibc_aarch64_compare_immediate(
-                    read_u32_le(code + call_position + 4), 0,
+                    read_u32_le(code + call_position + 4), loaded_register,
                     &observed_initial) || observed_initial != initial ||
                 (read_u32_le(code + call_position + 8) &
                     UINT32_C(0xff000010)) != UINT32_C(0x54000000))
@@ -30140,7 +30546,7 @@ static int glibc_aarch64_live_state(
                 uint32_t value;
 
                 if (glibc_aarch64_compare_immediate(
-                        read_u32_le(code + p), 0, &value) &&
+                        read_u32_le(code + p), loaded_register, &value) &&
                     value == detached &&
                     glibc_private_offset_reachable(
                         code, length, p,
@@ -30621,6 +31027,77 @@ static int glibc_split_lock_callback_witness(
 #endif
 }
 
+/* Whether a libc function reads the pointer-sized GLRO word at an offset. */
+static int glibc_vdso_word_is_read(
+    const struct loaded_obj *libc_obj, const char *name, unsigned int type,
+    size_t offset)
+{
+    const uint8_t *code;
+    size_t length;
+    uint64_t got_vaddr;
+
+    if (offset > g_glibc_rtld_global_ro_size ||
+        sizeof(void *) > g_glibc_rtld_global_ro_size - offset ||
+        !glibc_target_code_view(
+            libc_obj, name, type, 16, 512, &code, &length) ||
+        !glibc_target_rtld_got_slot(
+            libc_obj, "_rtld_global_ro", &got_vaddr) ||
+        (uintptr_t)code < libc_obj->base)
+        return 0;
+#if defined(__x86_64__)
+    return glibc_x86_rtld_field_access(
+        code, length, (uint64_t)((uintptr_t)code - libc_obj->base),
+        got_vaddr, offset, sizeof(void *));
+#elif defined(__aarch64__)
+    return glibc_aarch64_rtld_field_access(
+        code, length, (uint64_t)((uintptr_t)code - libc_obj->base),
+        got_vaddr, offset, sizeof(void *));
+#else
+    return 0;
+#endif
+}
+
+/* The other vDSO words follow the clock's in struct rtld_global_ro.  Publish
+ * each one only when the function it serves is seen to read it.  Before 2.43
+ * the time and gettimeofday resolvers instead pass _dl_sysinfo_map, the word
+ * before the clock's, to _dl_lookup_symbol_x, the word after _dl_mcount. */
+static void glibc_vdso_more_contract(const struct loaded_obj *libc_obj,
+                                     size_t clock_offset)
+{
+    static const struct {
+        const char *function;
+        const char *kernel_name;
+        unsigned int type;
+    } more[GLIBC_VDSO_MORE] = {
+#if defined(__x86_64__)
+        { "gettimeofday", "__vdso_gettimeofday", STT_GNU_IFUNC },
+        { "time", "__vdso_time", STT_GNU_IFUNC },
+        { "sched_getcpu", "__vdso_getcpu", STT_FUNC },
+#elif defined(__aarch64__)
+        { "gettimeofday", "__kernel_gettimeofday", STT_GNU_IFUNC },
+#else
+        { NULL, NULL, 0 },
+#endif
+    };
+    int mcount = g_glibc_off ? g_glibc_off->glro_mcount : -1;
+
+    for (int i = 0; i < GLIBC_VDSO_MORE && more[i].function; i++)
+        if (glibc_vdso_word_is_read(
+                libc_obj, more[i].function, more[i].type,
+                clock_offset + (size_t)(i + 1) * sizeof(void *)))
+            g_glibc_vdso_more[i] =
+                kernel_vdso_function(more[i].kernel_name);
+    g_glibc_vdso_by_name =
+        !g_glibc_split_pthread && mcount >= 0 &&
+        clock_offset >= sizeof(void *) &&
+        glibc_vdso_word_is_read(
+            libc_obj, "gettimeofday", STT_GNU_IFUNC,
+            clock_offset - sizeof(void *)) &&
+        glibc_vdso_word_is_read(
+            libc_obj, "gettimeofday", STT_GNU_IFUNC,
+            (size_t)mcount + sizeof(void *));
+}
+
 /* The vDSO is an optional kernel accelerator rather than correctness
  * state.  Publish it only when both sides of the private ABI are exact:
  * libc uniquely identifies its GLRO slot and the kernel image uniquely
@@ -30631,6 +31108,8 @@ static void glibc_vdso_clock_contract(const struct loaded_obj *libc_obj)
 
     g_glibc_vdso_clock_offset = -1;
     g_glibc_vdso_clock = NULL;
+    memset(g_glibc_vdso_more, 0, sizeof(g_glibc_vdso_more));
+    g_glibc_vdso_by_name = 0;
     if (glibc_vdso_clock_field_offset(
             libc_obj, g_glibc_rtld_global_ro_size,
             &vdso_clock_offset)) {
@@ -30646,6 +31125,7 @@ static void glibc_vdso_clock_contract(const struct loaded_obj *libc_obj)
         if (vdso_clock && vdso_clock_offset <= INT_MAX) {
             g_glibc_vdso_clock_offset = (int)vdso_clock_offset;
             g_glibc_vdso_clock = vdso_clock;
+            glibc_vdso_more_contract(libc_obj, vdso_clock_offset);
         }
     }
 }
@@ -30748,7 +31228,12 @@ static int glibc_private_rtld_contract(
      * two scalar accesses with the same validated private-rtld provenance. */
     GLIBC_RTLD_REQUIRE(glibc_target_rtld_field_access(
             libc_obj, "__getpagesize", 8, 128,
-            "_rtld_global_ro", GLRO_DL_PAGESIZE_OFF, sizeof(size_t)),
+            "_rtld_global_ro", GLRO_DL_PAGESIZE_OFF, sizeof(size_t)) ||
+        /* It returns int, so a build without assertions may load only the
+         * low half of the word. */
+        glibc_target_rtld_field_access(
+            libc_obj, "__getpagesize", 8, 128,
+            "_rtld_global_ro", GLRO_DL_PAGESIZE_OFF, sizeof(int)),
         "pagesize");
     GLIBC_RTLD_REQUIRE(glibc_target_rtld_field_access(
             libc_obj, "__libc_early_init", 64, 512,
@@ -31138,14 +31623,18 @@ static int glibc_aarch64_fallback_rejoins(
             branch = move;
             move = UINT32_C(0xaa0003e1);
         }
-        if (!aarch64_direct_call_target(code, length, i, &target) ||
-            move != UINT32_C(0xaa0003e1) ||
-            (branch & UINT32_C(0xff00001f)) != UINT32_C(0xb4000000) ||
-            target < libc_obj->base ||
-            target - libc_obj->base > INT64_MAX ||
-            !loaded_obj_signed_offset_pointer(
-                libc_obj, (int64_t)(target - libc_obj->base),
-                1, PF_X, &target_code))
+        if (move != UINT32_C(0xaa0003e1) ||
+            (branch & UINT32_C(0xff00001f)) != UINT32_C(0xb4000000))
+            continue;
+        /* BLR Xn: built with -fno-plt */
+        if ((read_u32_le(code + i) & UINT32_C(0xfffffc1f)) !=
+                UINT32_C(0xd63f0000) &&
+            (!aarch64_direct_call_target(code, length, i, &target) ||
+             target < libc_obj->base ||
+             target - libc_obj->base > INT64_MAX ||
+             !loaded_obj_signed_offset_pointer(
+                 libc_obj, (int64_t)(target - libc_obj->base),
+                 1, PF_X, &target_code)))
             continue;
         selectors++;
     }
@@ -31206,9 +31695,33 @@ static int glibc_aarch64_inline_dtor_adjust_at(
     unsigned int map_reg = 31;
     size_t add_position = SIZE_MAX;
     int have_delta = 0;
+    int exclusive = 0;
 
+    /* ARMv8.0 without outlined atomics:
+     *     ldxr Xt,[Xn]; add/sub Xt,Xt,#1; stxr Ws,Xt,[Xn]; cbnz Ws,ldxr */
+    if ((atomic & UINT32_C(0xffff7c00)) == UINT32_C(0xc85f7c00) &&
+        length - position >= 16) {
+        unsigned int value_reg = atomic & 31U;
+        uint32_t store = read_u32_le(code + position + 8);
+        unsigned int status_reg = (store >> 16) & 31U;
+
+        exclusive =
+            value_reg != 31 && address_reg != 31 &&
+            status_reg != 31 && status_reg != value_reg &&
+            status_reg != address_reg && value_reg != address_reg &&
+            read_u32_le(code + position + 4) ==
+                ((expected_delta > 0 ? UINT32_C(0x91000400)
+                                     : UINT32_C(0xd1000400)) |
+                 value_reg << 5 | value_reg) &&
+            (store & UINT32_C(0xffe07fff)) ==
+                (UINT32_C(0xc8007c00) | address_reg << 5 | value_reg) &&
+            read_u32_le(code + position + 12) ==
+                (UINT32_C(0x35ffffa0) | status_reg);
+        if (!exclusive)
+            return 0;
+        have_delta = 1;
     /* LDADD{A,L,AL} Xs,Xt,[Xn] */
-    if ((atomic & UINT32_C(0xff20fc00)) != UINT32_C(0xf8200000) ||
+    } else if ((atomic & UINT32_C(0xff20fc00)) != UINT32_C(0xf8200000) ||
         delta_reg == 31 || address_reg == 31 || delta_reg == address_reg)
         return 0;
     for (size_t p = position; p >= 4 && position - (p - 4) <= 12; p -= 4) {
@@ -31232,7 +31745,8 @@ static int glibc_aarch64_inline_dtor_adjust_at(
     if (expected_delta < 0) {
         uint32_t load;
 
-        if (add_position < 4 || delta_reg < 19 || delta_reg > 28)
+        if (add_position < 4 ||
+            (!exclusive && (delta_reg < 19 || delta_reg > 28)))
             return 0;
         load = read_u32_le(code + add_position - 4);
         if ((load & UINT32_C(0xffc00000)) != UINT32_C(0xf9400000) ||
@@ -31240,7 +31754,7 @@ static int glibc_aarch64_inline_dtor_adjust_at(
             ((load >> 10) & UINT32_C(0xfff)) != 2)
             return 0;
     }
-    for (size_t p = position; p >= 4; p -= 4) {
+    for (size_t p = position; p >= 4 && !have_delta; p -= 4) {
         uint32_t insn = read_u32_le(code + p - 4);
         uint32_t writes;
 
@@ -31479,6 +31993,65 @@ static int glibc_tls_dtor_counter_from_target(
 }
 
 #if defined(__x86_64__)
+/* Read the record's place in struct pthread from the thread start code, which
+ * sits beside pthread_create:
+ *     mov $RSEQ_SIG,%r10d ... lea OFFSET(%reg),%rdi; mov $__NR_rseq,%eax;
+ *     syscall ... movl $RSEQ_CPU_ID_REGISTRATION_FAILED,%fs:OFFSET+4 */
+static int glibc_x86_thread_rseq_offset(
+    const struct loaded_obj *libc_obj, size_t *offset_out)
+{
+    enum { WINDOW = 8192 };
+    /* mov $__NR_rseq,%eax; syscall */
+    static const uint8_t call[] = { 0xb8, 0x4e, 0x01, 0x00, 0x00, 0x0f, 0x05 };
+    /* mov $RSEQ_SIG,%r10d */
+    static const uint8_t signature[] = { 0x41, 0xba, 0x53, 0x30, 0x05, 0x53 };
+    /* movl $RSEQ_CPU_ID_REGISTRATION_FAILED,%fs:DISP32 */
+    static const uint8_t failure[] = { 0x64, 0xc7, 0x04, 0x25 };
+    const uint8_t *code;
+    void *window;
+    size_t length;
+    uint64_t vaddr;
+    unsigned int matches = 0;
+
+    if (!glibc_target_function_view(
+            libc_obj, "pthread_create", 256, 8192, &code, &length))
+        return 0;
+    vaddr = (uint64_t)((uintptr_t)code - libc_obj->base);
+    if (vaddr < WINDOW ||
+        !loaded_obj_vaddr_pointer(libc_obj, vaddr - WINDOW,
+                                  WINDOW + length, PF_X, &window))
+        return 0;
+    code = window;
+    length += WINDOW;
+    for (size_t pos = 32; pos + sizeof(call) + 32 <= length; pos++) {
+        const uint8_t *lea = code + pos - 7;
+        uint32_t offset;
+        int signed_before = 0;
+        int failure_after = 0;
+
+        /* lea DISP32(%reg),%rdi */
+        if (memcmp(code + pos, call, sizeof(call)) != 0 ||
+            (lea[0] & 0xfe) != 0x48 || lea[1] != 0x8d ||
+            (lea[2] & 0xf8) != 0xb8 || (lea[2] & 7) == 4)
+            continue;
+        offset = read_u32_le(lea + 3);
+        for (size_t back = 7 + sizeof(signature); back <= 32; back++)
+            signed_before |= memcmp(code + pos - back, signature,
+                                    sizeof(signature)) == 0;
+        for (size_t next = sizeof(call); next + 12 <= sizeof(call) + 32;
+             next++)
+            failure_after |=
+                memcmp(code + pos + next, failure, sizeof(failure)) == 0 &&
+                read_u32_le(code + pos + next + 4) == offset + 4 &&
+                read_u32_le(code + pos + next + 8) == UINT32_C(0xfffffffe);
+        if (!signed_before || !failure_after)
+            continue;
+        *offset_out = offset;
+        matches++;
+    }
+    return matches == 1;
+}
+
 /* sched_getcpu() returns rseq's cpu_id unless registration failed.  glibc
  * before 2.41 keeps that record in struct pthread; later ones find it through
  * __rseq_offset.  Find which one the target reads, because the loader must
@@ -31519,6 +32092,15 @@ static int glibc_x86_rseq_contract(const struct loaded_obj *libc_obj,
             return 0;
         selected = cpu_id - 4;
         matches++;
+    }
+    /* Azure Linux and Anolis ask the vDSO instead, but each new thread still
+     * registers its record at a fixed place in struct pthread. */
+    if (matches == 0) {
+        if (!glibc_x86_thread_rseq_offset(libc_obj, &selected) ||
+            selected == 0 || (selected & 31U) != 0 ||
+            selected > pthread_size || pthread_size - selected < 32)
+            return 0;
+        matches = 1;
     }
     if (matches != 1)
         return 0;
@@ -40079,6 +40661,48 @@ static int protect_object(struct loaded_obj *obj,
     return 0;
 }
 
+/* glibc's rtld turns these eight dynamic entries into absolute addresses in
+ * place, and code which inspects loaded objects relies on it: a library which
+ * checks its own integrity undoes its relocations by reading them back.  musl
+ * leaves the entries alone. */
+static void publish_dynamic_addresses(struct loaded_obj *obj)
+{
+    if (g_is_musl_runtime || obj->dynamic_published)
+        return;
+    obj->dynamic_published = 1;
+    for (size_t i = 0; i < obj->dynamic_count; i++) {
+        Elf64_Dyn *entry = (Elf64_Dyn *)(uintptr_t)&obj->dynamic[i];
+
+        switch (entry->d_tag) {
+        case DT_HASH:
+        case DT_PLTGOT:
+        case DT_STRTAB:
+        case DT_SYMTAB:
+        case DT_RELA:
+        case DT_JMPREL:
+        case DT_VERSYM:
+        case DT_GNU_HASH:
+            /* A read-only PT_DYNAMIC stays as linked, as it does natively. */
+            if (!loaded_obj_vaddr_pointer(
+                    obj, (uint64_t)((uintptr_t)entry - obj->base),
+                    sizeof(*entry), PF_W, NULL))
+                return;
+            entry->d_un.d_ptr += obj->base;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static int seal_object(struct loaded_obj *obj,
+                       const struct dlfrz_lib_meta *meta)
+{
+    if (obj)
+        publish_dynamic_addresses(obj);
+    return protect_object(obj, meta);
+}
+
 /* Glibc's tunable IDs, value widths, and defaults are a private contract
  * between one libc and its matching interpreter.  Map the admitted target
  * interpreter into an isolated, non-public service image and apply only its
@@ -40539,6 +41163,8 @@ static int target_tunable_accessor_control_flow_safe(
     uint16_t targets[513];
     unsigned int callback_reg = 2;
     size_t entry_move = SIZE_MAX;
+    int callback_register_written = 0;
+    int callback_branch_seen = 0;
 
     if (size % sizeof(uint32_t) != 0)
         return 0;
@@ -40643,6 +41269,7 @@ static int target_tunable_accessor_control_flow_safe(
             UINT32_C(0xd61f0000)) {   /* BR */
             unsigned int reg = (instruction >> 5) & 31U;
 
+            callback_branch_seen = 1;
             if (reg != callback_reg) {
                 size_t previous = offset;
 
@@ -40742,8 +41369,8 @@ static int target_tunable_accessor_control_flow_safe(
         }
 
         /* Whitelist the non-control scalar subset emitted by admitted glibc
-         * accessors.  For every class, Rd/Rt is bits 4:0; rejecting x2 as a
-         * destination proves that the callback argument retains provenance
+         * accessors.  For every class, Rd/Rt is bits 4:0; finding no write to
+         * x2 beside a callback branch proves that the callback argument retains provenance
          * through every path to BR x2 (or mov x16,x2; BR x16). */
         if ((instruction & UINT32_C(0x1f000000)) ==
                 UINT32_C(0x11000000) || /* ADD/SUB immediate */
@@ -40771,7 +41398,7 @@ static int target_tunable_accessor_control_flow_safe(
             unsigned int base = (instruction >> 5) & 31U;
 
             if (second == callback_reg || base == callback_reg)
-                return 0;
+                callback_register_written = 1;
             known_data = 1;
         }
         if (instruction == UINT32_C(0xd503201f) ||
@@ -40781,9 +41408,14 @@ static int target_tunable_accessor_control_flow_safe(
             instruction == UINT32_C(0xd50323bf) || /* AUTIASP */
             instruction == UINT32_C(0xd50323ff))   /* AUTIBSP */
             known_data = 1;
-        if (!known_data || (instruction & 31U) == callback_reg)
+        if (!known_data)
             return 0;
+        if ((instruction & 31U) == callback_reg)
+            callback_register_written = 1;
     }
+    /* An accessor without a callback may use the register as it likes. */
+    if (callback_branch_seen && callback_register_written)
+        return 0;
     if (entry_move != SIZE_MAX) {
         for (size_t offset = 0; offset < size; offset += sizeof(uint32_t))
             if ((flows[offset] == TARGET_TUNABLE_FLOW_BRANCH ||
@@ -41310,6 +41942,8 @@ static int target_x86_cpu_probe_reap(long child, int terminate,
                                      int *status_out)
 {
     int status = 0;
+    uint64_t waited_ns = 0;
+    long pause_ns = 20000;
 
     /* A signal-zero clone is visible only to __WCLONE waits.  Conversely,
      * Linux excludes an ordinary SIGCHLD child from that class.  Keep the
@@ -41324,7 +41958,10 @@ static int target_x86_cpu_probe_reap(long child, int terminate,
          * attempts before declaring containment lost. */
         (void)arch_raw_syscall2(SYS_kill, child, SIGKILL);
     }
-    for (unsigned int attempt = 0; attempt < 64; attempt++) {
+    /* An exiting child closes its pipe before it can be waited for, so the
+     * first attempts often come too early by microseconds.  Start with short
+     * pauses, yet outlast a machine too busy to schedule the child. */
+    while (waited_ns < UINT64_C(5000000000)) {
         long waited = arch_raw_syscall4(
             SYS_wait4, child, (long)&status,
             wait_class | TARGET_X86_WAIT_NOHANG, 0);
@@ -41335,8 +41972,10 @@ static int target_x86_cpu_probe_reap(long child, int terminate,
             return 1;
         }
         if (raw_syscall_failed(waited)) {
-            if (waited == -EINTR)
+            if (waited == -EINTR) {
+                waited_ns += UINT64_C(10000000);
                 continue;
+            }
             return 0;
         }
         if (waited != 0)
@@ -41345,16 +41984,26 @@ static int target_x86_cpu_probe_reap(long child, int terminate,
          * the ordinary form was admitted only with default, unblocked,
          * waitable SIGCHLD state. */
         {
-            struct pollfd no_descriptors;
-            long paused;
+            long request[2] = { 0, pause_ns }; /* struct timespec */
+            long paused = arch_raw_syscall2(
+                SYS_nanosleep, (long)request, 0);
 
-            no_descriptors.fd = -1;
-            no_descriptors.events = 0;
-            no_descriptors.revents = 0;
-            paused = arch_raw_syscall3(
-                SYS_poll, (long)&no_descriptors, 0, 10);
-            if (raw_syscall_failed(paused) && paused != -EINTR)
-                return 0;
+            if (raw_syscall_failed(paused) && paused != -EINTR) {
+                struct pollfd no_descriptors;
+
+                /* A sandbox may admit only poll. */
+                no_descriptors.fd = -1;
+                no_descriptors.events = 0;
+                no_descriptors.revents = 0;
+                pause_ns = 10000000;
+                paused = arch_raw_syscall3(
+                    SYS_poll, (long)&no_descriptors, 0, 10);
+                if (raw_syscall_failed(paused) && paused != -EINTR)
+                    return 0;
+            }
+            waited_ns += (uint64_t)pause_ns;
+            if (pause_ns < 10000000)
+                pause_ns *= 2;
         }
     }
     return 0;
@@ -41891,7 +42540,7 @@ static int initialize_target_x86_cpu_features(int handoff_fd)
     if (!have_hup) {
         events = 0;
         if (target_x86_cpu_probe_poll(
-                pipe_fds[0], POLLHUP, 10, &events) != 1)
+                pipe_fds[0], POLLHUP, 50, &events) != 1)
             goto terminate;
         have_hup = 1;
     }
@@ -47280,7 +47929,7 @@ static int dl_finish_dormant_relocations(const uint8_t *members,
 
         if (!members[i] || !obj->final_protections_pending)
             continue;
-        if (protect_object(obj, &g_dl_metas[i]) < 0) {
+        if (seal_object(obj, &g_dl_metas[i]) < 0) {
             if (irreversible_effects_possible)
                 terminal_after_irreversible_effect(
                     "roll back dormant load");
@@ -47877,7 +48526,7 @@ static int dl_transaction_commit(void)
         ptrdiff_t index = obj - g_all_objs;
 
         if (index < g_dl_transaction.start_nobj || index < 0 ||
-            index >= g_nobj || protect_object(obj, &g_dl_metas[index]) < 0) {
+            index >= g_nobj || seal_object(obj, &g_dl_metas[index]) < 0) {
             dl_set_error(obj->name ? obj->name : "dlopen object",
                          ": cannot set final memory protections");
             goto commit_apply_failure;
@@ -47888,7 +48537,7 @@ static int dl_transaction_commit(void)
 
         if (!dormant_pending[i] || !obj->final_protections_pending)
             continue;
-        if (protect_object(obj, &g_dl_metas[i]) < 0) {
+        if (seal_object(obj, &g_dl_metas[i]) < 0) {
             dl_set_error(obj->name ? obj->name : "dlopen object",
                          ": cannot set final memory protections");
             goto commit_apply_failure;
@@ -50666,6 +51315,28 @@ static void *glibc_split_lookup_symbol(
     return NULL;
 }
 
+/* 2.34 and later reach _dl_lookup_symbol_x here only from the resolvers of
+ * time and gettimeofday, with the map standing for the vDSO.  Everything
+ * else goes through the dlfcn hook. */
+static void *glibc_vdso_lookup_symbol(
+    const char *name, void *map, const Elf64_Sym **reference,
+    void **scope, const void *version, int type_class, int flags,
+    void *skip_map)
+{
+    runtime_loader_lock_token lock_token;
+    void *address = NULL;
+
+    (void)scope; (void)version; (void)type_class; (void)flags;
+    (void)skip_map;
+    lock_token = runtime_loader_lock_acquire();
+    if (map == (void *)g_fake_link_map)
+        address = kernel_vdso_function(name);
+    *reference = address
+        ? glibc_split_absolute_symbol((uintptr_t)address) : NULL;
+    runtime_loader_lock_release(lock_token);
+    return NULL;
+}
+
 #undef DLFREEZE_GLIBC_RTLD_DLOPEN
 
 /* ---- perf map file for profilers (UNUSED — kept for reference) -------- */
@@ -53011,7 +53682,7 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
     for (int i = 0; i < nobj; i++) {
         if (objs[i].final_protections_pending)
             continue;
-        if (protect_object(&objs[i], &metas[idx_map[i]]) < 0) {
+        if (seal_object(&objs[i], &metas[idx_map[i]]) < 0) {
             ldr_err("cannot set final memory protections for", objs[i].name);
             _exit(127);
         }

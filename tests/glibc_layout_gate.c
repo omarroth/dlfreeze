@@ -4415,6 +4415,125 @@ out:
 }
 
 /* 2.31's ld.so has no banner: its layout nominates the release. */
+/* The builds whose profiles came with openEuler, Anolis, and SUSE 16. */
+static int vendor_layouts_valid(void)
+{
+    static const struct {
+        enum dlfrz_glibc_layout_id layout;
+        uint16_t machine;
+        uint64_t glro_size;
+        uint64_t gl_size;
+        int minor;
+        int abi_minor;
+        int hook;
+        int find_object;
+        int memset_threshold;
+    } rows[] = {
+        { DLFRZ_GLIBC_X86_RTLD_904_4176, EM_X86_64, 904, 4176,
+          34, 35, 880, -1, -1 },
+        { DLFRZ_GLIBC_X86_RTLD_904_4336, EM_X86_64, 904, 4336,
+          38, 38, 880, 872, -1 },
+        { DLFRZ_GLIBC_X86_RTLD_912_4328, EM_X86_64, 912, 4328,
+          38, 38, 888, 880, 360 },
+        { DLFRZ_GLIBC_X86_RTLD_928_4336, EM_X86_64, 928, 4336,
+          38, 38, 904, 896, 360 },
+        { DLFRZ_GLIBC_X86_RTLD_944_4352, EM_X86_64, 944, 4352,
+          40, 40, 920, 912, 392 },
+        { DLFRZ_GLIBC_AARCH64_RTLD_680_4360, EM_AARCH64, 680, 4360,
+          34, 35, 656, -1, -1 },
+        { DLFRZ_GLIBC_AARCH64_RTLD_680_4520, EM_AARCH64, 680, 4520,
+          38, 38, 656, 648, -1 },
+        { DLFRZ_GLIBC_AARCH64_RTLD_696_4504, EM_AARCH64, 696, 4504,
+          40, 40, 672, 664, -1 }
+    };
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        enum dlfrz_glibc_layout_id layout = rows[i].layout;
+        int minor = rows[i].minor;
+
+        if (dlfrz_glibc_layout_lookup(rows[i].machine, rows[i].glro_size,
+                                      rows[i].gl_size) != layout ||
+            !dlfrz_glibc_direct_thread_layout_is_supported(layout) ||
+            dlfrz_glibc_split_pthread_layout(layout) ||
+            !dlfrz_glibc_layout_release_is_supported(layout, minor) ||
+            dlfrz_glibc_layout_release_is_supported(layout, minor - 1) ||
+            dlfrz_glibc_layout_release_is_supported(layout, minor + 1) ||
+            dlfrz_glibc_layout_abi_minor(layout, minor) !=
+                rows[i].abi_minor ||
+            dlfrz_glibc_dlfcn_hook_offset(layout, minor) != rows[i].hook ||
+            dlfrz_glibc_dlfcn_hook_offset(layout, minor + 1) != -1 ||
+            dlfrz_glibc_find_object_offset(layout, minor) !=
+                rows[i].find_object)
+            return 0;
+        if (rows[i].machine == EM_X86_64) {
+            struct dlfrz_glibc_x86_cpu_layout cpu;
+
+            if (!dlfrz_glibc_x86_cpu_layout_profile(layout, minor, &cpu) ||
+                !dlfrz_glibc_x86_cpu_object_profile_complete(&cpu) ||
+                cpu.memset_non_temporal_threshold !=
+                    rows[i].memset_threshold)
+                return 0;
+        }
+    }
+    return dlfrz_glibc_legacy_rtld_active_offset(
+               DLFRZ_GLIBC_X86_RTLD_904_4176, 34) == 736 &&
+           dlfrz_glibc_legacy_rtld_active_offset(
+               DLFRZ_GLIBC_AARCH64_RTLD_680_4360, 34) == 528;
+}
+
+/* Lengths and general-register writes, checked against objdump. */
+static int x86_vector_instructions_valid(void)
+{
+    static const struct {
+        unsigned char bytes[11];
+        unsigned char size;
+        unsigned char length; /* zero: refused */
+        uint32_t writes;
+    } rows[] = {
+        /* vmovdqu 0x2a0(%rax),%xmm0 */
+        { { 0xc5, 0xfa, 0x6f, 0x80, 0xa0, 0x02, 0, 0 }, 8, 8, 0 },
+        /* the same, cut short */
+        { { 0xc5, 0xfa, 0x6f, 0x80, 0xa0, 0x02, 0 }, 7, 0, 0 },
+        /* vpextrq $1,%xmm0,%r8 */
+        { { 0xc4, 0xc3, 0xf9, 0x16, 0xc0, 0x01 }, 6, 6, 1U << 8 },
+        /* vmovq %xmm0,%rcx */
+        { { 0xc4, 0xe1, 0xf9, 0x7e, 0xc1 }, 5, 5, 1U << 1 },
+        /* vmovq %xmm0,(%rcx) */
+        { { 0xc4, 0xe1, 0xf9, 0x7e, 0x01 }, 5, 5, 0 },
+        /* vpsrldq $8,%xmm0,%xmm1 */
+        { { 0xc5, 0xf1, 0x73, 0xd8, 0x08 }, 5, 5, 0 },
+        /* vpmovmskb %ymm0,%eax */
+        { { 0xc5, 0xfd, 0xd7, 0xc0 }, 4, 4, 1U << 0 },
+        /* vzeroupper */
+        { { 0xc5, 0xf8, 0x77 }, 3, 3, 0 },
+        /* blsr %rax,%rdx */
+        { { 0xc4, 0xe2, 0xe8, 0xf3, 0xc8 }, 5, 5, 1U << 2 },
+        /* mulx %rcx,%rax,%rdx: writes both */
+        { { 0xc4, 0xe2, 0xfb, 0xf6, 0xd1 }, 5, 5, 1U << 0 | 1U << 2 },
+        /* rorx $3,%rax,%rbx */
+        { { 0xc4, 0xe3, 0xfb, 0xf0, 0xd8, 0x03 }, 6, 6, 1U << 3 },
+        /* vmovdqu64 (%rsi),%zmm16 */
+        { { 0x62, 0xe1, 0xfe, 0x48, 0x6f, 0x06 }, 6, 6, 0 },
+        /* a map which does not exist */
+        { { 0xc4, 0xe9, 0xf9, 0x7e, 0xc1 }, 5, 0, 0 },
+        /* not a vector prefix */
+        { { 0x48, 0x89, 0xc1 }, 3, 0, 0 }
+    };
+
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        size_t length = 0;
+        uint32_t writes = 0;
+        int accepted = dlfrz_x86_vector_instruction(
+            rows[i].bytes, rows[i].size, &length, &writes);
+
+        if (accepted != (rows[i].length != 0) ||
+            (accepted &&
+             (length != rows[i].length || writes != rows[i].writes)))
+            return 0;
+    }
+    return 1;
+}
+
 static int glibc_2_31_layouts_valid(void)
 {
     static const struct {
@@ -4658,6 +4777,8 @@ static int selftest(void)
         dlfrz_glibc_find_object_offset(
             DLFRZ_GLIBC_AARCH64_2_44, 44) != 360 ||
         !glibc_2_31_layouts_valid() ||
+        !vendor_layouts_valid() ||
+        !x86_vector_instructions_valid() ||
         !dlfrz_glibc_direct_thread_layout_is_supported(
             DLFRZ_GLIBC_AARCH64_2_35) ||
         !dlfrz_glibc_direct_thread_layout_is_supported(

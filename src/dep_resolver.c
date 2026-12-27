@@ -2499,7 +2499,8 @@ static char *find_library(const char *name,
             return NULL;
         if (cache_status == GNU_CACHE_UNREADABLE)
             fprintf(stderr,
-                    "dlfreeze: GNU runtime cache cannot be read: %s\n",
+                    "dlfreeze: GNU runtime cache cannot be read "
+                    "(running ldconfig creates it): %s\n",
                     deps->gnu_cache_path ? deps->gnu_cache_path : "(unknown)");
         else if (cache_status == GNU_CACHE_MALFORMED)
             fprintf(stderr,
