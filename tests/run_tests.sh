@@ -9672,8 +9672,11 @@ test_trace_without_libdl() {
                gcc -fPIC -pie -Wl,--no-as-needed -o "$root/by_path" \
                     tests/trace_weak_dlopen.c "$root/stub.so" &&
                readelf -d "$root/by_path" | grep -Fq "[$lib]" &&
-               run_freeze "$DLFREEZE" -t -o "$root/out" -- "$root/by_path" \
-                    >"$root/log" 2>&1; then
+               { run_freeze "$DLFREEZE" -t -o "$root/out" -- \
+                    "$root/by_path" >"$root/log" 2>&1 ||
+                 # Traced, but this runtime cannot replay a pathful entry.
+                 grep -Fq 'pathful DT_NEEDED entries require a supported' \
+                    "$root/log"; }; then
                 pass "libdl named by path is recognized"
             else
                 fail "libdl named by path" "lib=$lib $(cat "$root/log")"
