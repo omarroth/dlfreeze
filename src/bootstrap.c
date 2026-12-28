@@ -1675,14 +1675,19 @@ static int build_extraction_plan(const struct dlfrz_entry *entries,
             int use_full_path = name[0] == '/' &&
                 (entries[i].flags & DLFRZ_FLAG_DLOPEN) != 0;
 
-            if (use_full_path) {
-                if (normalize_extraction_path(name, name_len,
-                                              &item->relative_path) < 0)
+            /* A search path such as $ORIGIN/../lib leaves dot components in
+             * the recorded path.  They cannot name a place below the private
+             * root; the file name alone serves the bare dlopen request. */
+            if (use_full_path &&
+                normalize_extraction_path(name, name_len,
+                                          &item->relative_path) < 0) {
+                if (errno != EINVAL)
                     goto fail;
-            } else if (build_flat_relative_path(name,
-                                                &item->relative_path) < 0) {
-                goto fail;
+                use_full_path = 0;
             }
+            if (!use_full_path &&
+                build_flat_relative_path(name, &item->relative_path) < 0)
+                goto fail;
             if (join_extraction_root(item->relative_path,
                                      &item->full_path) < 0)
                 goto fail;

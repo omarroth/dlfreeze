@@ -12427,6 +12427,63 @@ C
 # interpreter is also a shared-library provider without accepting ambiguous
 # basename collisions in a malformed manifest.
 # ===================================================================
+test_dot_search_path_dlopen_extraction() {
+    echo "--- dlopen through a dotted search path, extracted ---"
+    local root="$BUILD/dot_search_path" actual rc library_path
+    local tool
+
+    tool=$(realpath "$DLFREEZE")
+
+    rm -rf "$root"
+    mkdir -p "$root/bin" "$root/lib"
+    root=$(realpath "$root")
+    cat > "$root/plugin.c" <<'C'
+int dotted_value(void) { return 41; }
+C
+    cat > "$root/main.c" <<'C'
+#include <dlfcn.h>
+#include <stdio.h>
+int main(void)
+{
+    void *handle = dlopen("libdotted.so", RTLD_NOW);
+    int (*value)(void);
+
+    if (!handle)
+        return fprintf(stderr, "%s\n", dlerror()), 1;
+    value = (int (*)(void))dlsym(handle, "dotted_value");
+    printf("dotted=%d\n", value());
+    return 0;
+}
+C
+    if ! gcc -shared -fPIC -o "$root/lib/libdotted.so" "$root/plugin.c" ||
+       ! gcc -o "$root/bin/main" "$root/main.c" -ldl; then
+        fail "dotted search path extraction" "fixture creation failed"
+        rm -rf "$root"
+        return
+    fi
+    for library_path in . ../lib; do
+        if ! (cd "$root/lib" && LD_LIBRARY_PATH="$library_path" \
+                run_freeze "$tool" -x -t -o "$root/frozen" -- \
+                "$root/bin/main") > "$root/log" 2>&1; then
+            fail "dotted search path extraction ($library_path)" \
+                "$(tail -3 "$root/log")"
+            continue
+        fi
+        mv "$root/lib" "$root/away"
+        actual=""; rc=0
+        capture_output actual "$root/frozen" || rc=$?
+        mv "$root/away" "$root/lib"
+        actual=$(printf '%s\n' "$actual" | strip_dlfreeze_warnings)
+        if [ "$rc" -eq 0 ] && [ "$actual" = "dotted=41" ]; then
+            pass "dotted search path extraction ($library_path)"
+        else
+            fail "dotted search path extraction ($library_path)" \
+                "exit=$rc output=$actual"
+        fi
+    done
+    rm -rf "$root"
+}
+
 test_exact_range_duplicate_extraction() {
     echo "--- exact-range duplicate extraction destinations ---"
 
@@ -34444,6 +34501,7 @@ test_trace_tmpdir_selection
 test_bootstrap_tmpdir_selection
 test_executable_path_empty_component
 test_relative_executable_identity_extraction
+test_dot_search_path_dlopen_extraction
 test_exact_range_duplicate_extraction
 test_direct_fork_lifecycle
 test_direct_runtime_service_collisions
