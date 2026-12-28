@@ -44,8 +44,10 @@ jobs:
           IMAGE: ${{ matrix.image }}
           INSTALL: ${{ matrix.install }}
         run: |
+          # 32-bit glibc opens sockets through socketcall, which newer Docker
+          # filters block; without it apt cannot resolve any host name.
           docker run --rm --platform linux/386 -v "$PWD":/source:ro -w /work \
-            -e INSTALL "$IMAGE" sh -euc '
+            --security-opt seccomp=unconfined -e INSTALL "$IMAGE" sh -euc '
               sh -euc "$INSTALL"
               cp -a /source/Makefile /source/include /source/src /source/tests /work/
               make -j"$(nproc)" WERROR=1
