@@ -679,7 +679,7 @@ static int gate_unaligned_scalar_relocations(void)
     if (first != expected)
         return 0;
 
-    relocation_store_u64_pair(
+    relocation_store_word_pair(
         image + 257, UINT64_C(0x1122334455667788),
         UINT64_C(0x99aabbccddeeff00));
     memcpy(&first, image + 257, sizeof(first));
@@ -788,8 +788,8 @@ static int gate_relocation_authority_snapshot(void)
     rela[1].r_info = ELF64_R_INFO(0, ARCH_RELOC_RELATIVE);
     rela[1].r_addend = 0x123;
     *relr = 328;
-    relocation_store_u64(image + 328, 7);
-    relocation_store_u64(image + 400, 9);
+    relocation_store_word(image + 328, 7);
+    relocation_store_word(image + 400, 9);
     memset(&object, 0, sizeof(object));
     object.base = (uintptr_t)image;
     object.phdr = &load;
@@ -803,11 +803,11 @@ static int gate_relocation_authority_snapshot(void)
             &object, LOADED_RELA_DYNAMIC, &object, 1,
             RELOC_PASS_ORDINARY) < 0 ||
         walk_relr(&object, 1) < 0 ||
-        relocation_load_u64(image + 320) !=
+        relocation_load_word(image + 320) !=
             (uint64_t)(uintptr_t)image + UINT64_C(0x123) ||
-        relocation_load_u64(image + 328) !=
+        relocation_load_word(image + 328) !=
             (uint64_t)(uintptr_t)image + 7 ||
-        relocation_load_u64(image + 400) != 9 ||
+        relocation_load_word(image + 400) != 9 ||
         rela[1].r_info == ELF64_R_INFO(0, ARCH_RELOC_RELATIVE))
         goto fail_object;
     dl_release_runtime_mapping(&object);

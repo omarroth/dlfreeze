@@ -155,7 +155,7 @@ $(BUILD)/runtime_probe.o: $(SRC)/runtime_probe.c $(BUILD_STAMP_FILE)
 $(BUILD)/lazy_trampoline.o: $(SRC)/lazy_trampoline.S $(BUILD_STAMP_FILE)
 	$(TOOL_CC) -c -o $@ $<
 
-$(BOOTSTRAP): $(SRC)/bootstrap.c $(SRC)/loader.c $(SRC)/lazy_trampoline.S $(INC)/common.h $(INC)/dynamic_semantics.h $(INC)/elf_class.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/loader.h $(BUILD_STAMP_FILE)
+$(BOOTSTRAP): $(SRC)/bootstrap.c $(SRC)/loader.c $(SRC)/lazy_trampoline.S $(INC)/common.h $(INC)/dynamic_semantics.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/loader.h $(BUILD_STAMP_FILE)
 	@if [ -z "$(STATIC_IMAGE_BASE_LDFLAG)" ]; then \
 		echo "dlfreeze-bootstrap: static linker cannot place the ET_EXEC image at 0x40000000" >&2; \
 		exit 1; \
@@ -284,7 +284,7 @@ clean:
 
 # ── header deps (manual, good enough) ─────────────────────────────
 $(BUILD)/main.o:         $(SRC)/main.c $(INC)/elf_parser.h $(INC)/dep_resolver.h $(INC)/packer.h
-$(BUILD)/elf_parser.o:   $(SRC)/elf_parser.c $(INC)/elf_class.h $(INC)/elf_parser.h $(INC)/load_segments.h
-$(BUILD)/dep_resolver.o: $(SRC)/dep_resolver.c $(INC)/dep_resolver.h $(INC)/elf_class.h $(INC)/elf_parser.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h
-$(BUILD)/packer.o:       $(SRC)/packer.c $(INC)/packer.h $(INC)/common.h $(INC)/dynamic_semantics.h $(INC)/elf_sections.h $(INC)/elf_class.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/dep_resolver.h $(INC)/runtime_probe.h
-$(BUILD)/runtime_probe.o: $(SRC)/loader.c $(INC)/runtime_probe.h $(INC)/common.h $(INC)/dynamic_semantics.h $(INC)/elf_class.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/loader.h
+$(BUILD)/elf_parser.o:   $(SRC)/elf_parser.c $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/elf_parser.h $(INC)/load_segments.h
+$(BUILD)/dep_resolver.o: $(SRC)/dep_resolver.c $(INC)/dep_resolver.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/elf_parser.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h
+$(BUILD)/packer.o:       $(SRC)/packer.c $(INC)/packer.h $(INC)/common.h $(INC)/dynamic_semantics.h $(INC)/elf_sections.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/dep_resolver.h $(INC)/runtime_probe.h
+$(BUILD)/runtime_probe.o: $(SRC)/loader.c $(INC)/runtime_probe.h $(INC)/common.h $(INC)/dynamic_semantics.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/loader.h

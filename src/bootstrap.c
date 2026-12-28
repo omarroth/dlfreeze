@@ -27,7 +27,7 @@
 #include <sys/statvfs.h>
 #include <sys/vfs.h>
 #include <stdint.h>
-#include "elf_class.h"
+#include "elf_arch.h"
 
 #include "common.h"
 #include "load_segments.h"
@@ -2389,8 +2389,8 @@ static int bs_load_geometry_valid(const ElfW(Phdr) *load)
 
     if (!load || load->p_type != PT_LOAD ||
         load->p_filesz > load->p_memsz ||
-        load->p_filesz > UINT64_MAX - load->p_offset ||
-        load->p_memsz > UINT64_MAX - load->p_vaddr)
+        load->p_filesz > DLFRZ_ELF_ADDR_MAX - load->p_offset ||
+        load->p_memsz > DLFRZ_ELF_ADDR_MAX - load->p_vaddr)
         return 0;
     alignment = load->p_align;
     if (alignment > 1) {
@@ -2430,8 +2430,8 @@ static int bs_phdr_segment_geometry_valid(const ElfW(Phdr) *phdr,
     if (!phdr || phdr->p_type != PT_PHDR || !(phdr->p_flags & PF_R) ||
         phdr->p_filesz < table_size || phdr->p_memsz < table_size ||
         phdr->p_filesz > phdr->p_memsz ||
-        phdr->p_filesz > UINT64_MAX - phdr->p_offset ||
-        phdr->p_memsz > UINT64_MAX - phdr->p_vaddr)
+        phdr->p_filesz > DLFRZ_ELF_ADDR_MAX - phdr->p_offset ||
+        phdr->p_memsz > DLFRZ_ELF_ADDR_MAX - phdr->p_vaddr)
         return 0;
     alignment = phdr->p_align;
     if (alignment > 1 &&
@@ -3770,13 +3770,6 @@ static int direct_elf_metadata_is_valid(
 
     const uint8_t *elf = mem + (entry->data_offset - mem_foff);
     const ElfW(Ehdr) *ehdr = (const ElfW(Ehdr) *)elf;
-#if defined(__x86_64__)
-        const uint16_t expected_machine = EM_X86_64;
-#elif defined(__aarch64__)
-        const uint16_t expected_machine = EM_AARCH64;
-#else
-#error "Unsupported architecture"
-#endif
 
         if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) != 0 ||
             ehdr->e_ident[EI_CLASS] != DLFRZ_ELF_CLASS ||
@@ -3787,7 +3780,7 @@ static int direct_elf_metadata_is_valid(
             ehdr->e_ident[EI_ABIVERSION] != 0 ||
             ehdr->e_version != EV_CURRENT ||
             ehdr->e_flags != 0 ||
-            ehdr->e_machine != expected_machine ||
+            ehdr->e_machine != ARCH_ELF_MACHINE ||
             (ehdr->e_type != ET_DYN && ehdr->e_type != ET_EXEC) ||
             (ehdr->e_type == ET_EXEC &&
              ((entry->flags & DLFRZ_FLAG_MAIN_EXE) == 0 ||
@@ -3891,7 +3884,7 @@ static int direct_elf_metadata_is_valid(
             }
             if (ph->p_offset > entry->data_size ||
                 ph->p_filesz > entry->data_size - ph->p_offset ||
-                ph->p_memsz > UINT64_MAX - ph->p_vaddr)
+                ph->p_memsz > DLFRZ_ELF_ADDR_MAX - ph->p_vaddr)
                 return 0;
             if ((ph->p_type == PT_LOAD || ph->p_type == PT_DYNAMIC ||
                  ph->p_type == PT_TLS) && ph->p_filesz > ph->p_memsz)

@@ -1,3 +1,4 @@
+#include "elf_arch.h"
 #include "elf_parser.h"
 #include "load_segments.h"
 
@@ -11,14 +12,6 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-
-#if defined(__x86_64__)
-#define DLFREEZE_ELF_MACHINE EM_X86_64
-#elif defined(__aarch64__)
-#define DLFREEZE_ELF_MACHINE EM_AARCH64
-#else
-#error "dlfreeze supports only x86-64 and AArch64 ELF"
-#endif
 
 #ifndef ELFOSABI_LINUX
 #define ELFOSABI_LINUX 3
@@ -262,7 +255,7 @@ static int elf64_image_open(const struct elf64_header_source *source,
          ehdr.e_ident[EI_OSABI] != ELFOSABI_LINUX) ||
         ehdr.e_ident[EI_ABIVERSION] != 0 ||
         (ehdr.e_type != ET_EXEC && ehdr.e_type != ET_DYN) ||
-        ehdr.e_machine != DLFREEZE_ELF_MACHINE ||
+        ehdr.e_machine != ARCH_ELF_MACHINE ||
         ehdr.e_version != EV_CURRENT || ehdr.e_flags != 0 ||
         ehdr.e_ehsize != sizeof(ehdr) ||
         ehdr.e_phentsize != sizeof(ElfW(Phdr)) ||
@@ -295,7 +288,7 @@ static int elf64_image_open(const struct elf64_header_source *source,
         if (!power_of_two_or_zero(ph->p_align) ||
             (ph->p_filesz != 0 &&
              !range_in_file(ph->p_offset, ph->p_filesz, size)) ||
-            ph->p_vaddr > UINT64_MAX - ph->p_memsz ||
+            ph->p_vaddr > DLFRZ_ELF_ADDR_MAX - ph->p_memsz ||
             ((ph->p_type == PT_LOAD || ph->p_type == PT_DYNAMIC ||
               ph->p_type == PT_TLS) &&
              !segment_coordinates_are_congruent(ph)))

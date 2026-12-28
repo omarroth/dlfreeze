@@ -27,8 +27,8 @@ static inline int dlfrz_segment_is_contained_by_load_bytes(
         return 0;
     memcpy(&subject, subject_pointer, sizeof(subject));
     if (subject.p_filesz > subject.p_memsz ||
-        subject.p_offset > UINT64_MAX - subject.p_filesz ||
-        subject.p_vaddr > UINT64_MAX - subject.p_memsz)
+        subject.p_offset > DLFRZ_ELF_ADDR_MAX - subject.p_filesz ||
+        subject.p_vaddr > DLFRZ_ELF_ADDR_MAX - subject.p_memsz)
         return 0;
 
     for (size_t i = 0; i < phnum; i++) {
@@ -40,8 +40,8 @@ static inline int dlfrz_segment_is_contained_by_load_bytes(
         if (load.p_type != PT_LOAD)
             continue;
         if (load.p_filesz > load.p_memsz ||
-            load.p_offset > UINT64_MAX - load.p_filesz ||
-            load.p_vaddr > UINT64_MAX - load.p_memsz ||
+            load.p_offset > DLFRZ_ELF_ADDR_MAX - load.p_filesz ||
+            load.p_vaddr > DLFRZ_ELF_ADDR_MAX - load.p_memsz ||
             subject.p_offset < load.p_offset ||
             subject.p_vaddr < load.p_vaddr)
             continue;
@@ -100,8 +100,8 @@ static inline int dlfrz_load_file_range_bytes(
             continue;
         if ((saw_load && load.p_vaddr < previous_vaddr) ||
             load.p_filesz > load.p_memsz ||
-            load.p_vaddr > UINT64_MAX - load.p_filesz ||
-            load.p_offset > UINT64_MAX - load.p_filesz)
+            load.p_vaddr > DLFRZ_ELF_ADDR_MAX - load.p_filesz ||
+            load.p_offset > DLFRZ_ELF_ADDR_MAX - load.p_filesz)
             return 0;
         previous_vaddr = load.p_vaddr;
         saw_load = 1;
@@ -181,7 +181,7 @@ static inline int dlfrz_load_pages_do_not_overlap_bytes(
 
         if (load.p_memsz == 0)
             continue;
-        if (load.p_vaddr > UINT64_MAX - load.p_memsz)
+        if (load.p_vaddr > DLFRZ_ELF_ADDR_MAX - load.p_memsz)
             return 0;
         page_start = load.p_vaddr & ~(page_size - 1);
         end_value = load.p_vaddr + load.p_memsz;

@@ -883,7 +883,7 @@ static int initialize_prelinked_phase_plan_fixture(
     fixture->fixups[2] = 2;
     fixture->fixups[3] = 3;
     fixture->fixups[4] = LDR_PRELINK_FIXUP_JMPREL;
-    relocation_store_u64(fixture->mapping + 512,
+    relocation_store_word(fixture->mapping + 512,
                          UINT64_C(0x8877665544332211));
     return 1;
 }
@@ -989,7 +989,7 @@ static int prelinked_phase_plan_gate(void)
 
     reset_prelinked_phase_plan_counters();
     g_relocation_validation_calls = 0;
-    relocation_store_u64(fixture.mapping +
+    relocation_store_word(fixture.mapping +
                              fixture.relocations[0].r_offset,
                          0);
     for (int phase = RELOC_PASS_ORDINARY;
@@ -1000,7 +1000,7 @@ static int prelinked_phase_plan_gate(void)
                 (enum relocation_pass)phase) < 0)
             goto out;
     }
-    if (relocation_load_u64(fixture.mapping +
+    if (relocation_load_word(fixture.mapping +
                                 fixture.relocations[0].r_offset) !=
             (uint64_t)(uintptr_t)(fixture.mapping + 512) ||
         g_prelinked_phase_plan_fast_skips != 3 ||
@@ -1016,7 +1016,7 @@ static int prelinked_phase_plan_gate(void)
     clear_resolution_caches();
     reset_prelinked_phase_plan_counters();
     g_relocation_validation_calls = 0;
-    relocation_store_u64(fixture.mapping +
+    relocation_store_word(fixture.mapping +
                              fixture.relocations[0].r_offset,
                          0);
     for (int phase = RELOC_PASS_ORDINARY;
@@ -1278,14 +1278,14 @@ static int symbolic_relocation_phase_gate(void)
     relocation.r_info = ELF64_R_INFO(1, ARCH_RELOC_GLOB_DAT);
     if (!run_all_relocation_phases(
             &g_all_objs[0], g_all_objs, 2, &relocation, 1) ||
-        relocation_load_u64(mapping + relocation.r_offset) !=
+        relocation_load_word(mapping + relocation.r_offset) !=
             (uint64_t)(uintptr_t)&source)
         goto out;
 
-    relocation_store_u64(mapping + relocation.r_offset, 0);
+    relocation_store_word(mapping + relocation.r_offset, 0);
     if (!run_all_relocation_phases(
             &g_all_objs[0], g_all_objs, 2, &relocation, 0) ||
-        relocation_load_u64(mapping + relocation.r_offset) !=
+        relocation_load_word(mapping + relocation.r_offset) !=
             (uint64_t)(uintptr_t)&source)
         goto out;
 
@@ -1294,11 +1294,11 @@ static int symbolic_relocation_phase_gate(void)
     requester_symbols[1].st_info = ELF64_ST_INFO(STB_GLOBAL, STT_OBJECT);
     requester_symbols[1].st_shndx = 1;
     requester_symbols[1].st_size = sizeof(source);
-    relocation_store_u64(mapping + relocation.r_offset, 0);
+    relocation_store_word(mapping + relocation.r_offset, 0);
     relocation.r_info = ELF64_R_INFO(1, ARCH_RELOC_COPY);
     if (!run_all_relocation_phases(
             &g_all_objs[0], g_all_objs, 2, &relocation, 1) ||
-        relocation_load_u64(mapping + relocation.r_offset) != source)
+        relocation_load_word(mapping + relocation.r_offset) != source)
         goto out;
 
     /* An ELF IFUNC is skipped by ordinary/COPY and consumed only by IFUNC. */
@@ -1315,20 +1315,20 @@ static int symbolic_relocation_phase_gate(void)
         ELF64_ST_INFO(STB_GLOBAL, STT_GNU_IFUNC);
     provider_symbols[1].st_value = resolver - resolver_page;
     provider_symbols[1].st_size = 1;
-    relocation_store_u64(mapping + relocation.r_offset, 0);
+    relocation_store_word(mapping + relocation.r_offset, 0);
     relocation.r_info = ELF64_R_INFO(1, ARCH_RELOC_GLOB_DAT);
     phase_ifunc_calls = 0;
     if (!run_all_relocation_phases(
             &g_all_objs[0], g_all_objs, 2, &relocation, 1) ||
         phase_ifunc_calls != 1 ||
-        relocation_load_u64(mapping + relocation.r_offset) !=
+        relocation_load_word(mapping + relocation.r_offset) !=
             UINT64_C(0x1020304050607080))
         goto out;
-    relocation_store_u64(mapping + relocation.r_offset, 0);
+    relocation_store_word(mapping + relocation.r_offset, 0);
     if (!run_all_relocation_phases(
             &g_all_objs[0], g_all_objs, 2, &relocation, 0) ||
         phase_ifunc_calls != 2 ||
-        relocation_load_u64(mapping + relocation.r_offset) !=
+        relocation_load_word(mapping + relocation.r_offset) !=
             UINT64_C(0x1020304050607080))
         goto out;
     valid = 1;
@@ -1390,7 +1390,7 @@ static int mutable_phase_filter_fail_closed_gate(void)
             ELF64_ST_INFO(STB_GLOBAL, STT_GNU_IFUNC);
         provider_symbols[1].st_value = resolver - resolver_page;
         provider_symbols[1].st_size = 1;
-        relocation_store_u64(mapping + relocation.r_offset, 0);
+        relocation_store_word(mapping + relocation.r_offset, 0);
         phase_ifunc_calls = 0;
         g_relocation_validation_calls = 0;
 
@@ -1426,7 +1426,7 @@ static int mutable_phase_filter_fail_closed_gate(void)
         }
         if (status >= 0 || g_relocation_validation_calls != 2 ||
             phase_ifunc_calls != 0 ||
-            relocation_load_u64(mapping + relocation.r_offset) != 0)
+            relocation_load_word(mapping + relocation.r_offset) != 0)
             goto out;
     }
     valid = 1;
@@ -1490,7 +1490,7 @@ static int mutable_gnu_unique_phase_filter_fail_closed_gate(void)
 
     relocation.r_offset = 128;
     relocation.r_info = ELF64_R_INFO(1, ARCH_RELOC_GLOB_DAT);
-    relocation_store_u64(mapping + relocation.r_offset, 0);
+    relocation_store_word(mapping + relocation.r_offset, 0);
     g_all_objs[0].rela = &relocation;
     g_all_objs[0].rela_count = 1;
     g_relocation_validation_calls = 0;
@@ -1500,7 +1500,7 @@ static int mutable_gnu_unique_phase_filter_fail_closed_gate(void)
         RELOC_PASS_ORDINARY);
     if (status < 0 || g_relocation_validation_calls != 1 ||
         !g_all_objs[0].deferred_gnu_unique_relocations ||
-        relocation_load_u64(mapping + relocation.r_offset) != 0)
+        relocation_load_word(mapping + relocation.r_offset) != 0)
         goto out;
 
     /* A writable VERSYM can invalidate the live name/version query after
@@ -1510,7 +1510,7 @@ static int mutable_gnu_unique_phase_filter_fail_closed_gate(void)
         &g_all_objs[0], LOADED_RELA_DYNAMIC, g_all_objs, 2,
         RELOC_PASS_GNU_UNIQUE);
     if (status >= 0 || g_relocation_validation_calls != 2 ||
-        relocation_load_u64(mapping + relocation.r_offset) != 0)
+        relocation_load_word(mapping + relocation.r_offset) != 0)
         goto out;
     valid = 1;
 
@@ -1563,10 +1563,10 @@ static int relocation_phase_validation_gate(void)
             goto out;
     }
     if (g_relocation_validation_calls != 1 ||
-        relocation_load_u64(mapping + relocation.r_offset) != expected)
+        relocation_load_word(mapping + relocation.r_offset) != expected)
         goto out;
 
-    relocation_store_u64(mapping + relocation.r_offset, 0);
+    relocation_store_word(mapping + relocation.r_offset, 0);
     obj.rela = &relocation;
     obj.rela_count = 1;
     g_relocation_validation_calls = 0;
@@ -1578,7 +1578,7 @@ static int relocation_phase_validation_gate(void)
             goto out;
     }
     if (g_relocation_validation_calls != 1 ||
-        relocation_load_u64(mapping + relocation.r_offset) != expected)
+        relocation_load_word(mapping + relocation.r_offset) != expected)
         goto out;
     valid = 1;
 

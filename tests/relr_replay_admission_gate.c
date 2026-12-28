@@ -34,10 +34,10 @@ static int gate_replay_requires_complete_admission(void)
 
     gate_object_init(&obj, image, sizeof(image), phdr, 1);
     *relr = 256;
-    relocation_store_u64(image + 256, 7);
+    relocation_store_word(image + 256, 7);
     obj.relr = relr;
     obj.relr_count = 1;
-    if (walk_relr(&obj, 1) == 0 || relocation_load_u64(image + 256) != 7)
+    if (walk_relr(&obj, 1) == 0 || relocation_load_word(image + 256) != 7)
         return 0;
 
     memset(&obj, 0, sizeof(obj));
@@ -50,7 +50,7 @@ static int gate_replay_requires_complete_admission(void)
     if (validate_object_relocations(&obj) == 0 ||
         obj.relr_replay_state != LOADED_RELR_UNADMITTED ||
         walk_relr(&obj, 1) == 0 ||
-        relocation_load_u64(image + 256) != 7) {
+        relocation_load_word(image + 256) != 7) {
         dl_release_runtime_mapping(&obj);
         return 0;
     }
@@ -68,19 +68,19 @@ static int gate_prelinked_relr_is_replayed_once(void)
 
     gate_object_init(&obj, image, sizeof(image), phdr, 1);
     obj.flags = LDR_FLAG_PRELINKED;
-    relocation_store_u64(image + 256, serialized);
+    relocation_store_word(image + 256, serialized);
     if (publish_loaded_relocation_authority(
             &obj, NULL, 0, NULL, 0, &entry, 1) < 0)
         return 0;
     if (validate_object_relocations(&obj) < 0 ||
         obj.relr_replay_state != LOADED_RELR_ADMITTED ||
-        relocation_load_u64(image + 256) != serialized ||
+        relocation_load_word(image + 256) != serialized ||
         walk_relr(&obj, 1) < 0 ||
         obj.relr_replay_state != LOADED_RELR_REPLAYED ||
-        relocation_load_u64(image + 256) !=
+        relocation_load_word(image + 256) !=
             serialized + (uint64_t)(uintptr_t)image ||
         walk_relr(&obj, 1) == 0 ||
-        relocation_load_u64(image + 256) !=
+        relocation_load_word(image + 256) !=
             serialized + (uint64_t)(uintptr_t)image) {
         dl_release_runtime_mapping(&obj);
         return 0;
@@ -98,12 +98,12 @@ static int gate_empty_and_inconsistent_tables(void)
     uint64_t sentinel = UINT64_C(0xa5a5a5a55a5a5a5a);
 
     gate_object_init(&obj, image, sizeof(image), phdr, 1);
-    relocation_store_u64(image + 256, sentinel);
+    relocation_store_word(image + 256, sentinel);
     if (validate_object_relocations(&obj) < 0 ||
         obj.relr_replay_state != LOADED_RELR_UNADMITTED ||
         walk_relr(&obj, 1) < 0 ||
         obj.relr_replay_state != LOADED_RELR_UNADMITTED ||
-        relocation_load_u64(image + 256) != sentinel)
+        relocation_load_word(image + 256) != sentinel)
         return 0;
 
     gate_object_init(&obj, image, sizeof(image), phdr, 1);
@@ -112,7 +112,7 @@ static int gate_empty_and_inconsistent_tables(void)
         obj.relr_replay_state != LOADED_RELR_UNADMITTED ||
         walk_relr(&obj, 1) < 0 ||
         obj.relr_replay_state != LOADED_RELR_UNADMITTED ||
-        relocation_load_u64(image + 256) != sentinel)
+        relocation_load_word(image + 256) != sentinel)
         return 0;
 
     gate_object_init(&obj, image, sizeof(image), phdr, 1);
@@ -120,7 +120,7 @@ static int gate_empty_and_inconsistent_tables(void)
     if (validate_object_relocations(&obj) == 0 ||
         obj.relr_replay_state != LOADED_RELR_UNADMITTED ||
         walk_relr(&obj, 1) == 0 ||
-        relocation_load_u64(image + 256) != sentinel)
+        relocation_load_word(image + 256) != sentinel)
         return 0;
 
     gate_object_init(&obj, image, sizeof(image), phdr, 1);
@@ -128,7 +128,7 @@ static int gate_empty_and_inconsistent_tables(void)
     if (validate_object_relocations(&obj) == 0 ||
         obj.relr_replay_state != LOADED_RELR_UNADMITTED ||
         walk_relr(&obj, 1) == 0 ||
-        relocation_load_u64(image + 256) != sentinel)
+        relocation_load_word(image + 256) != sentinel)
         return 0;
     return 1;
 }
@@ -147,23 +147,23 @@ static int gate_chained_bitmaps_and_address_reset(void)
     entries[2] = UINT64_MAX; /* Every one of the 63 bitmap slots. */
     entries[3] = 1538;       /* A direct entry resets the bitmap cursor. */
     entries[4] = 3;
-    relocation_store_u64(image + 258, 1);
+    relocation_store_word(image + 258, 1);
     for (unsigned int i = 0; i < 63; i++)
-        relocation_store_u64(image + 770 + (size_t)i * 8, 2 + i);
-    relocation_store_u64(image + 1538, 65);
-    relocation_store_u64(image + 1546, 66);
+        relocation_store_word(image + 770 + (size_t)i * 8, 2 + i);
+    relocation_store_word(image + 1538, 65);
+    relocation_store_word(image + 1546, 66);
 
     if (publish_loaded_relocation_authority(
             &obj, NULL, 0, NULL, 0, entries, 5) < 0 ||
         validate_object_relocations(&obj) < 0 || walk_relr(&obj, 1) < 0 ||
-        relocation_load_u64(image + 258) != base + 1 ||
-        relocation_load_u64(image + 1538) != base + 65 ||
-        relocation_load_u64(image + 1546) != base + 66) {
+        relocation_load_word(image + 258) != base + 1 ||
+        relocation_load_word(image + 1538) != base + 65 ||
+        relocation_load_word(image + 1546) != base + 66) {
         dl_release_runtime_mapping(&obj);
         return 0;
     }
     for (unsigned int i = 0; i < 63; i++) {
-        if (relocation_load_u64(image + 770 + (size_t)i * 8) !=
+        if (relocation_load_word(image + 770 + (size_t)i * 8) !=
             base + 2 + i) {
             dl_release_runtime_mapping(&obj);
             return 0;
@@ -186,11 +186,11 @@ static int gate_bss_end_boundary(void)
     phdr[0].p_filesz = 256;
     phdr[0].p_memsz = 512;
     entry = 504;
-    relocation_store_u64(image + 504, 7);
+    relocation_store_word(image + 504, 7);
     if (publish_loaded_relocation_authority(
             &obj, NULL, 0, NULL, 0, &entry, 1) < 0 ||
         validate_object_relocations(&obj) < 0 || walk_relr(&obj, 1) < 0 ||
-        relocation_load_u64(image + 504) != base + 7) {
+        relocation_load_word(image + 504) != base + 7) {
         dl_release_runtime_mapping(&obj);
         return 0;
     }
@@ -202,14 +202,14 @@ static int gate_bss_end_boundary(void)
     phdr[0].p_filesz = 256;
     phdr[0].p_memsz = 512;
     entry = 506;
-    relocation_store_u64(image + 506, sentinel);
+    relocation_store_word(image + 506, sentinel);
     if (publish_loaded_relocation_authority(
             &obj, NULL, 0, NULL, 0, &entry, 1) < 0)
         return 0;
     if (validate_object_relocations(&obj) == 0 ||
         obj.relr_replay_state != LOADED_RELR_UNADMITTED ||
         walk_relr(&obj, 1) == 0 ||
-        relocation_load_u64(image + 506) != sentinel) {
+        relocation_load_word(image + 506) != sentinel) {
         dl_release_runtime_mapping(&obj);
         return 0;
     }
@@ -240,15 +240,15 @@ static int gate_malformed_relr_rejected(void)
     entries[0] = 258; /* Every even address is representable, including
                        * destinations which are not pointer-aligned. */
     entries[1] = 3;
-    relocation_store_u64(image + 258, 6);
-    relocation_store_u64(image + 266, 7);
+    relocation_store_word(image + 258, 6);
+    relocation_store_word(image + 266, 7);
     if (publish_loaded_relocation_authority(
             &obj, NULL, 0, NULL, 0, entries, 2) < 0)
         return 0;
     if (validate_object_relocations(&obj) < 0 || walk_relr(&obj, 1) < 0 ||
-        relocation_load_u64(image + 258) !=
+        relocation_load_word(image + 258) !=
             (uint64_t)(uintptr_t)image + 6 ||
-        relocation_load_u64(image + 266) !=
+        relocation_load_word(image + 266) !=
             (uint64_t)(uintptr_t)image + 7) {
         dl_release_runtime_mapping(&obj);
         return 0;
@@ -380,8 +380,8 @@ static int gate_arbitrary_direct_order_and_duplicates(void)
     uint64_t duplicate_expected = 7;
 
     gate_object_init(&obj, image, sizeof(image), phdr, 1);
-    relocation_store_u64(image + 640, 5);
-    relocation_store_u64(image + 256, 7);
+    relocation_store_word(image + 640, 5);
+    relocation_store_word(image + 256, 7);
     if (publish_loaded_relocation_authority(
             &obj, NULL, 0, NULL, 0, entries, 3) < 0 ||
         validate_object_relocations(&obj) < 0 ||
@@ -391,8 +391,8 @@ static int gate_arbitrary_direct_order_and_duplicates(void)
     }
     duplicate_expected += base;
     duplicate_expected += base;
-    if (relocation_load_u64(image + 640) != base + 5 ||
-        relocation_load_u64(image + 256) != duplicate_expected) {
+    if (relocation_load_word(image + 640) != base + 5 ||
+        relocation_load_word(image + 256) != duplicate_expected) {
         dl_release_runtime_mapping(&obj);
         return 0;
     }
@@ -415,13 +415,13 @@ static int gate_adjacent_writable_straddle_rejected(void)
     phdr[1].p_flags = PF_W;
     phdr[1].p_vaddr = 192;
     phdr[1].p_memsz = 128; /* [192, 320) */
-    relocation_store_u64(image + 186, sentinel);
+    relocation_store_word(image + 186, sentinel);
     if (publish_loaded_relocation_authority(
             &obj, NULL, 0, NULL, 0, &entry, 1) < 0)
         return 0;
     if (validate_object_relocations(&obj) == 0 ||
         obj.relr_replay_state != LOADED_RELR_UNADMITTED ||
-        relocation_load_u64(image + 186) != sentinel) {
+        relocation_load_word(image + 186) != sentinel) {
         dl_release_runtime_mapping(&obj);
         return 0;
     }
@@ -458,7 +458,7 @@ static int gate_frontier_mapping_and_allocation_failure(void)
         uint64_t offset = phdr[reverse].p_vaddr + 2;
 
         entries[i] = offset;
-        relocation_store_u64(image + offset, i + 1);
+        relocation_store_word(image + offset, i + 1);
     }
     if (publish_loaded_relocation_authority(
             &obj, NULL, 0, NULL, 0, entries, LOAD_COUNT) < 0)
@@ -477,7 +477,7 @@ static int gate_frontier_mapping_and_allocation_failure(void)
         size_t reverse = LOAD_COUNT - 1 - i;
         uint64_t offset = phdr[reverse].p_vaddr + 2;
 
-        if (relocation_load_u64(image + offset) != base + i + 1) {
+        if (relocation_load_word(image + offset) != base + i + 1) {
             dl_release_runtime_mapping(&obj);
             return 0;
         }
@@ -489,7 +489,7 @@ static int gate_frontier_mapping_and_allocation_failure(void)
         &obj, image, sizeof(image), phdr, LOAD_COUNT);
     for (size_t i = 0; i < LOAD_COUNT; i++) {
         entries[i] = phdr[i].p_vaddr + 2;
-        relocation_store_u64(image + entries[i], UINT64_C(0x55aa));
+        relocation_store_word(image + entries[i], UINT64_C(0x55aa));
     }
     if (publish_loaded_relocation_authority(
             &obj, NULL, 0, NULL, 0, entries, LOAD_COUNT) < 0)
@@ -511,7 +511,7 @@ static int gate_frontier_mapping_and_allocation_failure(void)
     }
     g_relr_writable_index_force_allocation_failure = 0;
     for (size_t i = 0; i < LOAD_COUNT; i++) {
-        if (relocation_load_u64(image + entries[i]) != UINT64_C(0x55aa)) {
+        if (relocation_load_word(image + entries[i]) != UINT64_C(0x55aa)) {
             dl_release_runtime_mapping(&obj);
             return 0;
         }
@@ -521,7 +521,7 @@ static int gate_frontier_mapping_and_allocation_failure(void)
         return 0;
     }
     for (size_t i = 0; i < LOAD_COUNT; i++) {
-        if (relocation_load_u64(image + entries[i]) !=
+        if (relocation_load_word(image + entries[i]) !=
             base + UINT64_C(0x55aa)) {
             dl_release_runtime_mapping(&obj);
             return 0;
@@ -625,10 +625,10 @@ static int gate_writable_authority_and_fast_replay(void)
     relr[0] = 64;
     relr[1] = 256;
     relr[2] = ((UINT64_C(1) << 0 | UINT64_C(1) << 2) << 1) | 1;
-    relocation_store_u64(image + 256, 1);
-    relocation_store_u64(image + 264, 2);
-    relocation_store_u64(image + 280, 3);
-    relocation_store_u64(image + 400, 9);
+    relocation_store_word(image + 256, 1);
+    relocation_store_word(image + 264, 2);
+    relocation_store_word(image + 280, 3);
+    relocation_store_word(image + 400, 9);
 
     if (publish_loaded_relocation_authority(
             &obj, NULL, 0, NULL, 0, relr, 3) < 0 ||
@@ -653,17 +653,17 @@ static int gate_writable_authority_and_fast_replay(void)
         obj.relr_replay_state != LOADED_RELR_REPLAYED ||
         g_relr_writable_index_queries != admitted_queries ||
         g_loaded_obj_vaddr_pointer_calls != 0 ||
-        relocation_load_u64(image + 64) !=
+        relocation_load_word(image + 64) !=
             (uint64_t)(uintptr_t)image + 400 ||
-        relocation_load_u64(image + 256) != expected0 ||
-        relocation_load_u64(image + 264) != expected1 ||
-        relocation_load_u64(image + 280) != expected2 ||
-        relocation_load_u64(image + 400) != 9) {
+        relocation_load_word(image + 256) != expected0 ||
+        relocation_load_word(image + 264) != expected1 ||
+        relocation_load_word(image + 280) != expected2 ||
+        relocation_load_word(image + 400) != 9) {
         dl_release_runtime_mapping(&obj);
         return 0;
     }
     if (walk_relr(&obj, 1) == 0 ||
-        relocation_load_u64(image + 256) != expected0) {
+        relocation_load_word(image + 256) != expected0) {
         dl_release_runtime_mapping(&obj);
         return 0;
     }
@@ -694,8 +694,8 @@ static int gate_readonly_authority_fast_replay(void)
     phdr[2].p_memsz = 64;
     relr[0] = 256;
     relr[1] = 3;
-    relocation_store_u64(image + 256, 4);
-    relocation_store_u64(image + 264, 5);
+    relocation_store_word(image + 256, 4);
+    relocation_store_word(image + 264, 5);
 
     if (publish_loaded_relocation_authority(
             &obj, NULL, 0, NULL, 0, relr, 2) < 0 ||
@@ -710,9 +710,9 @@ static int gate_readonly_authority_fast_replay(void)
         walk_relr(&obj, 1) < 0 ||
         g_relr_writable_index_queries != admitted_queries ||
         g_loaded_obj_vaddr_pointer_calls != 0 ||
-        relocation_load_u64(image + 256) !=
+        relocation_load_word(image + 256) !=
             (uint64_t)(uintptr_t)image + 4 ||
-        relocation_load_u64(image + 264) !=
+        relocation_load_word(image + 264) !=
             (uint64_t)(uintptr_t)image + 5)
         return 0;
     dl_release_runtime_mapping(&obj);
@@ -768,7 +768,7 @@ static int gate_bitmap_span_admission(void)
 
             if (walk_relr(&obj, 1) < 0 ||
                 g_relr_writable_index_queries != queries ||
-                relocation_load_u64(image + 128) != (uintptr_t)image) {
+                relocation_load_word(image + 128) != (uintptr_t)image) {
                 dl_release_runtime_mapping(&obj);
                 return 0;
             }
@@ -776,13 +776,13 @@ static int gate_bitmap_span_admission(void)
                 uint64_t expected = bitmap & (UINT64_C(1) << bit)
                     ? (uintptr_t)image : 0;
 
-                if (relocation_load_u64(image + 136 + bit * 8) != expected) {
+                if (relocation_load_word(image + 136 + bit * 8) != expected) {
                     dl_release_runtime_mapping(&obj);
                     return 0;
                 }
             }
         } else if (walk_relr(&obj, 1) == 0 ||
-                   relocation_load_u64(image + 128) != 0) {
+                   relocation_load_word(image + 128) != 0) {
             dl_release_runtime_mapping(&obj);
             return 0;
         }
@@ -822,9 +822,9 @@ static int gate_relocation_word_guard_pages(void)
                 const uint8_t *expected = (const uint8_t *)pair;
 
                 memset(bytes, 0xa5, (size_t)page);
-                relocation_store_u64_pair(bytes + offset, pair[0], pair[1]);
-                if (relocation_load_u64(bytes + offset) != pair[0] ||
-                    relocation_load_u64(bytes + offset + 8) != pair[1])
+                relocation_store_word_pair(bytes + offset, pair[0], pair[1]);
+                if (relocation_load_word(bytes + offset) != pair[0] ||
+                    relocation_load_word(bytes + offset + 8) != pair[1])
                     valid = 0;
                 for (size_t i = 0; i < (size_t)page; i++) {
                     uint8_t byte = i >= offset && i - offset < 16

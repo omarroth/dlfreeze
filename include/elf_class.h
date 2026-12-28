@@ -16,4 +16,15 @@
 # define ELFW(name)      ELF32_##name
 #endif
 
+/* Largest address, size or offset which an ELF field holds.  Sums of two such
+ * fields wrap here, so bound them by this rather than by UINT64_MAX. */
+#define DLFRZ_ELF_ADDR_MAX UINTPTR_MAX
+
+/* GOT slots, scalar relocations, GNU hash filters and RELR entries are all
+ * arrays of ELF words, ElfW(Addr).  A RELR bitmap spends its low bit on the
+ * tag and so covers one word fewer than it has bits. */
+#define DLFRZ_ELF_WORD_BITS (8U * sizeof(ElfW(Addr)))
+#define DLFRZ_ELF_RELR_SPAN \
+    ((DLFRZ_ELF_WORD_BITS - 1) * sizeof(ElfW(Addr)))
+
 #endif

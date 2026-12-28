@@ -344,7 +344,7 @@ dlfrz_glibc_vaddr_file_range(const unsigned char *elf, size_t elf_size,
             continue;
         if (phdr.p_filesz > phdr.p_memsz || phdr.p_offset > elf_size ||
             phdr.p_filesz > (uint64_t)elf_size - phdr.p_offset ||
-            phdr.p_vaddr > UINT64_MAX - phdr.p_memsz)
+            phdr.p_vaddr > DLFRZ_ELF_ADDR_MAX - phdr.p_memsz)
             return 0;
         if (vaddr < phdr.p_vaddr)
             continue;
@@ -389,7 +389,7 @@ dlfrz_glibc_vaddr_file_available(const unsigned char *elf, size_t elf_size,
             continue;
         if (phdr.p_filesz > phdr.p_memsz || phdr.p_offset > elf_size ||
             phdr.p_filesz > (uint64_t)elf_size - phdr.p_offset ||
-            phdr.p_vaddr > UINT64_MAX - phdr.p_memsz)
+            phdr.p_vaddr > DLFRZ_ELF_ADDR_MAX - phdr.p_memsz)
             return 0;
         if (vaddr < phdr.p_vaddr)
             continue;
@@ -584,7 +584,7 @@ dlfrz_glibc_gnu_symbol_count(const unsigned char *elf, size_t elf_size,
     if (nbuckets == 0 || bloom_size == 0 || bloom_shift >= 32 ||
         nbuckets > max_symbols || bloom_size > max_symbols ||
         symoffset > max_symbols ||
-        !dlfrz_glibc_size_mul(bloom_size, sizeof(uint64_t), &bloom_bytes) ||
+        !dlfrz_glibc_size_mul(bloom_size, sizeof(ElfW(Addr)), &bloom_bytes) ||
         !dlfrz_glibc_size_mul(nbuckets, sizeof(uint32_t), &bucket_bytes) ||
         !dlfrz_glibc_size_add(4 * sizeof(uint32_t), bloom_bytes,
                               &prefix_bytes) ||
@@ -845,7 +845,7 @@ dlfrz_elf64_dyn_view_init(const void *data, size_t elf_size,
         if (!dlfrz_glibc_read_phdr(elf, elf_size, &ehdr, i, &phdr) ||
             phdr.p_filesz > phdr.p_memsz || phdr.p_offset > elf_size ||
             phdr.p_filesz > (uint64_t)elf_size - phdr.p_offset ||
-            phdr.p_vaddr > UINT64_MAX - phdr.p_memsz)
+            phdr.p_vaddr > DLFRZ_ELF_ADDR_MAX - phdr.p_memsz)
             return 0;
         if (phdr.p_type == PT_LOAD)
             load_found = 1;
@@ -1121,7 +1121,7 @@ dlfrz_elf64_gnu_hash_exports(const struct dlfrz_elf64_dyn_view *view,
     uint32_t bloom_shift;
     uint32_t name_hash;
     uint32_t symbol;
-    uint64_t bloom_word;
+    ElfW(Addr) bloom_word;
 
     if (!dlfrz_glibc_vaddr_file_range(
             view->elf, view->elf_size, &view->ehdr,
@@ -1137,7 +1137,7 @@ dlfrz_elf64_gnu_hash_exports(const struct dlfrz_elf64_dyn_view *view,
     if (nbuckets == 0 || bloom_size == 0 ||
         bloom_shift >= 32 || symoffset > view->dynsym_count ||
         target_index < symoffset ||
-        !dlfrz_glibc_size_mul(bloom_size, sizeof(uint64_t), &bloom_bytes) ||
+        !dlfrz_glibc_size_mul(bloom_size, sizeof(ElfW(Addr)), &bloom_bytes) ||
         !dlfrz_glibc_size_mul(nbuckets, sizeof(uint32_t), &bucket_bytes) ||
         !dlfrz_glibc_size_add(4 * sizeof(uint32_t), bloom_bytes,
                               &prefix_bytes) ||
@@ -1152,11 +1152,14 @@ dlfrz_elf64_gnu_hash_exports(const struct dlfrz_elf64_dyn_view *view,
     name_hash = dlfrz_elf64_gnu_name_hash(name);
     memcpy(&bloom_word,
            view->elf + offset + 4 * sizeof(uint32_t) +
-               (size_t)((name_hash / 64U) % bloom_size) * sizeof(uint64_t),
+               (size_t)((name_hash / DLFRZ_ELF_WORD_BITS) % bloom_size) *
+                   sizeof(ElfW(Addr)),
            sizeof(bloom_word));
-    if ((bloom_word & (UINT64_C(1) << (name_hash % 64U))) == 0 ||
+    if ((bloom_word &
+         (UINT64_C(1) << (name_hash % DLFRZ_ELF_WORD_BITS))) == 0 ||
         (bloom_word &
-         (UINT64_C(1) << ((name_hash >> bloom_shift) % 64U))) == 0)
+         (UINT64_C(1) << ((name_hash >> bloom_shift) %
+                          DLFRZ_ELF_WORD_BITS))) == 0)
         return 0;
     symbol = dlfrz_glibc_read_u32(
         view->elf + offset + 4 * sizeof(uint32_t) + bloom_bytes +
@@ -1733,7 +1736,7 @@ dlfrz_glibc_aarch64_dlfcn_consumer(
                     (((adrp >> 5) & UINT32_C(0x7ffff)) << 2);
         page_displacement =
             dlfrz_glibc_sign_extend_21(immediate) * INT64_C(4096);
-        if (symbol->st_value > UINT64_MAX - got_position)
+        if (symbol->st_value > DLFRZ_ELF_ADDR_MAX - got_position)
             return 0;
         pc_page = (symbol->st_value + got_position) & ~UINT64_C(0xfff);
         got_displacement =
@@ -3008,10 +3011,10 @@ dlfrz_glibc_glro_got_relocation(const struct dlfrz_elf64_dyn_view *view,
             continue;
         if (++glro_relocation_seen != 1 ||
             relocation_type != expected_type || relocation.r_addend != 0 ||
-            relocation.r_offset % sizeof(uint64_t) != 0 ||
+            relocation.r_offset % sizeof(ElfW(Addr)) != 0 ||
             !dlfrz_glibc_vaddr_writable_mem_range(
                 view->elf, view->elf_size, &view->ehdr,
-                relocation.r_offset, sizeof(uint64_t)))
+                relocation.r_offset, sizeof(ElfW(Addr))))
             return 0;
         *got_vaddr = relocation.r_offset;
     }
@@ -3387,7 +3390,7 @@ dlfrz_glibc_rtld_identity(const void *data, size_t elf_size,
         if (!dlfrz_glibc_read_phdr(elf, elf_size, &ehdr, i, &phdr) ||
             phdr.p_filesz > phdr.p_memsz || phdr.p_offset > elf_size ||
             phdr.p_filesz > (uint64_t)elf_size - phdr.p_offset ||
-            phdr.p_vaddr > UINT64_MAX - phdr.p_memsz)
+            phdr.p_vaddr > DLFRZ_ELF_ADDR_MAX - phdr.p_memsz)
             return 0;
         if (phdr.p_type == PT_LOAD)
             load_found = 1;
@@ -6614,8 +6617,8 @@ dlfrz_glibc_glro_relocations_valid(
         if (offsets[i] < 0)
             continue;
         offset = (uint64_t)offsets[i];
-        if ((offset & (sizeof(uint64_t) - 1)) != 0 ||
-            offset > glro_size || sizeof(uint64_t) > glro_size - offset ||
+        if ((offset & (sizeof(ElfW(Addr)) - 1)) != 0 ||
+            offset > glro_size || sizeof(ElfW(Addr)) > glro_size - offset ||
             glro_vaddr > UINT64_MAX - offset)
             return 0;
         targets[target_count++] = glro_vaddr + offset;
@@ -6702,35 +6705,35 @@ dlfrz_glibc_glro_relocations_valid(
         int have_where = 0;
 
         if (!have_relr_vaddr || !have_relr_size || !have_relr_ent ||
-            relr_ent != sizeof(uint64_t) ||
-            relr_size % sizeof(uint64_t) != 0 ||
+            relr_ent != sizeof(ElfW(Addr)) ||
+            relr_size % sizeof(ElfW(Addr)) != 0 ||
             !dlfrz_glibc_vaddr_file_range(elf, elf_size, &ehdr, relr_vaddr,
                                           relr_size, &relr_offset))
             return 0;
-        for (uint64_t pos = 0; pos < relr_size; pos += sizeof(uint64_t)) {
+        for (uint64_t pos = 0; pos < relr_size; pos += sizeof(ElfW(Addr))) {
             uint64_t entry;
 
             memcpy(&entry, elf + relr_offset + (size_t)pos, sizeof(entry));
             if ((entry & 1U) == 0) {
-                if ((entry & (sizeof(uint64_t) - 1)) != 0 ||
-                    entry > UINT64_MAX - sizeof(uint64_t))
+                if ((entry & (sizeof(ElfW(Addr)) - 1)) != 0 ||
+                    entry > UINT64_MAX - sizeof(ElfW(Addr)))
                     return 0;
                 dlfrz_glibc_mark_glro_reloc_target(
                     targets, target_count, entry, &found_mask);
-                where = entry + sizeof(uint64_t);
+                where = entry + sizeof(ElfW(Addr));
                 have_where = 1;
             } else {
                 if (!have_where ||
-                    where > UINT64_MAX - 63U * sizeof(uint64_t))
+                    where > UINT64_MAX - DLFRZ_ELF_RELR_SPAN)
                     return 0;
                 for (unsigned int bit = 0; bit < 63; bit++) {
                     if (entry & (UINT64_C(2) << bit))
                         dlfrz_glibc_mark_glro_reloc_target(
                             targets, target_count,
-                            where + (uint64_t)bit * sizeof(uint64_t),
+                            where + (uint64_t)bit * sizeof(ElfW(Addr)),
                             &found_mask);
                 }
-                where += 63U * sizeof(uint64_t);
+                where += DLFRZ_ELF_RELR_SPAN;
             }
         }
     }
@@ -6969,7 +6972,7 @@ dlfrz_glibc_immutable_elf_loads(const unsigned char *elf, size_t elf_size,
             continue;
         if (phdr.p_filesz > phdr.p_memsz || phdr.p_offset > elf_size ||
             phdr.p_filesz > (uint64_t)elf_size - phdr.p_offset ||
-            phdr.p_vaddr > UINT64_MAX - phdr.p_memsz)
+            phdr.p_vaddr > DLFRZ_ELF_ADDR_MAX - phdr.p_memsz)
             return 0;
         if (load_found && phdr.p_vaddr < previous_load_vaddr)
             return 0;

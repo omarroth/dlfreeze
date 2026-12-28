@@ -23,7 +23,7 @@
 #define STO_AARCH64_VARIANT_PCS 0x80
 #endif
 #include <stdint.h>
-#include "elf_class.h"
+#include "elf_arch.h"
 #include <errno.h>
 #include <limits.h>
 #include <fcntl.h>
@@ -93,56 +93,6 @@ typedef ElfW(Addr) ElfW(Relr);
 #ifndef DT_FILTER
 #define DT_FILTER 0x7fffffff
 #endif
-/* Fallback defines for aarch64 relocation types missing from older elf.h */
-#ifndef R_AARCH64_IRELATIVE
-#define R_AARCH64_IRELATIVE  1032
-#endif
-#ifndef R_AARCH64_COPY
-#define R_AARCH64_COPY       1024
-#endif
-#ifndef R_AARCH64_TLS_TPREL
-#define R_AARCH64_TLS_TPREL  1030
-#endif
-#ifndef R_AARCH64_TLS_DTPMOD
-#define R_AARCH64_TLS_DTPMOD 1028
-#endif
-#ifndef R_AARCH64_TLS_DTPREL
-#define R_AARCH64_TLS_DTPREL 1029
-#endif
-#ifndef R_AARCH64_TLSDESC
-#define R_AARCH64_TLSDESC 1031
-#endif
-
-/* ---- architecture-specific relocation types --------------------------- */
-#if defined(__x86_64__)
-  #ifndef R_X86_64_TLSDESC
-  #define R_X86_64_TLSDESC      36
-  #endif
-  #define ARCH_RELOC_RELATIVE   R_X86_64_RELATIVE
-  #define ARCH_RELOC_GLOB_DAT   R_X86_64_GLOB_DAT
-  #define ARCH_RELOC_JUMP_SLOT  R_X86_64_JUMP_SLOT
-  #define ARCH_RELOC_ABS        R_X86_64_64
-  #define ARCH_RELOC_TPOFF      R_X86_64_TPOFF64
-  #define ARCH_RELOC_DTPMOD     R_X86_64_DTPMOD64
-  #define ARCH_RELOC_DTPOFF     R_X86_64_DTPOFF64
-  #define ARCH_RELOC_TLSDESC    R_X86_64_TLSDESC
-  #define ARCH_RELOC_IRELATIVE  R_X86_64_IRELATIVE
-  #define ARCH_RELOC_COPY       R_X86_64_COPY
-#elif defined(__aarch64__)
-  #define ARCH_RELOC_RELATIVE   R_AARCH64_RELATIVE
-  #define ARCH_RELOC_GLOB_DAT   R_AARCH64_GLOB_DAT
-  #define ARCH_RELOC_JUMP_SLOT  R_AARCH64_JUMP_SLOT
-  #define ARCH_RELOC_ABS        R_AARCH64_ABS64
-  #define ARCH_RELOC_TPOFF      R_AARCH64_TLS_TPREL
-  #define ARCH_RELOC_DTPMOD     R_AARCH64_TLS_DTPMOD
-  #define ARCH_RELOC_DTPOFF     R_AARCH64_TLS_DTPREL
-    #define ARCH_RELOC_TLSDESC    R_AARCH64_TLSDESC
-  #define ARCH_RELOC_IRELATIVE  R_AARCH64_IRELATIVE
-  #define ARCH_RELOC_COPY       R_AARCH64_COPY
-#else
-  #error "Unsupported architecture"
-#endif
-
 static int u64_add_checked(uint64_t left, uint64_t right, uint64_t *out)
 {
     if (right > UINT64_MAX - left)
@@ -3050,13 +3000,7 @@ static int compute_lib_meta(const char *path,
             return -1;
         }
     }
-#if defined(__x86_64__)
-    if (ehdr.e_machine != EM_X86_64) {
-#elif defined(__aarch64__)
-    if (ehdr.e_machine != EM_AARCH64) {
-#else
-    if (1) {
-#endif
+    if (ehdr.e_machine != ARCH_ELF_MACHINE) {
         fprintf(stderr, "dlfreeze: %s: ELF machine does not match dlfreeze\n",
                 path);
         fclose(f); return -1;
@@ -3142,7 +3086,7 @@ static int compute_lib_meta(const char *path,
                 ph.p_filesz > ph.p_memsz || ph.p_filesz > SIZE_MAX ||
                 ph.p_offset > (uint64_t)st.st_size ||
                 ph.p_filesz > (uint64_t)st.st_size - ph.p_offset ||
-                ph.p_memsz > UINT64_MAX - ph.p_vaddr) {
+                ph.p_memsz > DLFRZ_ELF_ADDR_MAX - ph.p_vaddr) {
                 gnu_property_invalid = 1;
             } else {
                 gnu_property_phdr = ph;
@@ -3151,7 +3095,7 @@ static int compute_lib_meta(const char *path,
         }
         if (ph.p_offset > (uint64_t)st.st_size ||
             ph.p_filesz > (uint64_t)st.st_size - ph.p_offset ||
-            ph.p_memsz > UINT64_MAX - ph.p_vaddr ||
+            ph.p_memsz > DLFRZ_ELF_ADDR_MAX - ph.p_vaddr ||
             ((ph.p_type == PT_LOAD || ph.p_type == PT_DYNAMIC ||
               ph.p_type == PT_TLS) && ph.p_filesz > ph.p_memsz)) {
             free(phdrs); fclose(f); return -1;
@@ -3579,9 +3523,9 @@ static void pl_relocation_snapshot_free(void *storage)
 }
 
 /* ELF relocation offsets are byte addresses; a valid output field need not
- * have C's uint64_t alignment (packed data is a common example).  Keep every
- * prelink scalar access defined on strict-alignment hosts. */
-static void pl_relocation_store_u64(void *address, uint64_t value)
+ * have a word's natural alignment (packed data is a common example).  Keep
+ * every prelink scalar access defined on strict-alignment hosts. */
+static void pl_relocation_store_word(void *address, ElfW(Addr) value)
 {
     memcpy(address, &value, sizeof(value));
 }
@@ -4498,7 +4442,7 @@ static int pl_validate_gnu_hash(struct prelink_obj *obj, uint64_t address,
     bloom_size = header[2];
     bloom_shift = header[3];
     if (nbuckets == 0 || bloom_size == 0 || bloom_shift >= 32 ||
-        !pl_u64_mul(bloom_size, sizeof(uint64_t), &bloom_bytes) ||
+        !pl_u64_mul(bloom_size, sizeof(ElfW(Addr)), &bloom_bytes) ||
         !pl_u64_mul(nbuckets, sizeof(uint32_t), &bucket_bytes) ||
         !pl_u64_add(4 * sizeof(uint32_t), bloom_bytes, &prefix_bytes) ||
         !pl_u64_add(prefix_bytes, bucket_bytes, &prefix_bytes) ||
@@ -5185,9 +5129,9 @@ static int pl_sorted_relocation_destination_overlaps(
     size_t high = count;
     uint64_t sought_end;
 
-    if (sought > UINT64_MAX - sizeof(uint64_t))
+    if (sought > UINT64_MAX - sizeof(ElfW(Addr)))
         return 1;
-    sought_end = sought + sizeof(uint64_t);
+    sought_end = sought + sizeof(ElfW(Addr));
 
     while (low < high) {
         size_t middle = low + (high - low) / 2;
@@ -5202,8 +5146,8 @@ static int pl_sorted_relocation_destination_overlaps(
     if (low != 0) {
         uint64_t predecessor = values[low - 1];
 
-        if (predecessor > UINT64_MAX - sizeof(uint64_t) ||
-            predecessor + sizeof(uint64_t) > sought)
+        if (predecessor > UINT64_MAX - sizeof(ElfW(Addr)) ||
+            predecessor + sizeof(ElfW(Addr)) > sought)
             return 1;
     }
     return 0;
@@ -5256,12 +5200,12 @@ static int pl_persisted_relative_destinations(
                 free(destinations);
                 return -1;
             }
-            if (relocation.r_offset > UINT64_MAX - sizeof(uint64_t)) {
+            if (relocation.r_offset > UINT64_MAX - sizeof(ElfW(Addr))) {
                 free(destinations);
                 return -1;
             }
             if (pl_vaddr_pointer(obj, relocation.r_offset,
-                                 sizeof(uint64_t), 1, PF_W, NULL))
+                                 sizeof(ElfW(Addr)), 1, PF_W, NULL))
                 destinations[used++] = relocation.r_offset;
         }
     }
@@ -5306,17 +5250,17 @@ static int pl_apply_relr(struct prelink_obj *obj)
 
         memcpy(&entry, &relr[i], sizeof(entry));
         if ((entry & 1) == 0) {
-            if ((entry & (sizeof(uint64_t) - 1)) != 0 ||
-                !pl_vaddr_pointer(obj, entry, sizeof(uint64_t), 0, PF_W,
+            if ((entry & (sizeof(ElfW(Addr)) - 1)) != 0 ||
+                !pl_vaddr_pointer(obj, entry, sizeof(ElfW(Addr)), 0, PF_W,
                                   NULL) ||
-                entry > UINT64_MAX - sizeof(uint64_t) ||
+                entry > UINT64_MAX - sizeof(ElfW(Addr)) ||
                 pl_relocation_destination_overlaps_admitted_metadata(
-                    obj, entry, sizeof(uint64_t)) ||
+                    obj, entry, sizeof(ElfW(Addr))) ||
                 pl_sorted_relocation_destination_overlaps(
                     persisted_relative_destinations,
                     persisted_relative_count, entry))
                 goto out;
-            where_offset = entry + sizeof(uint64_t);
+            where_offset = entry + sizeof(ElfW(Addr));
             have_where = 1;
         } else {
             uint64_t bitmap = entry >> 1;
@@ -5329,22 +5273,22 @@ static int pl_apply_relr(struct prelink_obj *obj)
                 if (!(bitmap & 1))
                     continue;
                 if (where_offset > UINT64_MAX -
-                                   (uint64_t)j * sizeof(uint64_t))
+                                   (uint64_t)j * sizeof(ElfW(Addr)))
                     goto out;
-                offset = where_offset + (uint64_t)j * sizeof(uint64_t);
-                if (offset > UINT64_MAX - sizeof(uint64_t) ||
-                    !pl_vaddr_pointer(obj, offset, sizeof(uint64_t), 0,
+                offset = where_offset + (uint64_t)j * sizeof(ElfW(Addr));
+                if (offset > UINT64_MAX - sizeof(ElfW(Addr)) ||
+                    !pl_vaddr_pointer(obj, offset, sizeof(ElfW(Addr)), 0,
                                       PF_W, NULL) ||
                     pl_relocation_destination_overlaps_admitted_metadata(
-                        obj, offset, sizeof(uint64_t)) ||
+                        obj, offset, sizeof(ElfW(Addr))) ||
                     pl_sorted_relocation_destination_overlaps(
                         persisted_relative_destinations,
                         persisted_relative_count, offset))
                     goto out;
             }
-            if (where_offset > UINT64_MAX - 63 * sizeof(uint64_t))
+            if (where_offset > UINT64_MAX - DLFRZ_ELF_RELR_SPAN)
                 goto out;
-            where_offset += 63 * sizeof(uint64_t);
+            where_offset += DLFRZ_ELF_RELR_SPAN;
         }
     }
     result = 0;
@@ -5370,12 +5314,12 @@ static int pl_validate_runtime_relr(const struct prelink_obj *obj)
 
         memcpy(&entry, &obj->relr[i], sizeof(entry));
         if ((entry & 1) == 0) {
-            if ((entry & (sizeof(uint64_t) - 1)) != 0 ||
-                !pl_vaddr_pointer(obj, entry, sizeof(uint64_t), 0, PF_W,
+            if ((entry & (sizeof(ElfW(Addr)) - 1)) != 0 ||
+                !pl_vaddr_pointer(obj, entry, sizeof(ElfW(Addr)), 0, PF_W,
                                   NULL) ||
-                entry > UINT64_MAX - sizeof(uint64_t))
+                entry > UINT64_MAX - sizeof(ElfW(Addr)))
                 return PL_ADMISSION_INVALID;
-            where_offset = entry + sizeof(uint64_t);
+            where_offset = entry + sizeof(ElfW(Addr));
             have_where = 1;
         } else {
             uint64_t bitmap = entry >> 1;
@@ -5388,17 +5332,17 @@ static int pl_validate_runtime_relr(const struct prelink_obj *obj)
                 if (!(bitmap & 1))
                     continue;
                 if (where_offset > UINT64_MAX -
-                                   (uint64_t)bit * sizeof(uint64_t))
+                                   (uint64_t)bit * sizeof(ElfW(Addr)))
                     return PL_ADMISSION_INVALID;
                 offset = where_offset +
-                         (uint64_t)bit * sizeof(uint64_t);
-                if (!pl_vaddr_pointer(obj, offset, sizeof(uint64_t), 0,
+                         (uint64_t)bit * sizeof(ElfW(Addr));
+                if (!pl_vaddr_pointer(obj, offset, sizeof(ElfW(Addr)), 0,
                                       PF_W, NULL))
                     return PL_ADMISSION_INVALID;
             }
-            if (where_offset > UINT64_MAX - 63 * sizeof(uint64_t))
+            if (where_offset > UINT64_MAX - DLFRZ_ELF_RELR_SPAN)
                 return PL_ADMISSION_INVALID;
-            where_offset += 63 * sizeof(uint64_t);
+            where_offset += DLFRZ_ELF_RELR_SPAN;
         }
     }
     return PL_ADMISSION_OK;
@@ -5456,7 +5400,7 @@ static int pl_validate_rela_record(const struct prelink_obj *obj,
     uint32_t type = ELFW(R_TYPE)(rel->r_info);
     uint32_t symbol_index = ELFW(R_SYM)(rel->r_info);
     const ElfW(Sym) *symbol = NULL;
-    size_t width = sizeof(uint64_t);
+    size_t width = sizeof(ElfW(Addr));
     void *slot = NULL;
 
     switch (type) {
@@ -5501,7 +5445,7 @@ static int pl_validate_rela_record(const struct prelink_obj *obj,
         width = (size_t)symbol->st_size;
         break;
     case ARCH_RELOC_TLSDESC:
-        width = 2 * sizeof(uint64_t);
+        width = 2 * sizeof(ElfW(Addr));
         break;
     case ARCH_RELOC_GLOB_DAT:
     case ARCH_RELOC_JUMP_SLOT:
@@ -5558,14 +5502,14 @@ static int pl_apply_rela(struct prelink_obj *obj,
             /* Only a complete PF_W p_filesz destination survives the
              * transaction's PT_LOAD writeback.  Zero-fill destinations are
              * represented in the compact runtime-fixup table instead. */
-            if (!pl_vaddr_pointer(obj, r->r_offset, sizeof(uint64_t),
+            if (!pl_vaddr_pointer(obj, r->r_offset, sizeof(ElfW(Addr)),
                                   1, PF_W, &persisted_slot))
                 break;
             if (persisted_slot != slot ||
                 pl_relocation_destination_overlaps_admitted_metadata(
-                    obj, r->r_offset, sizeof(uint64_t)))
+                    obj, r->r_offset, sizeof(ElfW(Addr))))
                 return -1;
-            pl_relocation_store_u64(persisted_slot, base + r->r_addend);
+            pl_relocation_store_word(persisted_slot, base + r->r_addend);
             break;
         }
 
@@ -5647,7 +5591,7 @@ static int prelink_obj_collect_runtime_fixups(const struct prelink_obj *obj,
                  * writeback.  RELA has an index in the compact table, so
                  * replay precisely this relocation at runtime. */
                 needs_fixup = !pl_vaddr_pointer(
-                    obj, rel->r_offset, sizeof(uint64_t), 1, PF_W, NULL);
+                    obj, rel->r_offset, sizeof(ElfW(Addr)), 1, PF_W, NULL);
             } else if (type == ARCH_RELOC_IRELATIVE ||
                 type == ARCH_RELOC_COPY ||
                 type == ARCH_RELOC_ABS ||
@@ -5739,15 +5683,8 @@ static int prelink_embedded_header_valid(
         ehdr->e_phentsize != sizeof(ElfW(Phdr)) ||
         ehdr->e_phentsize != meta->phdr_entsz)
         return 0;
-#if defined(__x86_64__)
-    if (ehdr->e_machine != EM_X86_64)
+    if (ehdr->e_machine != ARCH_ELF_MACHINE)
         return 0;
-#elif defined(__aarch64__)
-    if (ehdr->e_machine != EM_AARCH64)
-        return 0;
-#else
-    return 0;
-#endif
     for (size_t i = EI_PAD; i < EI_NIDENT; i++)
         if (ehdr->e_ident[i] != 0)
             return 0;
@@ -5793,7 +5730,7 @@ static int prelink_program_header_valid(const ElfW(Phdr) *phdr,
     if (!phdr || !entry ||
         phdr->p_offset > entry->data_size ||
         phdr->p_filesz > entry->data_size - phdr->p_offset ||
-        phdr->p_vaddr > UINT64_MAX - phdr->p_memsz ||
+        phdr->p_vaddr > DLFRZ_ELF_ADDR_MAX - phdr->p_memsz ||
         ((phdr->p_type == PT_LOAD || phdr->p_type == PT_DYNAMIC ||
           phdr->p_type == PT_TLS) && phdr->p_filesz > phdr->p_memsz))
         return 0;
@@ -7296,7 +7233,7 @@ static int patch_elf_for_mapped_payload_inplace(
             if (ph.p_filesz > ph.p_memsz ||
                 ph.p_offset > bootstrap_sz ||
                 ph.p_filesz > bootstrap_sz - (size_t)ph.p_offset ||
-                ph.p_vaddr > UINT64_MAX - ph.p_memsz) {
+                ph.p_vaddr > DLFRZ_ELF_ADDR_MAX - ph.p_memsz) {
                 fprintf(stderr, "dlfreeze: invalid bootstrap PT_LOAD range\n");
                 goto fail;
             }
@@ -7772,7 +7709,7 @@ static int symtab_validate_gnu_hash(const struct symtab_elf_view *view,
     bloom_shift = symtab_read_u32(table + 3 * sizeof(uint32_t));
     if (nbuckets == 0 || bloom_size == 0 || bloom_shift >= 32 ||
         symoffset > max_symbols ||
-        symtab_size_mul(bloom_size, sizeof(uint64_t), &bloom_bytes) < 0 ||
+        symtab_size_mul(bloom_size, sizeof(ElfW(Addr)), &bloom_bytes) < 0 ||
         symtab_size_mul(nbuckets, sizeof(uint32_t), &bucket_bytes) < 0 ||
         symtab_size_add(4 * sizeof(uint32_t), bloom_bytes,
                         &prefix_bytes) < 0 ||
@@ -7962,11 +7899,7 @@ static int symtab_elf_view_init(const uint8_t *file_image,
         ehdr.e_ehsize != sizeof(ehdr) ||
         ehdr.e_phnum == 0 || ehdr.e_phnum == PN_XNUM ||
         ehdr.e_phentsize != sizeof(ElfW(Phdr)) ||
-#if defined(__x86_64__)
-        ehdr.e_machine != EM_X86_64 ||
-#elif defined(__aarch64__)
-        ehdr.e_machine != EM_AARCH64 ||
-#endif
+        ehdr.e_machine != ARCH_ELF_MACHINE ||
         symtab_size_mul(ehdr.e_phnum, sizeof(ElfW(Phdr)), &phdr_bytes) < 0 ||
         !symtab_image_range(image, (size_t)entry->data_size, ehdr.e_phoff,
                             phdr_bytes, &view->phdrs))
