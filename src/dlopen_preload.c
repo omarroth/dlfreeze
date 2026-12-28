@@ -34,6 +34,14 @@
 #include "loader_errors.h"
 #include "linux_syscalls.h"
 
+/* i386 SYS_mmap takes a pointer to its arguments; mmap2 takes them directly
+ * and counts the offset in pages.  This file only maps from offset zero. */
+#if defined(__i386__)
+#define TRACE_SYS_MMAP SYS_mmap2
+#else
+#define TRACE_SYS_MMAP SYS_mmap
+#endif
+
 #if defined(__GLIBC__)
 #define DLFREEZE_HAVE_GLIBC_STAT_ALIASES 1
 #else
@@ -74,9 +82,9 @@ enum trace_stream_kind {
 };
 
 struct trace_fd_identity {
-    dev_t device;
-    ino_t inode;
-    dev_t rdevice;
+    uint64_t device;
+    uint64_t inode;
+    uint64_t rdevice;
     mode_t type;
 };
 
@@ -126,6 +134,16 @@ enum descriptor_operation_result {
     DESCRIPTOR_OPERATION_VOID
 };
 
+/* Metadata this helper reads for itself.  On i386 glibc the program's own
+ * struct stat has 32-bit sizes and inodes, so large files need stat64. */
+#if defined(__i386__) && defined(__GLIBC__)
+typedef struct stat64 trace_stat;
+#define file_trace_snapshot_from_raw file_trace_snapshot_from_stat64
+#else
+typedef struct stat trace_stat;
+#define file_trace_snapshot_from_raw file_trace_snapshot_from_stat
+#endif
+
 _Static_assert(sizeof(((struct stat *)0)->st_dev) <= sizeof(uint64_t),
                "file-trace device identity exceeds wire width");
 _Static_assert(sizeof(((struct stat *)0)->st_ino) <= sizeof(uint64_t),
@@ -143,7 +161,7 @@ static _Atomic(char *(*)(void)) real_dlerror;
 static _Atomic int g_native_error_layout_ready;
 static _Atomic intptr_t g_native_error_tls_offset;
 static void initialize_native_error_layout(void);
-static int raw_fstatat(int, const char *, struct stat *, int);
+static int raw_fstatat(int, const char *, trace_stat *, int);
 static int absolute_link_map_name(const char *, const char *, char [PATH_MAX]);
 static int phdr_contains_address(const struct dl_phdr_info *, uintptr_t);
 #if defined(LM_ID_BASE) && defined(LM_ID_NEWLM)
@@ -1268,6 +1286,8 @@ static uintptr_t native_error_thread_pointer(void)
     __asm__ volatile("mov %%fs:0, %0" : "=r"(pointer));
 #elif defined(__aarch64__)
     __asm__ volatile("mrs %0, tpidr_el0" : "=r"(pointer));
+#elif defined(__i386__)
+    __asm__ volatile("movl %%gs:0, %0" : "=r"(pointer));
 #else
     pointer = 0;
 #endif
@@ -1338,7 +1358,7 @@ static int native_probe_witness(const char *request, int no_load)
     int32_t error_code;
     char name[PATH_MAX];
     char message[sizeof(DLFRZ_LOADER_MISS_REASON)];
-    struct stat status;
+    trace_stat status;
     size_t length;
     int saved_errno = errno;
     int accepted = 0;
@@ -1379,7 +1399,76 @@ out:
     return accepted;
 }
 
-static int raw_fstat(int fd, struct stat *st)
+#if defined(__i386__)
+/* What fstat64 and fstatat64 fill in.  SYS_fstat uses an older structure,
+ * and the C library's own layout need not match either one. */
+struct i386_kernel_stat64 {
+    uint64_t device;
+    uint32_t pad0;
+    uint32_t short_inode;
+    uint32_t mode;
+    uint32_t links;
+    uint32_t uid;
+    uint32_t gid;
+    uint64_t rdev;
+    uint32_t pad1;
+    int64_t size __attribute__((packed));
+    uint32_t block_size;
+    uint64_t blocks __attribute__((packed));
+    int32_t atime_sec;
+    uint32_t atime_nsec;
+    int32_t mtime_sec;
+    uint32_t mtime_nsec;
+    int32_t ctime_sec;
+    uint32_t ctime_nsec;
+    uint64_t inode;
+};
+_Static_assert(sizeof(struct i386_kernel_stat64) == 96 &&
+               offsetof(struct i386_kernel_stat64, size) == 44 &&
+               offsetof(struct i386_kernel_stat64, inode) == 88,
+               "i386 stat64 ABI changed");
+
+static void trace_stat_from_kernel(trace_stat *out,
+                                   const struct i386_kernel_stat64 *in)
+{
+    memset(out, 0, sizeof(*out));
+    out->st_dev = in->device;
+    out->st_ino = in->inode;
+    out->st_mode = in->mode;
+    out->st_rdev = in->rdev;
+    out->st_size = in->size;
+    out->st_mtim.tv_sec = in->mtime_sec;
+    out->st_mtim.tv_nsec = (long)in->mtime_nsec;
+    out->st_ctim.tv_sec = in->ctime_sec;
+    out->st_ctim.tv_nsec = (long)in->ctime_nsec;
+}
+
+static int raw_fstat(int fd, trace_stat *st)
+{
+    struct i386_kernel_stat64 status = {0};
+    int rc;
+
+    do {
+        rc = (int)syscall(SYS_fstat64, fd, &status);
+    } while (rc < 0 && errno == EINTR);
+    trace_stat_from_kernel(st, &status);
+    return rc;
+}
+
+static int raw_fstatat(int dirfd, const char *path, trace_stat *st,
+                       int flags)
+{
+    struct i386_kernel_stat64 status = {0};
+    int rc;
+
+    do {
+        rc = (int)syscall(SYS_fstatat64, dirfd, path, &status, flags);
+    } while (rc < 0 && errno == EINTR);
+    trace_stat_from_kernel(st, &status);
+    return rc;
+}
+#else
+static int raw_fstat(int fd, trace_stat *st)
 {
     int rc;
 
@@ -1389,7 +1478,7 @@ static int raw_fstat(int fd, struct stat *st)
     return rc;
 }
 
-static int raw_fstatat(int dirfd, const char *path, struct stat *st,
+static int raw_fstatat(int dirfd, const char *path, trace_stat *st,
                        int flags)
 {
     int rc;
@@ -1413,9 +1502,10 @@ static int raw_fstatat(int dirfd, const char *path, struct stat *st,
     return -1;
 #endif
 }
+#endif
 
-static int stat_identity_matches(const struct stat *left,
-                                 const struct stat *right)
+static int stat_identity_matches(const trace_stat *left,
+                                 const trace_stat *right)
 {
     return left && right && left->st_dev == right->st_dev &&
            left->st_ino == right->st_ino &&
@@ -1452,13 +1542,13 @@ static void file_trace_snapshot_from_stat64(struct file_trace_snapshot *out,
 #endif
 
 static int file_trace_snapshot_matches_stat(
-    const struct file_trace_snapshot *snapshot, const struct stat *st)
+    const struct file_trace_snapshot *snapshot, const trace_stat *st)
 {
     struct file_trace_snapshot current;
 
     if (!snapshot || !st)
         return 0;
-    file_trace_snapshot_from_stat(&current, st);
+    file_trace_snapshot_from_raw(&current, st);
     if (snapshot->device != current.device ||
         snapshot->inode != current.inode || snapshot->type != current.type)
         return 0;
@@ -1474,7 +1564,7 @@ static int file_trace_snapshot_matches_stat(
 static int path_snapshot_matches(const char *path,
                                  const struct file_trace_snapshot *snapshot)
 {
-    struct stat st;
+    trace_stat st;
 
     return path && path[0] == '/' &&
            raw_fstatat(AT_FDCWD, path, &st, 0) == 0 &&
@@ -1484,7 +1574,7 @@ static int path_snapshot_matches(const char *path,
 static int fd_snapshot_matches(int fd,
                                const struct file_trace_snapshot *snapshot)
 {
-    struct stat st;
+    trace_stat st;
 
     return raw_fstat(fd, &st) == 0 &&
            file_trace_snapshot_matches_stat(snapshot, &st);
@@ -1492,15 +1582,15 @@ static int fd_snapshot_matches(int fd,
 
 static int path_identity_matches_fd(const char *path, int fd)
 {
-    struct stat path_st;
-    struct stat fd_st;
+    trace_stat path_st;
+    trace_stat fd_st;
 
     return path && path[0] == '/' && raw_fstat(fd, &fd_st) == 0 &&
            raw_fstatat(AT_FDCWD, path, &path_st, 0) == 0 &&
            stat_identity_matches(&fd_st, &path_st);
 }
 
-static void save_trace_fd_identity(const struct stat *st,
+static void save_trace_fd_identity(const trace_stat *st,
                                    struct trace_fd_identity *identity)
 {
     identity->device = st->st_dev;
@@ -1512,7 +1602,7 @@ static void save_trace_fd_identity(const struct stat *st,
 static int trace_fd_identity_matches(int fd,
                                      const struct trace_fd_identity *identity)
 {
-    struct stat st;
+    trace_stat st;
 
     return raw_fstat(fd, &st) == 0 &&
            st.st_dev == identity->device && st.st_ino == identity->inode &&
@@ -1522,7 +1612,7 @@ static int trace_fd_identity_matches(int fd,
 
 static int open_trace_fd(const char *path, struct trace_fd_identity *identity)
 {
-    struct stat st;
+    trace_stat st;
     int fd;
     int moved_fd;
 
@@ -1595,10 +1685,10 @@ static int expected_trace_identity(const char *environment,
         !decode_identity_hex(value, 34, &fields[2]) ||
         !decode_identity_hex(value, 51, &fields[3]))
         return 0;
-    identity->device = (dev_t)fields[0];
-    identity->inode = (ino_t)fields[1];
+    identity->device = fields[0];
+    identity->inode = fields[1];
     identity->type = (mode_t)fields[2];
-    identity->rdevice = (dev_t)fields[3];
+    identity->rdevice = fields[3];
     return (uint64_t)identity->device == fields[0] &&
            (uint64_t)identity->inode == fields[1] &&
            (uint64_t)identity->type == fields[2] &&
@@ -1612,8 +1702,8 @@ static int inherited_trace_fd(const char *fd_environment,
 {
     char fd_value[33];
     struct trace_fd_identity expected_identity;
-    struct stat status;
-    struct stat initial_status;
+    trace_stat status;
+    trace_stat initial_status;
     uint64_t descriptor = 0;
     size_t fd_length;
     int original_fd;
@@ -1715,7 +1805,7 @@ static int open_owned_trace_fd(
     const char *identity_environment,
     struct trace_fd_identity *identity)
 {
-    struct stat st;
+    trace_stat st;
     int fd = inherited_trace_fd(fd_environment, identity_environment,
                                 identity);
     int lock_result;
@@ -1765,9 +1855,9 @@ struct cwd_observation {
 static int capture_stable_cwd(char cwd[PATH_MAX], uint64_t *epoch_out,
                               struct trace_fd_identity *identity_out)
 {
-    struct stat before_status;
-    struct stat after_status;
-    struct stat path_status;
+    trace_stat before_status;
+    trace_stat after_status;
+    trace_stat path_status;
     int saved_errno = errno;
 
     if (!cwd || !epoch_out)
@@ -1818,8 +1908,8 @@ static int capture_stable_cwd(char cwd[PATH_MAX], uint64_t *epoch_out,
 static void begin_cwd_observation(int dirfd, const char *path,
                                   struct cwd_observation *observation)
 {
-    struct stat before;
-    struct stat after;
+    trace_stat before;
+    trace_stat after;
     char proc_path[64];
     ssize_t length;
     int proc_length;
@@ -1872,7 +1962,7 @@ static int finish_cwd_observation(
         goto out;
     }
     if (observation->dirfd_required) {
-        struct stat current_status;
+        trace_stat current_status;
 
         if (observation->valid &&
             raw_fstat(observation->dirfd, &current_status) == 0 &&
@@ -1893,8 +1983,8 @@ static int finish_cwd_observation(
     if (observation->valid && current == observation->epoch &&
         atomic_load_explicit(&g_cwd_active_writers,
                              memory_order_acquire) == 0) {
-        struct stat cwd_status;
-        struct stat path_status;
+        trace_stat cwd_status;
+        trace_stat path_status;
 
         if (raw_fstatat(AT_FDCWD, ".", &cwd_status, 0) == 0 &&
             raw_fstatat(AT_FDCWD, observation->cwd,
@@ -2120,7 +2210,7 @@ static void *allocate_trace_record(size_t length)
 
     if (length == 0)
         return NULL;
-    allocation = (void *)syscall(SYS_mmap, NULL, length,
+    allocation = (void *)syscall(TRACE_SYS_MMAP, NULL, length,
                                  PROT_READ | PROT_WRITE,
                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     return allocation == MAP_FAILED ? NULL : allocation;
@@ -2340,11 +2430,11 @@ out:
  * btrfs gives every subvolume its own st_dev, and some stacked filesystems
  * do the same.  Map the file which PATH names to learn how the kernel
  * describes its mappings.  STATUS must already describe PATH. */
-static int file_mapping_identity(const char *path, const struct stat *status,
+static int file_mapping_identity(const char *path, const trace_stat *status,
                                  struct mapped_file_identity *identity)
 {
     struct file_trace_snapshot expected;
-    struct stat opened;
+    trace_stat opened;
     void *mapping = MAP_FAILED;
     char *mapped_path = NULL;
     int saved_errno = errno;
@@ -2353,13 +2443,13 @@ static int file_mapping_identity(const char *path, const struct stat *status,
 
     if (!S_ISREG(status->st_mode) || status->st_size <= 0)
         return 0;
-    file_trace_snapshot_from_stat(&expected, status);
+    file_trace_snapshot_from_raw(&expected, status);
     fd = raw_openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0);
     if (fd < 0)
         goto out;
     if (raw_fstat(fd, &opened) == 0 &&
         file_trace_snapshot_matches_stat(&expected, &opened))
-        mapping = (void *)syscall(SYS_mmap, NULL, 1, PROT_READ,
+        mapping = (void *)syscall(TRACE_SYS_MMAP, NULL, 1, PROT_READ,
                                   MAP_PRIVATE, fd, 0);
     (void)syscall(SYS_close, fd);
     if (mapping == MAP_FAILED)
@@ -2389,7 +2479,7 @@ static int snapshot_mapped_name(
     char read_buffer[4096];
     char line[PATH_MAX + 256];
     struct file_trace_snapshot initial_snapshot;
-    struct stat initial_status;
+    trace_stat initial_status;
     size_t line_length = 0;
     int fd = -1;
     int found = 0;
@@ -2403,7 +2493,7 @@ static int snapshot_mapped_name(
         identity->device = (uint64_t)initial_status.st_dev;
         identity->inode = (uint64_t)initial_status.st_ino;
     }
-    file_trace_snapshot_from_stat(&initial_snapshot, &initial_status);
+    file_trace_snapshot_from_raw(&initial_snapshot, &initial_status);
 
     fd = raw_openat(AT_FDCWD, "/proc/self/maps",
                     O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0);
@@ -2451,7 +2541,7 @@ static int snapshot_mapped_name(
                 mapped_identity.inode != identity->inode)
                 continue;
             {
-                struct stat mapped_status;
+                trace_stat mapped_status;
 
                 if (raw_fstatat(AT_FDCWD, mapped_source,
                                 &mapped_status, 0) < 0 ||
@@ -2472,7 +2562,7 @@ static int snapshot_mapped_name(
         }
     }
     if (found) {
-        struct stat final_status;
+        trace_stat final_status;
 
         if (raw_fstatat(AT_FDCWD, logical, &final_status, 0) < 0 ||
             !file_trace_snapshot_matches_stat(
@@ -2937,7 +3027,7 @@ static int snapshot_mapped_address(
     char source[PATH_MAX], struct file_trace_snapshot *snapshot)
 {
     struct mapped_file_identity named;
-    struct stat status;
+    trace_stat status;
     int mapped = mapped_identity_for_address(
         address, identity, source, PATH_MAX);
 
@@ -2950,7 +3040,7 @@ static int snapshot_mapped_address(
          named.device != identity->device ||
          named.inode != identity->inode))
         return 0;
-    file_trace_snapshot_from_stat(snapshot, &status);
+    file_trace_snapshot_from_raw(snapshot, &status);
     return 1;
 }
 
@@ -3558,8 +3648,8 @@ static int lookup_cwd_is_unchanged(
     const char cwd[PATH_MAX], uint64_t epoch,
     const struct trace_fd_identity *identity)
 {
-    struct stat current_status;
-    struct stat path_status;
+    trace_stat current_status;
+    trace_stat path_status;
     uint64_t current_epoch;
     int saved_errno = errno;
     int unchanged = 0;
@@ -3877,7 +3967,7 @@ static void trace_missing_path(int dirfd, const char *path, int error,
      * so replay rejects a host directory replacement with ENOTDIR too.
      * A failed intermediate component still produces a negative lookup. */
     if (error == ENOTDIR && !g_trace_depth && g_file_trace_fd >= 0) {
-        struct stat st;
+        trace_stat st;
         struct file_trace_snapshot snapshot;
         int saved_errno = errno;
         int rc;
@@ -3886,7 +3976,7 @@ static void trace_missing_path(int dirfd, const char *path, int error,
         rc = raw_fstatat(dirfd, path, &st, 0);
         g_trace_depth--;
         if (rc == 0 && S_ISREG(st.st_mode)) {
-            file_trace_snapshot_from_stat(&snapshot, &st);
+            file_trace_snapshot_from_raw(&snapshot, &st);
             trace_path_kind(dirfd, path, 0, &snapshot, observation);
             errno = saved_errno;
             return;
@@ -3917,7 +4007,7 @@ static void trace_fd_result(int fd, int dirfd, const char *path,
                             const struct cwd_observation *observation)
 {
     struct file_trace_snapshot snapshot;
-    struct stat st;
+    trace_stat st;
     int saved_errno = errno;
 
     if (fd < 0 || g_trace_depth || g_file_trace_fd < 0 || !path || !path[0])
@@ -3930,7 +4020,7 @@ static void trace_fd_result(int fd, int dirfd, const char *path,
     if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))
         goto out;
 
-    file_trace_snapshot_from_stat(&snapshot, &st);
+    file_trace_snapshot_from_raw(&snapshot, &st);
     trace_fd_path_kind(fd, dirfd, path, S_ISDIR(st.st_mode), &snapshot,
                        observation);
 out:
@@ -3986,7 +4076,7 @@ static void trace_access_result(
         goto out;
 
     if (rc == 0) {
-        struct stat st;
+        trace_stat st;
         int stat_rc;
 
         g_trace_depth++;
@@ -4008,7 +4098,7 @@ static void trace_access_result(
         if (stat_rc < 0) {
             write_file_failure("successful-access-cannot-be-classified");
         } else if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) {
-            file_trace_snapshot_from_stat(&snapshot, &st);
+            file_trace_snapshot_from_raw(&snapshot, &st);
             trace_path_kind(dirfd, path, S_ISDIR(st.st_mode), &snapshot,
                             observation);
         }

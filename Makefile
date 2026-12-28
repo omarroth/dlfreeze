@@ -21,6 +21,10 @@ BUILD_TRIPLE := $(shell LC_ALL=C $(CC) -dumpmachine 2>/dev/null || uname -m)
 # Compare compiler targets by admitted ELF architecture, not by vendor/libc
 # components of the triple (x86_64-linux-musl and x86_64-linux-gnu are
 # intentionally compatible here).
+# Multilib compilers report their default triple even with -m32, so ask the
+# preprocessor about 32-bit x86 first.
+cc_is_i386 = $(shell printf '\043ifdef __i386__\nyes\n\043endif\n' | $(1) -E -P -x c - 2>/dev/null | grep -x yes)
+cc_arch = $(if $(call cc_is_i386,$(1)),i386,$(call triple_arch,$(2)))
 triple_arch = $(strip $(if $(filter x86_64 amd64,$(firstword $(subst -, ,$(1)))),x86_64,$(if $(filter aarch64 arm64,$(firstword $(subst -, ,$(1)))),aarch64,$(firstword $(subst -, ,$(1))))))
 supported_cc_option = $(shell printf '' | $(1) -Werror $(2) -x c -c -o /dev/null - >/dev/null 2>&1 && printf '%s' '$(2)')
 # Commas delimit make function arguments, including text inside a compiler
@@ -31,7 +35,7 @@ comma := ,
 # active would make the driver parse those ELF objects as C source and turn a
 # supported-linker probe into a false negative.
 supported_static_link_option = $(shell printf 'int main(void){return 0;}' | $(1) -static $(LDFLAGS) $(2) -x c - -x none -o /dev/null >/dev/null 2>&1 && printf '%s' '$(2)')
-BUILD_ARCH := $(call triple_arch,$(BUILD_TRIPLE))
+BUILD_ARCH := $(call cc_arch,$(CC),$(BUILD_TRIPLE))
 BUILD_OS := $(shell if [ -r /etc/os-release ]; then . /etc/os-release; fi; printf '%s:%s' "$${ID:-unknown}" "$${VERSION_ID:-unknown}")
 BUILD_LIBC := $(shell LC_ALL=C ldd --version 2>&1 | head -n 1 || true)
 BUILD_CC_VERSION := $(shell LC_ALL=C $(CC) --version 2>/dev/null | head -n 1 || true)
@@ -41,7 +45,7 @@ BUILD_SOURCE_HASH := $(shell LC_ALL=C; export LC_ALL; find src include -type f \
 BUILD_RECIPE_HASH := $(shell sha256sum Makefile 2>/dev/null | awk '{print $$1}')
 MUSL_CC := $(shell command -v musl-gcc 2>/dev/null || true)
 MUSL_CC_TRIPLE := $(shell if [ -n '$(MUSL_CC)' ]; then LC_ALL=C '$(MUSL_CC)' -dumpmachine 2>/dev/null; fi)
-MUSL_CC_ARCH := $(call triple_arch,$(MUSL_CC_TRIPLE))
+MUSL_CC_ARCH := $(if $(MUSL_CC),$(call cc_arch,$(MUSL_CC),$(MUSL_CC_TRIPLE)))
 can_link_static = $(shell printf 'int main(void){return 0;}' | $(1) -static $(LDFLAGS) -x c - -x none -o /dev/null >/dev/null 2>&1 && printf yes)
 AUTO_STATIC_CC := $(if $(and $(MUSL_CC),$(filter $(BUILD_ARCH),$(MUSL_CC_ARCH)),$(call can_link_static,$(MUSL_CC))),$(MUSL_CC),$(CC))
 # An explicit STATIC_CC always wins.  Automatic musl selection is permitted
@@ -49,7 +53,7 @@ AUTO_STATIC_CC := $(if $(and $(MUSL_CC),$(filter $(BUILD_ARCH),$(MUSL_CC_ARCH)),
 # musl-gcc into a cross build would produce an unusable tool/bootstrap pair.
 STATIC_CC ?= $(AUTO_STATIC_CC)
 STATIC_CC_TRIPLE := $(shell LC_ALL=C $(STATIC_CC) -dumpmachine 2>/dev/null || true)
-STATIC_CC_ARCH := $(call triple_arch,$(STATIC_CC_TRIPLE))
+STATIC_CC_ARCH := $(call cc_arch,$(STATIC_CC),$(STATIC_CC_TRIPLE))
 STATIC_CC_STAMP := $(shell printf '%s:%s:%s' '$(STATIC_CC)' "$$(LC_ALL=C $(STATIC_CC) -dumpmachine 2>/dev/null || true)" "$$(LC_ALL=C $(STATIC_CC) --version 2>/dev/null | head -n 1 || true)")
 # GNU BFD, LLD, and mold accept --image-base; GNU gold instead accepts
 # -Ttext-segment for the same fixed ET_EXEC placement required by prelinking.
@@ -64,8 +68,14 @@ BUILD_STAMP_KEY := $(shell printf '%s' $(call sh_quote,$(BUILD_STAMP)) | sha256s
 BUILD_STAMP_FILE := $(BUILD)/.build-stamp-$(BUILD_STAMP_KEY)
 
 # ── sources for the main dlfreeze tool ──────────────────────────────
-TOOL_SRCS = $(SRC)/main.c $(SRC)/elf_parser.c $(SRC)/dep_resolver.c $(SRC)/packer.c $(SRC)/runtime_probe.c
-TOOL_OBJS = $(patsubst $(SRC)/%.c,$(BUILD)/%.o,$(TOOL_SRCS)) $(BUILD)/lazy_trampoline.o
+# The in-process loader supports x86-64 and AArch64.  Elsewhere a stand-in
+# declines every runtime and artifacts use extraction.
+HAVE_LOADER := $(filter x86_64 aarch64,$(STATIC_CC_ARCH))
+LOADER_SRCS := $(if $(HAVE_LOADER),$(SRC)/loader.c $(SRC)/lazy_trampoline.S,$(SRC)/loader_unsupported.c)
+TOOL_SRCS = $(SRC)/main.c $(SRC)/elf_parser.c $(SRC)/dep_resolver.c $(SRC)/packer.c $(if $(HAVE_LOADER),$(SRC)/runtime_probe.c,$(SRC)/loader_unsupported.c)
+TOOL_OBJS = $(patsubst $(SRC)/%.c,$(BUILD)/%.o,$(TOOL_SRCS)) $(if $(HAVE_LOADER),$(BUILD)/lazy_trampoline.o)
+# Files and archives exceed 2 GiB; 32-bit C libraries need to be told.
+LARGEFILE_CPPFLAGS := $(if $(filter i386,$(STATIC_CC_ARCH)),-D_FILE_OFFSET_BITS=64)
 
 # ── final artefacts ─────────────────────────────────────────────────
 DLFREEZE  = $(BUILD)/dlfreeze
@@ -110,7 +120,7 @@ $(BUILD):
 
 # ── main tool ───────────────────────────────────────────────────────
 $(BUILD)/%.o: $(SRC)/%.c $(BUILD_STAMP_FILE)
-	$(TOOL_CC) $(CFLAGS) $(ERROR_CFLAGS) -c -o $@ $<
+	$(TOOL_CC) $(CFLAGS) $(LARGEFILE_CPPFLAGS) $(ERROR_CFLAGS) -c -o $@ $<
 
 # Link at 0x40000000 so the default 0x400000 range is free for non-PIE
 # executables in the prelinker child process.
@@ -155,15 +165,15 @@ $(BUILD)/runtime_probe.o: $(SRC)/runtime_probe.c $(BUILD_STAMP_FILE)
 $(BUILD)/lazy_trampoline.o: $(SRC)/lazy_trampoline.S $(BUILD_STAMP_FILE)
 	$(TOOL_CC) -c -o $@ $<
 
-$(BOOTSTRAP): $(SRC)/bootstrap.c $(SRC)/loader.c $(SRC)/lazy_trampoline.S $(INC)/common.h $(INC)/dynamic_semantics.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/loader.h $(BUILD_STAMP_FILE)
+$(BOOTSTRAP): $(SRC)/bootstrap.c $(LOADER_SRCS) $(INC)/common.h $(INC)/dynamic_semantics.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/loader.h $(BUILD_STAMP_FILE)
 	@if [ -z "$(STATIC_IMAGE_BASE_LDFLAG)" ]; then \
 		echo "dlfreeze-bootstrap: static linker cannot place the ET_EXEC image at 0x40000000" >&2; \
 		exit 1; \
 	fi
-	$(BOOTSTRAP_CC) -Wall -Wextra $(ERROR_CFLAGS) $(BOOTSTRAP_ARCH_CFLAGS) $(BOOTSTRAP_CPPFLAGS) -O3 -D_GNU_SOURCE -Iinclude -fno-stack-protector -fasynchronous-unwind-tables \
+	$(BOOTSTRAP_CC) -Wall -Wextra $(ERROR_CFLAGS) $(BOOTSTRAP_ARCH_CFLAGS) $(LARGEFILE_CPPFLAGS) $(BOOTSTRAP_CPPFLAGS) -O3 -D_GNU_SOURCE -Iinclude -fno-stack-protector -fasynchronous-unwind-tables \
 	    -ffunction-sections -fdata-sections \
 	    -static -Wl,--gc-sections $(STATIC_IMAGE_BASE_LDFLAG) \
-	    -o $@ $(SRC)/bootstrap.c $(SRC)/loader.c $(SRC)/lazy_trampoline.S $(LDFLAGS) -Wl,--eh-frame-hdr
+	    -o $@ $(SRC)/bootstrap.c $(LOADER_SRCS) $(LDFLAGS) -Wl,--eh-frame-hdr
 	@if [ "$(STATIC_CC_ARCH)" = x86_64 ] || \
 	   [ "$(STATIC_CC_ARCH)" = aarch64 ]; then \
 		if [ -z "$(READELF)" ]; then \

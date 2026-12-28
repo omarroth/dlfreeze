@@ -5200,7 +5200,7 @@ static int pl_persisted_relative_destinations(
                 free(destinations);
                 return -1;
             }
-            if (relocation.r_offset > UINT64_MAX - sizeof(ElfW(Addr))) {
+            if (relocation.r_offset > DLFRZ_ELF_ADDR_MAX - sizeof(ElfW(Addr))) {
                 free(destinations);
                 return -1;
             }
@@ -5253,7 +5253,7 @@ static int pl_apply_relr(struct prelink_obj *obj)
             if ((entry & (sizeof(ElfW(Addr)) - 1)) != 0 ||
                 !pl_vaddr_pointer(obj, entry, sizeof(ElfW(Addr)), 0, PF_W,
                                   NULL) ||
-                entry > UINT64_MAX - sizeof(ElfW(Addr)) ||
+                entry > DLFRZ_ELF_ADDR_MAX - sizeof(ElfW(Addr)) ||
                 pl_relocation_destination_overlaps_admitted_metadata(
                     obj, entry, sizeof(ElfW(Addr))) ||
                 pl_sorted_relocation_destination_overlaps(
@@ -5317,7 +5317,7 @@ static int pl_validate_runtime_relr(const struct prelink_obj *obj)
             if ((entry & (sizeof(ElfW(Addr)) - 1)) != 0 ||
                 !pl_vaddr_pointer(obj, entry, sizeof(ElfW(Addr)), 0, PF_W,
                                   NULL) ||
-                entry > UINT64_MAX - sizeof(ElfW(Addr)))
+                entry > DLFRZ_ELF_ADDR_MAX - sizeof(ElfW(Addr)))
                 return PL_ADMISSION_INVALID;
             where_offset = entry + sizeof(ElfW(Addr));
             have_where = 1;
@@ -7191,8 +7191,7 @@ static int patch_elf_for_mapped_payload_inplace(
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
         ehdr.e_version != EV_CURRENT || ehdr.e_type != ET_EXEC ||
-        (expected_machine != EM_X86_64 &&
-         expected_machine != EM_AARCH64) ||
+        expected_machine != ARCH_ELF_MACHINE ||
         ehdr.e_machine != expected_machine ||
         ehdr.e_ehsize != sizeof(ElfW(Ehdr)) ||
         ehdr.e_phentsize != sizeof(ElfW(Phdr)) ||
@@ -7687,8 +7686,8 @@ static int symtab_validate_gnu_hash(const struct symtab_elf_view *view,
     size_t prefix_bytes;
     size_t chain_available;
     size_t chain_capacity;
-    size_t chain_bytes;
-    size_t total_bytes;
+    size_t chain_bytes = 0;
+    size_t total_bytes = 0;
     uint64_t chain_address;
     uint32_t nbuckets;
     uint32_t symoffset;
@@ -8792,11 +8791,14 @@ static int append_combined_symtab_inplace(
                     goto symtab_scan_fail;
                 }
             }
-            if (!u64_add_checked(base, symbol.st_value,
-                                 &out_sym->st_value)) {
+            uint64_t address;
+
+            if (!u64_add_checked(base, symbol.st_value, &address) ||
+                (ElfW(Addr))address != address) {
                 errno = EOVERFLOW;
                 goto symtab_scan_fail;
             }
+            out_sym->st_value = (ElfW(Addr))address;
             out_sym->st_size = symbol.st_size;
 
             sym_idx++;
@@ -8935,7 +8937,7 @@ symtab_scan_complete:
         symtab_size_align(cur, 8, &shdr_off) < 0 ||
         symtab_size_add(shdr_off, shdr_sz, &footer_off) < 0 ||
         symtab_size_add(footer_off, sizeof(saved_ft), &final_size) < 0 ||
-        (uintmax_t)final_size > (uintmax_t)INT64_MAX)
+        final_size > SIZE_MAX / 2)
         goto append_out;
 
     shdrs = calloc(sh_count, sizeof(*shdrs));

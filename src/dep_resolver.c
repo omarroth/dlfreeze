@@ -496,6 +496,8 @@ static int musl_arch_from_target(const struct dep_list *deps, char *arch,
         value = "x86_64";
     else if (deps->target_e_machine == EM_AARCH64)
         value = "aarch64";
+    else if (deps->target_e_machine == EM_386)
+        value = "i386";
     else
         return -1;
     if (strlen(value) >= arch_size)
@@ -538,6 +540,7 @@ static int initialize_gnu_platform(struct dep_list *deps)
  * layouts. */
 #define GNU_CACHE_ID_X86_64 UINT32_C(0x0303)
 #define GNU_CACHE_ID_AARCH64 UINT32_C(0x0a03)
+#define GNU_CACHE_ID_I386 UINT32_C(0x0003)
 #define GNU_CACHE_OLD_MAGIC "ld.so-1.7.0"
 #define GNU_CACHE_NEW_ALIGNMENT 8u
 
@@ -639,6 +642,8 @@ static int gnu_cache_required_id(const struct dep_list *deps,
         *id_out = GNU_CACHE_ID_X86_64;
     else if (deps->target_e_machine == EM_AARCH64)
         *id_out = GNU_CACHE_ID_AARCH64;
+    else if (deps->target_e_machine == EM_386)
+        *id_out = GNU_CACHE_ID_I386;
     else
         return -1;
     return 0;

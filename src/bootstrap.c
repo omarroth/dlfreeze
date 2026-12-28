@@ -5044,7 +5044,7 @@ static int bs_runtime_fork_cookie_envelope(
     uint64_t hi = 0;
 
     if (!metas || num_entries == 0 || page_size < sizeof(uint32_t) ||
-        (page_size & (page_size - 1)) != 0 || page_size > UINT64_MAX / 4)
+        (page_size & (page_size - 1)) != 0 || page_size > SIZE_MAX / 4)
         return 0;
     for (uint32_t i = 0; i < num_entries; i++) {
         uint64_t start, aligned_hi, end;

@@ -128,6 +128,14 @@ These use extraction instead:
 The result depends on the C runtime rather than the distribution's name, so an
 update can change it.
 
+### 32-bit x86
+
+A 32-bit build freezes 32-bit x86 programs, on glibc or musl. Build it on a
+32-bit system, or with `make CC="gcc -m32"` where the 32-bit C library is
+installed. It has no direct loading yet, so every artifact uses extraction, and
+anything that needs direct loading, such as captured data files or a traced
+`dlopen` of a path, is refused. There are no 32-bit release archives.
+
 ## Usage
 
 ```

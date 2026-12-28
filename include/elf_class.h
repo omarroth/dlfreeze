@@ -27,4 +27,13 @@
 #define DLFRZ_ELF_RELR_SPAN \
     ((DLFRZ_ELF_WORD_BITS - 1) * sizeof(ElfW(Addr)))
 
+/* The machines whose C runtimes the layout checks describe, for files of this
+ * word size.  A build recognizes its sibling architecture's files too. */
+#if UINTPTR_MAX > UINT32_MAX
+#define DLFRZ_ELF_MACHINE_KNOWN(machine) \
+    ((machine) == EM_X86_64 || (machine) == EM_AARCH64)
+#else
+#define DLFRZ_ELF_MACHINE_KNOWN(machine) ((machine) == EM_386)
+#endif
+
 #endif

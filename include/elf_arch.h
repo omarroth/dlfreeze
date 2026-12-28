@@ -51,8 +51,35 @@
 #define ARCH_RELOC_TLSDESC    R_AARCH64_TLSDESC
 #define ARCH_RELOC_IRELATIVE  R_AARCH64_IRELATIVE
 #define ARCH_RELOC_COPY       R_AARCH64_COPY
+#elif defined(__i386__)
+/* Extraction only: loader_unsupported.c replaces the in-process loader. */
+#define ARCH_ELF_MACHINE      EM_386
+#define ARCH_RELOC_RELATIVE   R_386_RELATIVE
+#define ARCH_RELOC_GLOB_DAT   R_386_GLOB_DAT
+#define ARCH_RELOC_JUMP_SLOT  R_386_JMP_SLOT
+#define ARCH_RELOC_ABS        R_386_32
+#define ARCH_RELOC_TPOFF      R_386_TLS_TPOFF
+#define ARCH_RELOC_DTPMOD     R_386_TLS_DTPMOD32
+#define ARCH_RELOC_DTPOFF     R_386_TLS_DTPOFF32
+#define ARCH_RELOC_TLSDESC    R_386_TLS_DESC
+#define ARCH_RELOC_IRELATIVE  R_386_IRELATIVE
+#define ARCH_RELOC_COPY       R_386_COPY
 #else
-#error "dlfreeze supports only x86-64 and AArch64"
+#error "dlfreeze supports only x86-64, AArch64 and (extraction) i386"
+#endif
+
+/* i386 dynamic relocations keep the addend in place (DT_REL); the others
+ * store it in the table (DT_RELA).  Both start with r_offset and r_info. */
+#if defined(__i386__)
+typedef ElfW(Rel) dlfrz_elf_reloc;
+#define ARCH_DT_RELOC         DT_REL
+#define ARCH_DT_RELOCSZ       DT_RELSZ
+#define ARCH_DT_RELOCENT      DT_RELENT
+#else
+typedef ElfW(Rela) dlfrz_elf_reloc;
+#define ARCH_DT_RELOC         DT_RELA
+#define ARCH_DT_RELOCSZ       DT_RELASZ
+#define ARCH_DT_RELOCENT      DT_RELAENT
 #endif
 
 #endif

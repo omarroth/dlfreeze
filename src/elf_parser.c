@@ -866,6 +866,9 @@ static int elf64_tpoff_relocation(uint16_t machine, uint32_t type)
     if (machine == EM_AARCH64 && type == R_AARCH64_TLS_TPREL)
         return 1;
 #endif
+    if (machine == EM_386 &&
+        (type == R_386_TLS_TPOFF || type == R_386_TLS_TPOFF32))
+        return 1;
     return 0;
 }
 
@@ -879,18 +882,18 @@ static int elf64_rela_has_tpoff(const uint8_t *data, size_t size,
 
     if (bytes == 0)
         return 0;
-    if (address == 0 || entsz != sizeof(ElfW(Rela)) ||
-        bytes % sizeof(ElfW(Rela)) != 0 || bytes > SIZE_MAX)
+    if (address == 0 || entsz != sizeof(dlfrz_elf_reloc) ||
+        bytes % sizeof(dlfrz_elf_reloc) != 0 || bytes > SIZE_MAX)
         return -1;
     rela = elf64_vaddr_file(data, size, image, address, bytes);
     if (!rela)
         return -1;
-    count = (size_t)(bytes / sizeof(ElfW(Rela)));
+    count = (size_t)(bytes / sizeof(dlfrz_elf_reloc));
     for (size_t i = 0; i < count; i++) {
-        ElfW(Xword) r_info;
+        ElfW(Addr) r_info;
 
         memcpy(&r_info,
-               rela + i * sizeof(ElfW(Rela)) + offsetof(ElfW(Rela), r_info),
+               rela + i * sizeof(dlfrz_elf_reloc) + offsetof(dlfrz_elf_reloc, r_info),
                sizeof(r_info));
         if (elf64_tpoff_relocation(image->ehdr.e_machine,
                                    ELFW(R_TYPE)(r_info))) {
@@ -915,8 +918,8 @@ static int elf64_rela_names_dlopen(const uint8_t *data, size_t size,
     if (bytes == 0 || symbols == 0 ||
         !(rela = elf64_vaddr_file(data, size, image, address, bytes)))
         return 0;
-    for (size_t i = 0; i < bytes / sizeof(ElfW(Rela)); i++) {
-        ElfW(Rela) entry;
+    for (size_t i = 0; i < bytes / sizeof(dlfrz_elf_reloc); i++) {
+        dlfrz_elf_reloc entry;
         ElfW(Sym) symbol;
         const uint8_t *view;
         const char *name;
@@ -1001,10 +1004,10 @@ static int parse_elf64(const uint8_t *data, size_t size, struct elf_info *info)
     uint64_t declared_strtab_size = 0;
     uint64_t rela_addr = 0;
     uint64_t rela_size = 0;
-    uint64_t rela_ent = sizeof(ElfW(Rela));
+    uint64_t rela_ent = sizeof(dlfrz_elf_reloc);
     uint64_t jmprel_addr = 0;
     uint64_t pltrel_size = 0;
-    uint64_t pltrel_kind = DT_RELA;
+    uint64_t pltrel_kind = ARCH_DT_RELOC;
     uint64_t verneed_addr = 0;
     uint64_t verneed_count = 0;
     uint64_t verdef_addr = 0;
@@ -1061,15 +1064,15 @@ static int parse_elf64(const uint8_t *data, size_t size, struct elf_info *info)
             RECORD_DYNAMIC_VALUE(strsz_seen, declared_strtab_size,
                                  dynamic[i].d_un.d_val);
             break;
-        case DT_RELA:
+        case ARCH_DT_RELOC:
             RECORD_DYNAMIC_VALUE(rela_seen, rela_addr,
                                  dynamic[i].d_un.d_ptr);
             break;
-        case DT_RELASZ:
+        case ARCH_DT_RELOCSZ:
             RECORD_DYNAMIC_VALUE(rela_size_seen, rela_size,
                                  dynamic[i].d_un.d_val);
             break;
-        case DT_RELAENT:
+        case ARCH_DT_RELOCENT:
             RECORD_DYNAMIC_VALUE(rela_ent_seen, rela_ent,
                                  dynamic[i].d_un.d_val);
             break;
@@ -1133,21 +1136,21 @@ static int parse_elf64(const uint8_t *data, size_t size, struct elf_info *info)
      * groups, so admit only complete RELA/JMPREL tuples here. */
     if ((rela_seen || rela_size_seen || rela_ent_seen) &&
         (!rela_seen || !rela_size_seen || !rela_ent_seen || rela_addr == 0 ||
-         rela_ent != sizeof(ElfW(Rela)) ||
-         rela_size % sizeof(ElfW(Rela)) != 0))
+         rela_ent != sizeof(dlfrz_elf_reloc) ||
+         rela_size % sizeof(dlfrz_elf_reloc) != 0))
         goto out;
     if ((jmprel_seen || pltrel_size_seen || pltrel_kind_seen) &&
         (!jmprel_seen || !pltrel_size_seen || !pltrel_kind_seen ||
-         jmprel_addr == 0 || pltrel_kind != DT_RELA ||
-         pltrel_size % sizeof(ElfW(Rela)) != 0))
+         jmprel_addr == 0 || pltrel_kind != ARCH_DT_RELOC ||
+         pltrel_size % sizeof(dlfrz_elf_reloc) != 0))
         goto out;
     if (elf64_rela_has_tpoff(data, size, &image, rela_addr, rela_size,
                              rela_ent, &has_tpoff) < 0)
         goto out;
     if (pltrel_size != 0 &&
-        (pltrel_kind != DT_RELA ||
+        (pltrel_kind != ARCH_DT_RELOC ||
          elf64_rela_has_tpoff(data, size, &image, jmprel_addr,
-                              pltrel_size, sizeof(ElfW(Rela)),
+                              pltrel_size, sizeof(dlfrz_elf_reloc),
                               &has_tpoff) < 0))
         goto out;
     /* A TPOFF relocation constrains the defining TLS module, not

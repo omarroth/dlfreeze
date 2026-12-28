@@ -831,7 +831,7 @@ dlfrz_elf64_dyn_view_init(const void *data, size_t elf_size,
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
         ehdr.e_version != EV_CURRENT || ehdr.e_type != ET_DYN ||
-        (ehdr.e_machine != EM_X86_64 && ehdr.e_machine != EM_AARCH64) ||
+        !DLFRZ_ELF_MACHINE_KNOWN(ehdr.e_machine) ||
         ehdr.e_ehsize != sizeof(ehdr) ||
         ehdr.e_phentsize != sizeof(ElfW(Phdr)) || ehdr.e_phnum == 0 ||
         ehdr.e_phnum == PN_XNUM || ehdr.e_phoff > elf_size ||
@@ -3376,7 +3376,7 @@ dlfrz_glibc_rtld_identity(const void *data, size_t elf_size,
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
         ehdr.e_version != EV_CURRENT || ehdr.e_type != ET_DYN ||
-        (ehdr.e_machine != EM_X86_64 && ehdr.e_machine != EM_AARCH64) ||
+        !DLFRZ_ELF_MACHINE_KNOWN(ehdr.e_machine) ||
         ehdr.e_ehsize != sizeof(ehdr) ||
         ehdr.e_phentsize != sizeof(ElfW(Phdr)) || ehdr.e_phnum == 0 ||
         ehdr.e_phnum == PN_XNUM || ehdr.e_phoff > elf_size ||
@@ -6485,6 +6485,9 @@ dlfrz_musl_rtld_identity(const void *data, size_t elf_size)
     } else if (view.ehdr.e_machine == EM_AARCH64) {
         expected_soname = "libc.musl-aarch64.so.1";
         interpreter_soname = "ld-musl-aarch64.so.1";
+    } else if (view.ehdr.e_machine == EM_386) {
+        expected_soname = "libc.musl-x86.so.1";
+        interpreter_soname = "ld-musl-i386.so.1";
     } else {
         return 0;
     }
@@ -6523,7 +6526,8 @@ dlfrz_musl_rtld_identity(const void *data, size_t elf_size)
         ELFW(ST_VISIBILITY)(debug_addr.st_other) != STV_DEFAULT ||
         debug_addr.st_shndx == SHN_UNDEF ||
         debug_addr.st_shndx >= SHN_LORESERVE ||
-        debug_addr.st_value == 0 || debug_addr.st_size != sizeof(uint64_t) ||
+        debug_addr.st_value == 0 ||
+        debug_addr.st_size != sizeof(ElfW(Addr)) ||
         !dlfrz_glibc_vaddr_writable_mem_range(
             view.elf, view.elf_size, &view.ehdr, debug_addr.st_value,
             debug_addr.st_size))
@@ -6954,8 +6958,7 @@ dlfrz_glibc_immutable_elf_loads(const unsigned char *elf, size_t elf_size,
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
         ehdr.e_version != EV_CURRENT || ehdr.e_type != ET_DYN ||
-        (ehdr.e_machine != EM_X86_64 &&
-         ehdr.e_machine != EM_AARCH64) ||
+        !DLFRZ_ELF_MACHINE_KNOWN(ehdr.e_machine) ||
         ehdr.e_ehsize != sizeof(ehdr) ||
         ehdr.e_phentsize != sizeof(ElfW(Phdr)) || ehdr.e_phnum == 0 ||
         ehdr.e_phnum == PN_XNUM || ehdr.e_phoff > elf_size ||
