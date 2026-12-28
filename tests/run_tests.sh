@@ -9529,6 +9529,7 @@ test_direct_isa_level_refusal() {
     echo "--- direct x86-64 ISA level refusal ---"
     local root="$BUILD/isa_level" name="x86-64 ISA level refusal"
     local native="" actual="" rc=0 freeze_rc=0 lib dir
+    local tag=dlfreeze-isa-level
 
     if [ "$(uname -m)" != x86_64 ] ||
        ! getconf GNU_LIBC_VERSION >/dev/null 2>&1; then
@@ -9544,9 +9545,11 @@ test_direct_isa_level_refusal() {
         return
     fi
     for lib in v2 v4; do
-        if ! gcc -shared -fPIC "-Wl,-z,x86-64-$lib" \
+        if ! gcc -shared -fPIC "-Wl,-z,x86-64-$lib" "-Wl,--build-id=0x$(
+                    printf %s "$tag" | od -An -tx1 | tr -d ' \n')" \
                 -o "$root/$lib/plain.so" "$root/plain.c" 2>/dev/null ||
-           ! gcc -shared -fPIC -ftls-model=initial-exec \
+           ! gcc -shared -fPIC -ftls-model=initial-exec "-Wl,--build-id=0x$(
+                    printf %s "$tag" | od -An -tx1 | tr -d ' \n')" \
                 "-Wl,-z,x86-64-$lib" -o "$root/$lib/tls.so" \
                 "$root/tls.c" 2>/dev/null ||
            ! readelf -nW "$root/$lib/plain.so" 2>/dev/null |
@@ -9579,10 +9582,32 @@ test_direct_isa_level_refusal() {
         "$dir/v2/tls.so" "$dir/disk.so" || rc=$?
     if [ "$actual" != "1:loaded 2:loaded 3:isa done" ]; then
         fail "$name" "on-disk library: $actual"
-    elif ! LC_ALL=C perl -0777 -pi -e \
-            's/(\x02\x80\x00\xc0\x04\x00\x00\x00)[\x02\x03]/$1\x08/g' \
-            "$root/out"; then
-        skip "$name" "perl is unavailable"
+    # Raise the level of the captured libraries only, since a distribution may
+    # mark its own programs and libc too: find each by its build ID, and the
+    # mark at the same distance from it as in the original file.
+    elif ! TAG="$tag" LC_ALL=C perl -0777 -e '
+            my ($out, @libs) = @ARGV;
+            my $mark = "\x02\x80\x00\xc0\x04\x00\x00\x00";
+            sub slurp { open my $f, "<:raw", $_[0] or die; <$f> }
+            my ($image, $edits) = (slurp($out), 0);
+            for my $data (map { slurp($_) } @libs) {
+                my $delta = index($data, $mark) - index($data, $ENV{TAG});
+                for (my $at = -1;
+                     ($at = index($image, $ENV{TAG}, $at + 1)) >= 0;) {
+                    next if substr($image, $at + $delta, 8) ne $mark;
+                    substr($image, $at + $delta + 8, 1) = "\x08";
+                    $edits++;
+                }
+            }
+            $edits >= @libs or die "marks not found";
+            open my $f, ">:raw", $out or die;
+            print $f $image; close $f or die;' \
+            "$root/out" "$root/v2/plain.so" "$root/v2/tls.so"; then
+        if command -v perl >/dev/null 2>&1; then
+            fail "$name" "cannot raise the captured libraries' level"
+        else
+            skip "$name" "perl is unavailable"
+        fi
     else
         rc=0
         capture_output actual "$root/out" "$dir/v2/plain.so" \
