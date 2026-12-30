@@ -12484,6 +12484,152 @@ C
     rm -rf "$root"
 }
 
+test_traced_dlopen_caller_search() {
+    echo "--- traced dlopen through the caller's own search path ---"
+    local root="$BUILD/caller_search" tool case_name program library_path
+    local native actual rc mode log
+
+    if ! getconf GNU_LIBC_VERSION > /dev/null 2>&1; then
+        skip "traced dlopen caller search" "only glibc searches per caller"
+        return
+    fi
+    rm -rf "$root"
+    mkdir -p "$root/bin" "$root/own" "$root/env" "$root/startup" \
+        "$root/variant/glibc-hwcaps/x86-64-v2" "$root/variant/haswell"
+    root=$(realpath "$root"); tool=$(realpath "$DLFREEZE"); log="$root/log"
+    cat > "$root/value.c" <<'C'
+const char *zlibVersion(void) { return PLACE; }
+C
+    cat > "$root/main.c" <<'C'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#ifdef VIA_LIBRARY
+const char *load_value(void);
+int main(void) { puts(load_value()); return 0; }
+#else
+#ifdef LINKED
+const char *zlibVersion(void);
+#endif
+#ifndef OPEN
+#define OPEN(name) dlopen(name, RTLD_NOW)
+#endif
+const char *load_value(void)
+{
+    /* The name of a common system library: a search which misses the
+     * private directory can succeed with the wrong file. */
+    void *handle = OPEN("libz.so.1");
+    const char *(*value)(void);
+
+    if (!handle)
+        return dlerror();
+    value = (const char *(*)(void))dlsym(handle, "zlibVersion");
+    return value ? value() : "no symbol";
+}
+#ifndef LIBRARY
+int main(void)
+{
+#ifdef LINKED
+    (void)zlibVersion();
+#endif
+    puts(load_value());
+    return 0;
+}
+#endif
+#endif
+C
+    local new=(-Wl,--enable-new-dtags) old=(-Wl,--disable-new-dtags)
+    local place ok=1
+    for place in own env startup; do
+        gcc -shared -fPIC -Wl,-soname,libz.so.1 -DPLACE="\"$place\"" \
+            -o "$root/$place/libz.so.1" "$root/value.c" || ok=0
+    done
+    cp "$root/own/libz.so.1" "$root/variant/" || ok=0
+    cp "$root/own/libz.so.1" "$root/variant/glibc-hwcaps/x86-64-v2/" || ok=0
+    cp "$root/own/libz.so.1" "$root/variant/haswell/" || ok=0
+    gcc -o "$root/bin/runpath" "$root/main.c" -ldl "${new[@]}" \
+        -Wl,-rpath,'$ORIGIN/../missing:$ORIGIN/../own' || ok=0
+    gcc '-DOPEN(name)=dlmopen(LM_ID_BASE, name, RTLD_NOW)' \
+        -o "$root/bin/dlmopen" "$root/main.c" -ldl "${new[@]}" \
+        -Wl,-rpath,'$ORIGIN/../own' || ok=0
+    gcc -shared -fPIC -DLIBRARY -o "$root/bin/libcaller.so" "$root/main.c" \
+        -ldl "${new[@]}" -Wl,-rpath,'$ORIGIN/../own' || ok=0
+    gcc -DVIA_LIBRARY -o "$root/bin/library" "$root/main.c" \
+        -L"$root/bin" -lcaller -ldl "${new[@]}" -Wl,-rpath,'$ORIGIN' || ok=0
+    gcc -shared -fPIC -DLIBRARY -o "$root/own/libcaller2.so" "$root/main.c" \
+        -ldl "${old[@]}" -Wl,-rpath,'$ORIGIN' || ok=0
+    gcc -DVIA_LIBRARY -o "$root/bin/rpath" "$root/main.c" \
+        -L"$root/own" -lcaller2 -ldl "${new[@]}" \
+        -Wl,-rpath,'$ORIGIN/../own' || ok=0
+    gcc -DLINKED -o "$root/bin/loaded" "$root/main.c" \
+        "$root/startup/libz.so.1" -ldl "${new[@]}" \
+        -Wl,-rpath,'$ORIGIN/../own' || ok=0
+    gcc -o "$root/bin/variant" "$root/main.c" -ldl "${new[@]}" \
+        -Wl,-rpath,'$ORIGIN/../variant' || ok=0
+    if [ "$ok" != 1 ]; then
+        fail "traced dlopen caller search" "fixture creation failed"
+        rm -rf "$root"
+        return
+    fi
+
+    # name, program, LD_LIBRARY_PATH, expected value
+    while read -r case_name program library_path actual; do
+        local expected=$actual
+        [ "$library_path" != - ] || library_path=
+        library_path=${library_path//@/$root}
+        native=$(LD_LIBRARY_PATH="$library_path" "$root/bin/$program" 2>&1)
+        if [ "$native" != "$expected" ]; then
+            fail "traced dlopen caller search ($case_name)" \
+                "native control printed '$native', expected '$expected'"
+            continue
+        fi
+        for mode in "-t" "-x -t"; do
+            rm -f "$root/frozen"
+            # shellcheck disable=SC2086
+            if ! LD_LIBRARY_PATH="$library_path" run_freeze "$tool" $mode \
+                    -o "$root/frozen" -- "$root/bin/$program" \
+                    > "$log" 2>&1; then
+                fail "traced dlopen caller search ($case_name, $mode)" \
+                    "$(tail -3 "$log")"
+                continue
+            fi
+            mkdir "$root/away"
+            mv "$root/own" "$root/env" "$root/startup" "$root/away/"
+            actual=""; rc=0
+            capture_output actual "$root/frozen" || rc=$?
+            mv "$root/away/"* "$root/"; rmdir "$root/away"
+            actual=$(printf '%s\n' "$actual" | strip_dlfreeze_warnings)
+            if [ "$rc" -eq 0 ] && [ "$actual" = "$native" ]; then
+                pass "traced dlopen caller search ($case_name, $mode)"
+            else
+                fail "traced dlopen caller search ($case_name, $mode)" \
+                    "exit=$rc output=$actual expected=$native"
+            fi
+        done
+    done <<'CASES'
+executable-runpath runpath - own
+environment-first runpath @/env env
+base-namespace dlmopen - own
+library-runpath library - own
+library-rpath rpath - own
+already-loaded loaded @/startup startup
+CASES
+
+    # A CPU-specific copy may be the native choice: refuse, never guess.
+    rm -f "$root/frozen"
+    if [ "$(uname -m)" != x86_64 ]; then
+        skip "traced dlopen CPU-variant directory" "x86-64 directory names"
+    elif run_freeze "$tool" -t -o "$root/frozen" -- "$root/bin/variant" \
+            > "$log" 2>&1 || [ -e "$root/frozen" ]; then
+        fail "traced dlopen CPU-variant directory" "ambiguous load was accepted"
+    elif grep -q "caller-search-path-is-ambiguous" "$log"; then
+        pass "traced dlopen CPU-variant directory is refused"
+    else
+        fail "traced dlopen CPU-variant directory" "$(tail -3 "$log")"
+    fi
+    rm -rf "$root"
+}
+
 test_exact_range_duplicate_extraction() {
     echo "--- exact-range duplicate extraction destinations ---"
 
@@ -34502,6 +34648,7 @@ test_bootstrap_tmpdir_selection
 test_executable_path_empty_component
 test_relative_executable_identity_extraction
 test_dot_search_path_dlopen_extraction
+test_traced_dlopen_caller_search
 test_exact_range_duplicate_extraction
 test_direct_fork_lifecycle
 test_direct_runtime_service_collisions

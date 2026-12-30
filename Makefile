@@ -239,10 +239,10 @@ $(BOOTSTRAP): $(SRC)/bootstrap.c $(LOADER_SRCS) $(INC)/common.h $(INC)/dynamic_s
 PRELOAD_ARCH_CFLAGS := $(if $(filter aarch64,$(BUILD_ARCH)),$(call supported_cc_option,$(CC),-mno-outline-atomics),)
 PRELOAD_STATIC_ARCH_CFLAGS := $(if $(filter aarch64,$(STATIC_CC_ARCH)),$(call supported_cc_option,$(STATIC_CC),-mno-outline-atomics),)
 
-$(PRELOAD): $(SRC)/dlopen_preload.c $(INC)/dynamic_semantics.h $(INC)/linux_syscalls.h $(BUILD_STAMP_FILE)
+$(PRELOAD): $(SRC)/dlopen_preload.c $(INC)/dynamic_semantics.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/linux_syscalls.h $(BUILD_STAMP_FILE)
 	$(CC) $(CFLAGS) $(ERROR_CFLAGS) $(PRELOAD_ARCH_CFLAGS) -U_FORTIFY_SOURCE -shared -fPIC -Wl,-z,defs -o $@ $< $(LDFLAGS)
 
-$(PRELOAD_STATIC): $(SRC)/dlopen_preload.c $(INC)/dynamic_semantics.h $(INC)/linux_syscalls.h $(BUILD_STAMP_FILE)
+$(PRELOAD_STATIC): $(SRC)/dlopen_preload.c $(INC)/dynamic_semantics.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/linux_syscalls.h $(BUILD_STAMP_FILE)
 	$(STATIC_CC) $(CFLAGS) $(ERROR_CFLAGS) $(PRELOAD_STATIC_ARCH_CFLAGS) -U_FORTIFY_SOURCE -shared -fPIC -Wl,-z,defs -o $@ $< $(LDFLAGS)
 
 # Keep the private helpers relative to the installed executable (see

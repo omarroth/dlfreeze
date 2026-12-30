@@ -30,6 +30,7 @@
 #include <sys/uio.h>
 
 #include "dynamic_semantics.h"
+#include "elf_arch.h"
 #include "glibc_error_layout.h"
 #include "loader_errors.h"
 #include "linux_syscalls.h"
@@ -4117,6 +4118,274 @@ static void dlfreeze_trace_init(void)
     resolve_symbols();
 }
 
+#if defined(__GLIBC__)
+/*
+ * glibc searches the DT_RPATH or DT_RUNPATH of the object which called
+ * dlopen.  Forwarded calls come from this helper instead, so directories of
+ * the real caller would be skipped and a different file, or none, loaded.
+ * Ask dlinfo for both objects' complete search lists.  Where they differ,
+ * try the caller's additional directories here, in order, and hand the file
+ * to the loader by path; its link-map name is the one a native search forms.
+ */
+enum caller_search_result {
+    CALLER_SEARCH_NATIVE,       /* the forwarded call finds the same file */
+    CALLER_SEARCH_PATH,         /* load the returned pathname instead */
+    CALLER_SEARCH_AMBIGUOUS     /* the native choice cannot be reproduced */
+};
+
+struct loaded_name_context {
+    const char *name;
+    char nameless[PATH_MAX];
+    int loaded;
+};
+
+static int loaded_name_callback(struct dl_phdr_info *info, size_t size,
+                                void *opaque)
+{
+    struct loaded_name_context *context = opaque;
+    const ElfW(Dyn) *dynamic = NULL;
+    const char *strings = NULL;
+    const char *name = info->dlpi_name;
+    ElfW(Xword) soname = 0;
+    size_t length;
+
+    (void)size;
+    if (!info->dlpi_phdr)
+        return 0;
+    for (ElfW(Half) index = 0; index < info->dlpi_phnum; index++)
+        if (info->dlpi_phdr[index].p_type == PT_DYNAMIC)
+            dynamic = (const ElfW(Dyn) *)(uintptr_t)(
+                info->dlpi_addr + info->dlpi_phdr[index].p_vaddr);
+    for (; dynamic && dynamic->d_tag != DT_NULL; dynamic++) {
+        if (dynamic->d_tag == DT_STRTAB)
+            strings = trace_dynamic_pointer(info, dynamic->d_un.d_ptr);
+        else if (dynamic->d_tag == DT_SONAME)
+            soname = dynamic->d_un.d_val;
+    }
+    if ((name && strcmp(name, context->name) == 0) ||
+        (strings && soname && strcmp(strings + soname, context->name) == 0)) {
+        context->loaded = 1;
+        return 1;
+    }
+    /* Without DT_SONAME the loader matches names it was asked for, which it
+     * does not publish.  Remember a possible match for comparison. */
+    if (!soname && name && (name = strrchr(name, '/')) != NULL &&
+        strcmp(name + 1, context->name) == 0 &&
+        bounded_string_length(info->dlpi_name, sizeof(context->nameless),
+                              &length))
+        memcpy(context->nameless, info->dlpi_name, length + 1);
+    return 0;
+}
+
+static Dl_serinfo *object_search_list(uintptr_t address)
+{
+    int (*information)(void *, int, void *) =
+        (int (*)(void *, int, void *))trace_find_symbol("dlinfo", 0, NULL);
+    int (*locate)(const void *, Dl_info *, void **, int) =
+        (int (*)(const void *, Dl_info *, void **, int))trace_find_symbol(
+            "dladdr1", 0, NULL);
+    struct link_map *map = NULL;
+    Dl_serinfo measured;
+    Dl_serinfo *list;
+    Dl_info info;
+
+    if (!information || !locate || !address ||
+        !locate((const void *)address, &info, (void **)&map,
+                RTLD_DL_LINKMAP) || !map ||
+        information(map, RTLD_DI_SERINFOSIZE, &measured) != 0)
+        return NULL;
+    list = allocate_trace_record(measured.dls_size);
+    if (!list)
+        return NULL;
+    list->dls_size = measured.dls_size;
+    list->dls_cnt = measured.dls_cnt;
+    if (information(map, RTLD_DI_SERINFO, list) != 0) {
+        release_trace_record(list, measured.dls_size);
+        return NULL;
+    }
+    return list;
+}
+
+static void release_search_list(Dl_serinfo *list)
+{
+    if (list)
+        release_trace_record(list, list->dls_size);
+}
+
+static int search_path_join(char out[PATH_MAX], const char *directory,
+                            const char *infix, const char *name)
+{
+    int length = snprintf(out, PATH_MAX, "%s/%s%s", directory, infix, name);
+
+    return length > 0 && length < PATH_MAX;
+}
+
+/* Would the loader stop at this file?  It passes over files it cannot open
+ * and those of another class or machine, and reports any other defect. */
+static int search_candidate_is_selected(const char *path)
+{
+    ElfW(Ehdr) header;
+    long count;
+    int fd = raw_openat(AT_FDCWD, path, O_RDONLY | O_CLOEXEC | O_NONBLOCK, 0);
+
+    if (fd < 0)
+        return 0;
+    do {
+        count = syscall(SYS_read, fd, &header, sizeof(header));
+    } while (count < 0 && errno == EINTR);
+    (void)syscall(SYS_close, fd);
+    return count != (long)sizeof(header) ||
+           memcmp(header.e_ident, ELFMAG, SELFMAG) != 0 ||
+           (header.e_ident[EI_CLASS] == DLFRZ_ELF_CLASS &&
+            header.e_machine == ARCH_ELF_MACHINE);
+}
+
+/* CPU-specific subdirectories take precedence over the directory itself.
+ * Which of them are active is private loader state. */
+static int search_directory_has_cpu_variant(const char *directory,
+                                            const char *name,
+                                            char scratch[PATH_MAX])
+{
+    static const char *const subdirectories[] = {
+        "glibc-hwcaps/x86-64-v4/", "glibc-hwcaps/x86-64-v3/",
+        "glibc-hwcaps/x86-64-v2/",
+        /* Before glibc 2.37. */
+        "tls/", "haswell/", "xeon_phi/", "avx512_1/", "x86_64/",
+        "aarch64/", "atomics/"
+    };
+    const char *(*version)(void) =
+        (const char *(*)(void))trace_find_symbol("gnu_get_libc_version", 0,
+                                                 NULL);
+    const char *release = version ? version() : NULL;
+    size_t count = sizeof(subdirectories) / sizeof(subdirectories[0]);
+
+    if (release && strncmp(release, "2.", 2) == 0 &&
+        strtol(release + 2, NULL, 10) >= 37)
+        count = 3;
+    for (size_t i = 0; i < count; i++)
+        if (search_path_join(scratch, directory, subdirectories[i], name) &&
+            search_candidate_is_selected(scratch))
+            return 1;
+    return 0;
+}
+
+static int same_file(const char *left, const char *right)
+{
+    trace_stat left_status;
+    trace_stat right_status;
+
+    return raw_fstatat(AT_FDCWD, left, &left_status, 0) == 0 &&
+           raw_fstatat(AT_FDCWD, right, &right_status, 0) == 0 &&
+           stat_identity_matches(&left_status, &right_status);
+}
+
+static enum caller_search_result search_as_caller(
+    const char *name, uintptr_t caller, char path[PATH_MAX])
+{
+    struct loaded_name_context *loaded = NULL;
+    Dl_serinfo *own = NULL;
+    Dl_serinfo *list = NULL;
+    enum caller_search_result result = CALLER_SEARCH_NATIVE;
+    unsigned int own_count;
+    unsigned int count;
+    int saved_errno = errno;
+
+    if (!name || !name[0] || strchr(name, '/') || strchr(name, '$'))
+        return CALLER_SEARCH_NATIVE;
+    g_trace_depth++;
+    own = object_search_list((uintptr_t)(void *)&g_symbols_resolved);
+    list = object_search_list(caller);
+    if (!own || !list)
+        goto out;
+    own_count = own->dls_cnt;
+    count = list->dls_cnt;
+    /* The common tail is searched identically by the forwarded call. */
+    while (count > 0 && own_count > 0 &&
+           strcmp(list->dls_serpath[count - 1].dls_name,
+                  own->dls_serpath[own_count - 1].dls_name) == 0) {
+        count--;
+        own_count--;
+    }
+    if (count == 0 && own_count == 0)
+        goto out;
+
+    /* An object already loaded under this name needs no search. */
+    loaded = allocate_trace_record(sizeof(*loaded));
+    if (!loaded) {
+        result = CALLER_SEARCH_AMBIGUOUS;
+        goto out;
+    }
+    loaded->name = name;
+    (void)dl_iterate_phdr(loaded_name_callback, loaded);
+    if (loaded->loaded)
+        goto out;
+
+    for (unsigned int i = 0; i < count; i++) {
+        const char *directory = list->dls_serpath[i].dls_name;
+
+        if (search_directory_has_cpu_variant(directory, name, path)) {
+            result = CALLER_SEARCH_AMBIGUOUS;
+            goto out;
+        }
+        if (!search_path_join(path, directory, "", name) ||
+            !search_candidate_is_selected(path))
+            continue;
+        result = loaded->nameless[0] && !same_file(loaded->nameless, path)
+            ? CALLER_SEARCH_AMBIGUOUS : CALLER_SEARCH_PATH;
+        goto out;
+    }
+    /* A caller with DT_RUNPATH ignores the main program's DT_RPATH, but the
+     * forwarded call would search it. */
+    for (unsigned int i = 0; i < own_count; i++) {
+        const char *directory = own->dls_serpath[i].dls_name;
+        unsigned int known = 0;
+
+        while (known < list->dls_cnt &&
+               strcmp(list->dls_serpath[known].dls_name, directory) != 0)
+            known++;
+        if (known == list->dls_cnt &&
+            (search_directory_has_cpu_variant(directory, name, path) ||
+             (search_path_join(path, directory, "", name) &&
+              search_candidate_is_selected(path)))) {
+            result = CALLER_SEARCH_AMBIGUOUS;
+            goto out;
+        }
+    }
+out:
+    release_trace_record(loaded, sizeof(*loaded));
+    release_search_list(list);
+    release_search_list(own);
+    g_trace_depth--;
+    errno = saved_errno;
+    return result;
+}
+#endif
+
+/* The filename to forward for a dlopen request made by CALLER. */
+static const char *forwarded_dlopen_name(const char *filename,
+                                         uintptr_t caller, int observing,
+                                         char path[PATH_MAX])
+{
+#if defined(__GLIBC__)
+    switch (search_as_caller(filename, caller, path)) {
+    case CALLER_SEARCH_PATH:
+        return path;
+    case CALLER_SEARCH_AMBIGUOUS:
+        if (observing)
+            write_dlopen_failure("dlopen-caller-search-path-is-ambiguous");
+        break;
+    case CALLER_SEARCH_NATIVE:
+        break;
+    }
+#else
+    /* musl searches on behalf of the main program, whoever calls. */
+    (void)caller;
+    (void)observing;
+    (void)path;
+#endif
+    return filename;
+}
+
 void *dlopen(const char *filename, int flags)
 {
     void *h;
@@ -4126,6 +4395,7 @@ void *dlopen(const char *filename, int flags)
     struct trace_fd_identity lookup_cwd_identity = {0};
     uint64_t lookup_cwd_epoch = 0;
     char request[PATH_MAX];
+    char forwarded[PATH_MAX];
     const char *trace_request = filename;
     size_t request_len = 0;
     int request_is_bounded = !filename;
@@ -4201,7 +4471,11 @@ void *dlopen(const char *filename, int flags)
     }
     begin_file_trace_transaction(&file_transaction, observing);
     call_errno = errno;
-    h = real_dlopen(filename, flags);
+    h = real_dlopen(forwarded_dlopen_name(
+                        filename,
+                        (uintptr_t)__builtin_extract_return_addr(
+                            __builtin_return_address(0)),
+                        observing, forwarded), flags);
     result_errno = errno;
 
     /* A constructor can fork and let the child return through the inherited
@@ -4256,6 +4530,7 @@ void *dlmopen(Lmid_t namespace_id, const char *filename, int flags)
     struct trace_fd_identity lookup_cwd_identity = {0};
     uint64_t lookup_cwd_epoch = 0;
     char request[PATH_MAX];
+    char forwarded[PATH_MAX];
     const char *trace_request = filename;
     size_t request_len = 0;
     int request_is_bounded = !filename;
@@ -4322,7 +4597,14 @@ void *dlmopen(Lmid_t namespace_id, const char *filename, int flags)
             write_loader_control_record('B', attempt, 0);
     }
     begin_file_trace_transaction(&file_transaction, observing);
-    handle = real_dlmopen(namespace_id, filename, flags);
+    handle = real_dlmopen(
+        namespace_id,
+        namespace_id != LM_ID_BASE ? filename :
+            forwarded_dlopen_name(
+                filename,
+                (uintptr_t)__builtin_extract_return_addr(
+                    __builtin_return_address(0)),
+                observing, forwarded), flags);
     result_errno = errno;
     if (observing && trace_current_pid() != observation_pid) {
         mapped_identity_set_free(&before);

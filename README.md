@@ -182,6 +182,11 @@ when it was recorded: freeze a program which imports NumPy built with OpenMP
 using `-t`, or `dlopen` reports that the library cannot be loaded after
 startup.
 
+Tracing searches the calling program's or library's own `RPATH` and `RUNPATH`,
+as glibc does. It refuses a `dlopen` whose directory there also holds a
+CPU-specific copy, for example under `glibc-hwcaps`, because it cannot tell
+which one glibc would pick.
+
 Before glibc 2.34, `dlopen` lives in `libdl`. Tracing is refused there for a
 program which tests whether `dlopen` exists without loading `libdl`, because
 the shim would change the answer.
