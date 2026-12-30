@@ -507,6 +507,31 @@ static uint64_t observe_variable(enum effect effect, word low, word high)
     return result;
 }
 
+/* With nothing left to align, a thread's vector and descriptor fill its
+ * block exactly when it comes first, as it does below the thread pointer. */
+static uint32_t observe_pthread_size(void)
+{
+    pid_t child;
+
+    if (!TLS_BELOW_TP)
+        return facts.tp_self_delta;
+    child = disposable_child();
+    if (child == 0) {
+        pthread_t handle;
+        const word *thread;
+
+        *(word *)(libc_base + facts.tls_align_addr) = sizeof(word);
+        REQUIRE(pthread_create(&handle, NULL, parked_thread, NULL) == 0);
+        thread = (const word *)handle;
+        shared[0] = *(word *)(libc_base + facts.tls_size_addr) -
+                    thread_span(thread, (const word *)
+                        thread[facts.thread_dtv / sizeof(word)]);
+        leave(0);
+    }
+    REQUIRE(wait_for(child) && shared[0] < 4096);
+    return (uint32_t)shared[0];
+}
+
 static void observe_libc_state(void)
 {
     /* What the dynamic linker adds to the descriptor's own size, and the
@@ -523,12 +548,13 @@ static void observe_libc_state(void)
         observe_variable(EFFECT_TLS_ALIGN, planted.align, planted.align);
     facts.can_do_threads_addr = observe_variable(EFFECT_THREADS, 1, 1);
 
+    /* The dynamic linker's total is rounded to the planted alignment, which
+     * leaves the descriptor's own size uncertain by less than that. */
     size = *(word *)(libc_base + facts.tls_size_addr) - fixed;
-    /* The total is rounded to the alignment, so this may exceed the exact
-     * descriptor by less than that; it is only ever used to allocate. */
-    facts.pthread_size = TLS_BELOW_TP ? (uint32_t)size : facts.tp_self_delta;
+    facts.pthread_size = observe_pthread_size();
     REQUIRE(facts.pthread_size <= size &&
-            size - facts.pthread_size < planted.align);
+            size - facts.pthread_size < planted.align &&
+            (TLS_BELOW_TP || facts.pthread_size == facts.tp_self_delta));
 }
 
 /* ---- the thread-list lock ---------------------------------------------- */

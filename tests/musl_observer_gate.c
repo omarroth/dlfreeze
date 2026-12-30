@@ -4,7 +4,7 @@
  * Observing a musl must teach the loader exactly what decoding its code does.
  * FACTS names saved observer output, for a machine which cannot run MUSL.
  * Exits 77 when the validators do not recognize this build, leaving nothing
- * to compare.
+ * to compare, and 78 when observation does not understand it either.
  */
 #include "../src/runtime_probe.c"
 
@@ -30,6 +30,7 @@ int main(int argc, char **argv)
     struct dlfrz_musl_facts facts, damaged;
     musl_init_libc_fn init_libc;
     int detach_initial;
+    int observed = 1;
     uintptr_t self_delta;
     uint8_t *bytes;
     uint8_t random[16] = {1};
@@ -58,7 +59,7 @@ int main(int argc, char **argv)
         facts.image_end = meta.vaddr_hi;
         memset(&meta, 0, sizeof(meta));
     } else {
-        CHECK(observe_musl(&image, &facts));
+        observed = observe_musl(&image, &facts);
     }
 
     CHECK(vfs_seed_hash_key(random) == 0);
@@ -71,6 +72,12 @@ int main(int argc, char **argv)
     entry.data_size = image.size;
     CHECK(probe_image_meta(&image, &meta) == 0);
     CHECK(probe_load_object(image.bytes, &entry, &meta, object) == 0);
+
+    if (!observed) {
+        CHECK(!initialize_musl_target_contract(object, 1));
+        puts("neither decoding nor observation understands this build");
+        return 78;
+    }
 
     /* Damaged facts may be refused, never adopted. */
     g_musl_facts = facts;
@@ -140,9 +147,6 @@ int main(int argc, char **argv)
     CHECK(g_target_musl_init_libc == init_libc);
     CHECK(g_musl_target_detach_value == detach_initial);
     CHECK(g_musl_tp_self_delta == self_delta);
-    /* Exact where the thread pointer depends on it, else an upper bound. */
-    CHECK(g_musl_contract.pthread_size >= contract.pthread_size &&
-          g_musl_contract.pthread_size - contract.pthread_size <
-              (musl_tls_above_tp() ? 1U : 64U));
+    CHECK(g_musl_contract.pthread_size == contract.pthread_size);
     return 0;
 }

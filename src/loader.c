@@ -14096,7 +14096,7 @@ static int validate_musl_layout_from_target(const struct loaded_obj *libc_obj)
     size_t exit_len;
     size_t function_len;
     uintptr_t copy_tls;
-    size_t copy_dtv;
+    size_t copy_dtv = 0;
     int target_errno_known = 0;
 
     if (!libc_obj)

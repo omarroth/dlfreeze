@@ -34080,6 +34080,15 @@ C
     case "$rc" in
         0) pass "$label equal the decoded ones" ;;
         77) pass "$label (decoding does not recognize this build)" ;;
+        78)
+            if LC_ALL=C grep -aqE '1\.1\.[0-9]+' "$interp"; then
+                skip "$label" "the host musl predates 1.2.2"
+            else
+                fail "$label" "a supported musl was not understood"
+            fi
+            rm -rf "$root"
+            return
+            ;;
         *) fail "$label" "exit=$rc" ;;
     esac
 
