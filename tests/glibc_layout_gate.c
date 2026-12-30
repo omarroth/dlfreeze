@@ -686,12 +686,29 @@ static int patch_x86_cpu_contract(uint8_t *elf, size_t elf_size,
     return 0;
 }
 
-/* Change the published size to an unlisted one and also take away a callback
- * relocation, so that the layout can be neither looked up nor derived. */
+/* Change the published size to an unlisted one, and make _dl_mcount look like
+ * data.  Without that function to start from, the layout can be neither looked
+ * up nor derived.  Nothing binds to the symbol at startup, so the damaged
+ * dynamic linker still runs programs. */
 static int patch_unprovable_layout(uint8_t *elf, size_t elf_size)
 {
-    return remove_required_glro_relocation(elf, elf_size) == 0
-        ? patch_rtld_global_size(elf, elf_size) : -1;
+    struct dlfrz_elf64_dyn_view view;
+    Elf64_Sym wanted;
+    int patched = 0;
+
+    if (!dlfrz_elf64_dyn_view_init(elf, elf_size, &view) ||
+        dlfrz_elf64_dyn_view_find(&view, "_dl_mcount", &wanted, NULL) != 1 ||
+        ELF64_ST_TYPE(wanted.st_info) != STT_FUNC)
+        return -1;
+    /* .symtab, when present, names it through another string offset. */
+    for (size_t i = 0; i + sizeof(wanted) <= elf_size; i += 8) {
+        if (memcmp(elf + i, &wanted, sizeof(wanted)) != 0)
+            continue;
+        ((Elf64_Sym *)(elf + i))->st_info =
+            ELF64_ST_INFO(ELF64_ST_BIND(wanted.st_info), STT_OBJECT);
+        patched++;
+    }
+    return patched == 1 ? patch_rtld_global_size(elf, elf_size) : -1;
 }
 
 static int patch_frozen_interp(uint8_t *map, size_t size, int operation)

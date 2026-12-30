@@ -33932,6 +33932,22 @@ C
     fi
     rm -f "$bad_bin" "$bad_interp" "$bad_out" "$bad_log"
 
+    freeze_require_direct "stale direct musl layout refusal" "$log" \
+        "$out" "$bin" || freeze_rc=$?
+    if [ "$freeze_rc" -eq 77 ]; then
+        skip "unseen musl release direct load" "$DIRECT_FREEZE_REASON"
+        skip "stale direct musl layout strict refusal" \
+            "$DIRECT_FREEZE_REASON"
+        skip "stale direct musl layout supervised fallback" \
+            "$DIRECT_FREEZE_REASON"
+        rm -f "$helper" "$src" "$bin" "$out" "$log"
+        return
+    fi
+    if [ "$freeze_rc" -ne 0 ]; then
+        rm -f "$helper" "$src" "$bin" "$out" "$log"
+        return
+    fi
+
     # A release which nobody has seen is judged by its code alone.
     if cp "$interp" "$bad_interp" &&
        "$helper" --elf-release "$bad_interp" &&
@@ -33945,20 +33961,6 @@ C
     fi
     rm -f "$bad_bin" "$bad_interp"
 
-    freeze_require_direct "stale direct musl layout refusal" "$log" \
-        "$out" "$bin" || freeze_rc=$?
-    if [ "$freeze_rc" -eq 77 ]; then
-        skip "stale direct musl layout strict refusal" \
-            "$DIRECT_FREEZE_REASON"
-        skip "stale direct musl layout supervised fallback" \
-            "$DIRECT_FREEZE_REASON"
-        rm -f "$helper" "$src" "$bin" "$out" "$log"
-        return
-    fi
-    if [ "$freeze_rc" -ne 0 ]; then
-        rm -f "$helper" "$src" "$bin" "$out" "$log"
-        return
-    fi
     if ! "$helper" --frozen "$out"; then
         fail "stale direct musl layout refusal" \
             "could not mutate the embedded interpreter identity"
@@ -34179,21 +34181,6 @@ C
     fi
     rm -f "$bad_bin" "$bad_interp" "$bad_out" "$bad_log"
 
-    # The same unlisted size with all evidence intact: since the 2.34 merge of
-    # libpthread every offset can be found in the target itself.
-    if glibc_has_separate_libdl; then
-        skip "unlisted glibc layout direct load" \
-            "layouts before glibc 2.34 are not derived"
-    elif cp "$interp" "$bad_interp" && "$helper" --elf "$bad_interp" &&
-         gcc -Wl,--dynamic-linker="$bad_interp_abs" -o "$bad_bin" "$src"; then
-        expect_unlisted_runtime_direct "unlisted glibc layout direct load" \
-            "$bad_out" layout-target-ran "$bad_bin"
-    else
-        fail "unlisted glibc layout direct load" \
-            "could not construct an unlisted-layout interpreter"
-    fi
-    rm -f "$bad_bin" "$bad_interp"
-
     # Matching an rtld size tuple is insufficient if libc comes from a
     # different release.  Mutate only the copied interpreter's stable release
     # banner; the pair must be packaged for extraction, never direct-loaded.
@@ -34242,6 +34229,7 @@ C
     freeze_require_direct "stale direct glibc layout refusal" "$log" \
         "$out" "$bin" || freeze_rc=$?
     if [ "$freeze_rc" -eq 77 ]; then
+        skip "unlisted glibc layout direct load" "$DIRECT_FREEZE_REASON"
         skip "stale direct glibc layout strict refusal" \
             "$DIRECT_FREEZE_REASON"
         skip "stale direct glibc layout supervised fallback" \
@@ -34255,6 +34243,22 @@ C
             "$missing_reloc_out"
         return
     fi
+
+    # An unlisted size with all other evidence intact: since the 2.34 merge of
+    # libpthread every offset can be found in the target itself.
+    if glibc_has_separate_libdl; then
+        skip "unlisted glibc layout direct load" \
+            "layouts before glibc 2.34 are not derived"
+    elif cp "$interp" "$bad_interp" && "$helper" --elf "$bad_interp" &&
+         bad_interp_abs=$(readlink -f "$bad_interp") &&
+         gcc -Wl,--dynamic-linker="$bad_interp_abs" -o "$bad_bin" "$src"; then
+        expect_unlisted_runtime_direct "unlisted glibc layout direct load" \
+            "$bad_out" layout-target-ran "$bad_bin"
+    else
+        fail "unlisted glibc layout direct load" \
+            "could not construct an unlisted-layout interpreter"
+    fi
+    rm -f "$bad_bin" "$bad_interp"
 
     # Establish the unmodified artifact as a working direct-load control
     # before any refusal mutation.  Otherwise a target whose baseline private
