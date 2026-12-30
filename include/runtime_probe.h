@@ -8,6 +8,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "musl_facts.h"
+
 struct dlfrz_runtime_image {
     const uint8_t *bytes;
     size_t size;
@@ -22,11 +24,19 @@ struct dlfrz_runtime_image {
  *
  * Returns 1 only when the loader embedded in a direct artifact would accept
  * the same bytes at startup.  The validators run in a disposable child: they
- * keep process-global state and inspect target-controlled ELF metadata.  No
- * target code is executed.  Every other outcome, including failure to run the
- * probe, returns 0 so that the caller can select extraction.
+ * keep process-global state and inspect target-controlled ELF metadata.
+ *
+ * They recognize a build by its machine code, which varies with the compiler.
+ * A musl they do not recognize is run instead, as the dynamic linker of
+ * src/musl_observer.c, in a process of its own.  If that establishes every
+ * fact the loader needs they are returned in facts, which the artifact must
+ * then carry; otherwise facts->version is zero.  DLFREEZE_NO_OBSERVE=1 stops
+ * the packer from running target code.
+ *
+ * Every other outcome, including failure to run the probe, returns 0 so that
+ * the caller can select extraction.
  */
 int dlfrz_runtime_probe(const struct dlfrz_runtime_image *images,
-                        size_t count);
+                        size_t count, struct dlfrz_musl_facts *facts);
 
 #endif /* DLFREEZE_RUNTIME_PROBE_H */

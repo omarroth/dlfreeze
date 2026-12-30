@@ -89,7 +89,7 @@ __asm__(
 /* Packer scans the binary for this sentinel and patches it. */
 static volatile struct dlfrz_loader_info g_loader_info
     __attribute__((used, section(".data")))
-    = { {'D','L','F','R','Z','L','D','R'}, 0, 0, 0 };
+    = { .magic = {'D','L','F','R','Z','L','D','R'} };
 
 /* ---- globals ----------------------------------------------------- */
 static volatile pid_t g_child;
@@ -5733,6 +5733,14 @@ int main(int argc, char **argv)
             transfer_ready = 1;
         if (transfer_ready)
             source_flags |= DLFRZ_SOURCE_MREMAP_DONTUNMAP;
+
+        {
+            struct dlfrz_musl_facts facts;
+
+            memcpy(&facts, (const void *)&g_loader_info.musl_facts,
+                   sizeof(facts));
+            loader_set_musl_facts(&facts);
+        }
 
         const enum extraction_fallback_refusal fallback_refusal =
             classify_extraction_fallback(

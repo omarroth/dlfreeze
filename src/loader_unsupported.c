@@ -6,6 +6,11 @@
 #include "loader.h"
 #include "runtime_probe.h"
 
+void loader_set_musl_facts(const struct dlfrz_musl_facts *facts)
+{
+    (void)facts;
+}
+
 int loader_run(const uint8_t *mem, uint64_t mem_foff, int srcfd,
                uint32_t source_flags,
                volatile uint32_t *runtime_fork_cookie,
@@ -26,8 +31,8 @@ int loader_run(const uint8_t *mem, uint64_t mem_foff, int srcfd,
 }
 
 int dlfrz_runtime_probe(const struct dlfrz_runtime_image *images,
-                        size_t count)
+                        size_t count, struct dlfrz_musl_facts *facts)
 {
-    (void)images; (void)count;
+    (void)images; (void)count; (void)facts;
     return 0;
 }

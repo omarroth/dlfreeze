@@ -33992,6 +33992,135 @@ C
     rm -f "$helper" "$src" "$bin" "$out" "$log"
 }
 
+# A musl whose code the validators do not recognize is run while packing, and
+# what it does supplies the same facts.
+test_observed_musl_gate() {
+    echo "--- musl facts learned by observation ---"
+    local label="musl facts learned by observation"
+    local root="$BUILD/observed-musl" src bin out log interp libc_dir
+    local expected="observed-musl sum=496 detached=8 locale=1 robust=1"
+    local actual="" rc=0 meta_off size
+    local -a build_flags=(-Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude)
+
+    if [ ! -r "$BUILD/musl_observer_blob.o" ]; then
+        skip "$label" "this build carries no observer"
+        return
+    fi
+    if ! test_compiler_available musl-gcc >/dev/null 2>&1; then
+        skip "$label" "musl-gcc unavailable"
+        return
+    fi
+    rm -rf "$root"
+    mkdir -p "$root"
+    src="$root/program.c" bin="$root/program" out="$root/frozen"
+    log="$root/pack.log"
+    cat > "$src" <<'C'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <locale.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <stdio.h>
+static _Thread_local int local = 1;
+static pthread_mutex_t robust;
+static sem_t done;
+static void *add(void *value) { local += (int)(long)value; return (void *)(long)(local - 1); }
+static void *own(void *value) { pthread_mutex_lock(&robust); return value; }
+static void *post(void *value) { sem_post(&done); return value; }
+int main(void)
+{
+    pthread_t threads[32];
+    pthread_mutexattr_t attr;
+    long sum = 0;
+    int detached = 0;
+    locale_t c = newlocale(LC_ALL_MASK, "C", (locale_t)0);
+
+    for (long i = 0; i < 32; i++)
+        if (pthread_create(&threads[i], NULL, add, (void *)i)) return 1;
+    for (int i = 0; i < 32; i++) {
+        void *value;
+        if (pthread_join(threads[i], &value)) return 2;
+        sum += (long)value;
+    }
+    sem_init(&done, 0, 0);
+    for (int i = 0; i < 8; i++) {
+        if (pthread_create(threads, NULL, post, NULL) ||
+            pthread_detach(threads[0]) || sem_wait(&done)) return 3;
+        detached++;
+    }
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST);
+    pthread_mutex_init(&robust, &attr);
+    if (pthread_create(threads, NULL, own, NULL) ||
+        pthread_join(threads[0], NULL)) return 4;
+    printf("observed-musl sum=%ld detached=%d locale=%d robust=%d\n", sum,
+           detached, uselocale(c) == LC_GLOBAL_LOCALE && uselocale((locale_t)0) == c,
+           pthread_mutex_lock(&robust) == EOWNERDEAD);
+    return 0;
+}
+C
+    if ! gcc "${build_flags[@]}" -O1 -fno-stack-protector \
+            -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            -o "$root/gate" tests/musl_observer_gate.c \
+            src/lazy_trampoline.S "$BUILD/musl_observer_blob.o" ||
+       ! gcc "${build_flags[@]}" -o "$root/patch" \
+            tests/musl_layout_gate.c || ! musl-gcc -o "$bin" "$src"; then
+        fail "$label" "compile failed"
+        rm -rf "$root"
+        return
+    fi
+    interp=$(LC_ALL=C readelf -lW "$bin" 2>/dev/null |
+        sed -n 's/.*interpreter: \(.*\)]/\1/p')
+    if [[ "$interp" != *ld-musl* ]] || [ ! -r "$interp" ]; then
+        skip "$label" "musl-gcc did not produce a dynamic musl executable"
+        rm -rf "$root"
+        return
+    fi
+    run_with_timeout_seconds 60 "$root/gate" "$interp" || rc=$?
+    case "$rc" in
+        0) pass "$label equal the decoded ones" ;;
+        77) pass "$label (decoding does not recognize this build)" ;;
+        *) fail "$label" "exit=$rc" ;;
+    esac
+
+    label="unrecognized musl direct load"
+    libc_dir=$(dirname "$(readlink -f "$interp")")
+    cp -L "$interp" "$root/ld-musl.so.1"
+    chmod u+w "$root/ld-musl.so.1"
+    if ! "$root/patch" --elf-unrecognized "$root/ld-musl.so.1" ||
+       ! musl-gcc -Wl,--dynamic-linker="$(readlink -f "$root/ld-musl.so.1")" \
+            -Wl,-rpath="$libc_dir" -o "$bin" "$src"; then
+        fail "$label" "fixture could not be prepared"
+        rm -rf "$root"
+        return
+    fi
+    if run_freeze "$DLFREEZE" -d -o "$out" "$bin" >"$log" 2>&1 &&
+       ! grep -Fq 'musl layout learned by running it' "$log"; then
+        fail "$label" "the packer did not observe it: $(tail -n 1 "$log")"
+    else
+        expect_unlisted_runtime_direct "$label" "$out" "$expected" "$bin"
+    fi
+
+    label="musl observation can be disabled"
+    if ! DLFREEZE_NO_OBSERVE=1 run_freeze "$DLFREEZE" -d -o "$out" "$bin" \
+            >"$log" 2>&1; then
+        fail "$label" "dlfreeze failed: $(tail -n 1 "$log")"
+    else
+        size=$(stat -c %s "$out")
+        meta_off=$(od -An -tu8 -j $((size - 24)) -N8 "$out" | tr -d '[:space:]')
+        rc=0
+        capture_output actual "$out" || rc=$?
+        actual=$(printf '%s\n' "$actual" | strip_dlfreeze_warnings)
+        if [ "$meta_off" = 0 ] && [ "$rc" -eq 0 ] &&
+           [ "$actual" = "$expected" ]; then
+            pass "$label"
+        else
+            fail "$label" "metadata=$meta_off exit=$rc output=$actual"
+        fi
+    fi
+    rm -rf "$root"
+}
+
 # ===================================================================
 # Test 24: private glibc rtld layouts are admitted only by exact identity
 # ===================================================================
@@ -34675,6 +34804,7 @@ test_bootstrap_x86_isa_isolation
 test_bootstrap_aarch64_branch_isolation
 test_direct_bootstrap_libc_independence
 test_musl_layout_gate
+test_observed_musl_gate
 test_glibc_gnu_hash_shift_gate
 test_glibc_layout_gate
 test_glibc_stack_end_direct

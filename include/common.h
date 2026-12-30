@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+#include "musl_facts.h"
+
 #define DLFRZ_MAGIC    "DLFREEZ"   /* 7 chars + NUL = 8 bytes */
 #define DLFRZ_VERSION  7
 
@@ -178,6 +180,8 @@ struct dlfrz_loader_info {
     uint64_t payload_vaddr;    /* VA where the payload is mapped      */
     uint64_t payload_filesz;   /* bytes from payload start to EOF     */
     uint64_t payload_foff;     /* file-offset where payload starts    */
+    /* Set only when the packer had to observe this artifact's musl. */
+    struct dlfrz_musl_facts musl_facts;
 };
 
 /*

@@ -6991,6 +6991,9 @@ static int phdr_has_payload_note(int fd, size_t image_size,
     return 0;
 }
 
+/* What admission had to learn by running this artifact's musl, if anything. */
+static struct dlfrz_musl_facts g_observed_musl_facts;
+
 /* Only writable file-backed LOAD bytes can host the live descriptor.
  * Keep enough overlap for a descriptor straddling two read windows. */
 static int find_live_loader_info(int fd, const ElfW(Phdr) *load,
@@ -7261,6 +7264,7 @@ static int patch_elf_for_mapped_payload_inplace(
         .payload_vaddr = payload_vaddr,
         .payload_filesz = payload_filesz,
         .payload_foff = payload_off,
+        .musl_facts = g_observed_musl_facts,
     };
     memcpy(info.magic, DLFRZ_LOADER_MAGIC, sizeof(info.magic));
     if (packer_stream_seek(f, 0) < 0 ||
@@ -9102,7 +9106,9 @@ static int packed_runtime_passes_loader_validation(
         images[i].bytes = files[i].bytes;
         images[i].size = files[i].size;
     }
-    supported = dlfrz_runtime_probe(images, count);
+    supported = dlfrz_runtime_probe(images, count, &g_observed_musl_facts);
+    if (supported && g_observed_musl_facts.version != 0)
+        printf("  libc       : musl layout learned by running it\n");
 
 out:
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)

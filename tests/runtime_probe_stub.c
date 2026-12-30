@@ -4,7 +4,8 @@
 #include "runtime_probe.h"
 
 int dlfrz_runtime_probe(const struct dlfrz_runtime_image *images,
-                        size_t count)
+                        size_t count, struct dlfrz_musl_facts *facts)
 {
+    (void)facts;
     return images != NULL && count != 0;
 }

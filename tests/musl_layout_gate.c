@@ -4,6 +4,7 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,7 +97,53 @@ static int patch_frozen_interp(uint8_t *map, size_t size)
     return -1;
 }
 
-enum patch_kind { PATCH_ELF_FAMILY, PATCH_ELF_RELEASE, PATCH_FROZEN };
+/* Understate the size of pthread_create.  Nothing at run time reads it, but
+ * the loader's validators no longer find the code they need: a stand-in for
+ * a compiler whose output they do not recognize. */
+static int patch_unrecognized(uint8_t *elf, size_t elf_size)
+{
+    const ElfW(Ehdr) *ehdr = (const ElfW(Ehdr) *)elf;
+    const ElfW(Shdr) *sections = (const ElfW(Shdr) *)(elf + ehdr->e_shoff);
+
+    if (!is_admitted_musl(elf, elf_size) ||
+        !range_fits((size_t)ehdr->e_shoff,
+                    ehdr->e_shnum * sizeof(*sections), elf_size))
+        return -1;
+    for (size_t s = 0; s < ehdr->e_shnum; s++) {
+        const ElfW(Shdr) *names;
+        ElfW(Sym) *symbols;
+
+        if (sections[s].sh_type != SHT_DYNSYM ||
+            sections[s].sh_link >= ehdr->e_shnum)
+            continue;
+        names = &sections[sections[s].sh_link];
+        if (!range_fits((size_t)sections[s].sh_offset,
+                        (size_t)sections[s].sh_size, elf_size) ||
+            !range_fits((size_t)names->sh_offset, (size_t)names->sh_size,
+                        elf_size))
+            return -1;
+        symbols = (ElfW(Sym) *)(elf + sections[s].sh_offset);
+        for (size_t i = 0; i < sections[s].sh_size / sizeof(*symbols); i++) {
+            static const char name[] = "pthread_create";
+
+            if (!range_fits(symbols[i].st_name, sizeof(name),
+                            (size_t)names->sh_size) ||
+                memcmp(elf + names->sh_offset + symbols[i].st_name, name,
+                       sizeof(name)) != 0)
+                continue;
+            symbols[i].st_size = 16;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+enum patch_kind {
+    PATCH_ELF_FAMILY,
+    PATCH_ELF_RELEASE,
+    PATCH_ELF_UNRECOGNIZED,
+    PATCH_FROZEN
+};
 
 static int patch_file(const char *path, enum patch_kind kind)
 {
@@ -124,6 +171,8 @@ static int patch_file(const char *path, enum patch_kind kind)
     }
     rc = kind == PATCH_FROZEN ? patch_frozen_interp(map, (size_t)st.st_size)
        : kind == PATCH_ELF_RELEASE ? patch_release(map, (size_t)st.st_size)
+       : kind == PATCH_ELF_UNRECOGNIZED
+           ? patch_unrecognized(map, (size_t)st.st_size)
        : patch_family_identity(map, (size_t)st.st_size);
     if (rc == 0 && msync(map, (size_t)st.st_size, MS_SYNC) < 0) {
         perror("msync");
@@ -206,9 +255,11 @@ int main(int argc, char **argv)
         return patch_file(argv[2], PATCH_ELF_FAMILY);
     if (argc == 3 && strcmp(argv[1], "--elf-release") == 0)
         return patch_file(argv[2], PATCH_ELF_RELEASE);
+    if (argc == 3 && strcmp(argv[1], "--elf-unrecognized") == 0)
+        return patch_file(argv[2], PATCH_ELF_UNRECOGNIZED);
     if (argc == 3 && strcmp(argv[1], "--frozen") == 0)
         return patch_file(argv[2], PATCH_FROZEN);
     fprintf(stderr, "usage: %s --selftest | --elf FILE | "
-            "--elf-release FILE | --frozen FILE\n", argv[0]);
+            "--elf-release FILE | --elf-unrecognized FILE | --frozen FILE\n", argv[0]);
     return 2;
 }

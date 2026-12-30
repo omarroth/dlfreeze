@@ -86,8 +86,16 @@ the target's C runtime. A runtime they do not accept produces a warning and an
 extraction-mode artifact; set `DLFREEZE_DEBUG=1` to print the reason.
 
 The release number does not decide this. A musl build is judged by its code
-alone. The private layouts of many glibc 2.34+ builds are recorded, and one
-which is not has its offsets worked out from the target's own symbols,
+alone, and if a different compiler or different options made that code
+unfamiliar, the packer learns the same facts by running the musl instead. It
+starts a small built-in program under that musl's own dynamic linker and
+watches what the thread and startup functions do. That process gets an empty
+environment, no input, and none of the packer's open files, but it is not a
+sandbox. Set `DLFREEZE_NO_OBSERVE=1` when packing a libc you do not trust, and
+such a build uses extraction. The pack log says when a musl was run.
+
+The private layouts of many glibc 2.34+ builds are recorded, and one which is
+not has its offsets worked out from the target's own symbols,
 relocations and code. If any piece of that evidence is missing or ambiguous,
 the artifact uses extraction. These checks cover what the loader relies on, not
 every change a future release could make, so test the frozen program when its

@@ -15,7 +15,12 @@
 
 #include "runtime_probe.h"
 
+#include <poll.h>
+#include <signal.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
+#include <time.h>
 
 /* Describe one image as the packer's manifest metadata would. */
 static int probe_image_meta(const struct dlfrz_runtime_image *image,
@@ -217,15 +222,12 @@ static int probe_admits_runtime(const struct dlfrz_runtime_image *images,
     return initialize_target_libc_helpers(g_all_objs, (int)nobj) == 0;
 }
 
-int dlfrz_runtime_probe(const struct dlfrz_runtime_image *images,
-                        size_t count)
+static int probe_in_child(const struct dlfrz_runtime_image *images,
+                          size_t count)
 {
-    pid_t child;
+    pid_t child = fork();
     int status;
 
-    if (!images || count == 0 || count > 1 + DLFRZ_RUNTIME_PROBE_MAX_LIBS)
-        return 0;
-    child = fork();
     if (child < 0)
         return 0;
     if (child == 0)
@@ -234,4 +236,178 @@ int dlfrz_runtime_probe(const struct dlfrz_runtime_image *images,
         if (errno != EINTR)
             return 0;
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+/* src/musl_observer_blob.S; tests which exercise only the validators link
+ * without it. */
+extern const uint8_t dlfrz_musl_observer[] __attribute__((weak));
+extern const uint8_t dlfrz_musl_observer_end[] __attribute__((weak));
+
+#define OBSERVER_TIME_LIMIT_MS 20000
+/* Linux 5.9; the same number everywhere, and absent from older headers. */
+#define SYS_close_range_ 436
+
+static int memory_file(const char *name, const uint8_t *bytes, size_t size)
+{
+    int fd = (int)syscall(SYS_memfd_create, name, 0U);
+
+    while (fd >= 0 && size != 0) {
+        ssize_t written = write(fd, bytes, size);
+
+        if (written < 0 && errno == EINTR)
+            continue;
+        if (written <= 0) {
+            close(fd);
+            return -1;
+        }
+        bytes += written;
+        size -= (size_t)written;
+    }
+    return fd;
+}
+
+/* Only the two images and the result pipe reach the target's code. */
+__attribute__((noreturn))
+static void run_musl_observer(int interp, int observer, int output)
+{
+    const char *debug = getenv("DLFREEZE_DEBUG");
+    char interp_path[] = "/proc/self/fd/3";
+    char observer_path[] = "/proc/self/fd/4";
+    char *argv[3] = { interp_path, observer_path, NULL };
+    char *envp[1] = { NULL };
+    struct rlimit processor = { 10, 10 };
+    int quiet = open("/dev/null", O_RDWR);
+    int fds[3];
+
+    if (quiet < 0 || setsid() < 0 || chdir("/") < 0 ||
+        prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) < 0 ||
+        prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
+        setrlimit(RLIMIT_CPU, &processor) < 0)
+        _exit(127);
+    /* Clear of the descriptors which are about to be replaced. */
+    fds[0] = fcntl(interp, F_DUPFD, 10);
+    fds[1] = fcntl(observer, F_DUPFD, 10);
+    fds[2] = fcntl(output, F_DUPFD, 10);
+    if (fds[0] < 0 || fds[1] < 0 || fds[2] < 0 || dup2(quiet, 0) < 0 ||
+        dup2(fds[2], 1) < 0 ||
+        ((!debug || debug[0] == '\0' || debug[0] == '0') &&
+         dup2(quiet, 2) < 0) ||
+        dup2(fds[0], 3) < 0 || dup2(fds[1], 4) < 0)
+        _exit(127);
+    if (syscall(SYS_close_range_, 5U, ~0U, 0U) != 0)
+        for (int fd = 5; fd < 1024; fd++)
+            close(fd);
+    execve(interp_path, argv, envp);
+    _exit(127);
+}
+
+static int64_t monotonic_ms(void)
+{
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static int read_observed_facts(int fd, struct dlfrz_musl_facts *facts)
+{
+    /* One byte more than the answer, to notice a longer one. */
+    uint8_t bytes[sizeof(*facts) + 1];
+    size_t length = 0;
+    int64_t deadline = monotonic_ms() + OBSERVER_TIME_LIMIT_MS;
+
+    while (length < sizeof(bytes)) {
+        struct pollfd ready = { .fd = fd, .events = POLLIN };
+        int64_t left = deadline - monotonic_ms();
+        ssize_t got;
+
+        if (left <= 0)
+            return 0;
+        if (poll(&ready, 1, (int)left) <= 0)
+            continue;
+        got = read(fd, bytes + length, sizeof(bytes) - length);
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got < 0)
+            return 0;
+        if (got == 0)
+            break;
+        length += (size_t)got;
+    }
+    if (length != sizeof(*facts))
+        return 0;
+    memcpy(facts, bytes, sizeof(*facts));
+    return facts->version == DLFRZ_MUSL_FACTS_VERSION;
+}
+
+static int observe_musl(const struct dlfrz_runtime_image *image,
+                        struct dlfrz_musl_facts *facts)
+{
+    const char *disabled = getenv("DLFREEZE_NO_OBSERVE");
+    struct dlfrz_lib_meta meta = {0};
+    int interp = -1, observer = -1, output[2] = { -1, -1 };
+    pid_t child = -1;
+    int status = -1;
+    int observed = 0;
+
+    if (!dlfrz_musl_observer ||
+        (disabled && disabled[0] != '\0' && disabled[0] != '0') ||
+        !image->bytes ||
+        !dlfrz_musl_layout_lookup(ARCH_ELF_MACHINE, image->bytes,
+                                  image->size) ||
+        probe_image_meta(image, &meta) < 0)
+        return 0;
+    interp = memory_file("libc", image->bytes, image->size);
+    observer = memory_file(
+        "observer", dlfrz_musl_observer,
+        (size_t)(dlfrz_musl_observer_end - dlfrz_musl_observer));
+    if (interp >= 0 && observer >= 0 && pipe2(output, O_CLOEXEC) == 0)
+        child = fork();
+    if (child == 0)
+        run_musl_observer(interp, observer, output[1]);
+    if (output[1] >= 0)
+        close(output[1]);
+    if (child > 0) {
+        observed = read_observed_facts(output[0], facts);
+        if (!observed)
+            kill(child, SIGKILL);
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR)
+            ;
+        observed = observed && WIFEXITED(status) &&
+                   WEXITSTATUS(status) == 0;
+    }
+    if (output[0] >= 0)
+        close(output[0]);
+    if (interp >= 0)
+        close(interp);
+    if (observer >= 0)
+        close(observer);
+    if (!observed)
+        memset(facts, 0, sizeof(*facts));
+    else
+        facts->image_end = meta.vaddr_hi;
+    return observed;
+}
+
+int dlfrz_runtime_probe(const struct dlfrz_runtime_image *images,
+                        size_t count, struct dlfrz_musl_facts *facts)
+{
+    int admitted;
+
+    if (!facts)
+        return 0;
+    memset(facts, 0, sizeof(*facts));
+    if (!images || count == 0 || count > 1 + DLFRZ_RUNTIME_PROBE_MAX_LIBS)
+        return 0;
+    if (probe_in_child(images, count))
+        return 1;
+    if (count != 1 || !observe_musl(&images[0], facts))
+        return 0;
+    /* The loader has the last word on what was observed, too. */
+    g_musl_facts = *facts;
+    admitted = probe_in_child(images, count);
+    memset(&g_musl_facts, 0, sizeof(g_musl_facts));
+    if (!admitted)
+        memset(facts, 0, sizeof(*facts));
+    return admitted;
 }

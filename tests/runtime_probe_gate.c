@@ -24,6 +24,14 @@
         }                                                                    \
     } while (0)
 
+/* This gate is about the validators, which must not have needed help. */
+static int probe(const struct dlfrz_runtime_image *images, size_t count)
+{
+    struct dlfrz_musl_facts facts;
+
+    return dlfrz_runtime_probe(images, count, &facts) && facts.version == 0;
+}
+
 static int read_image(const char *path, struct dlfrz_runtime_image *image)
 {
     struct stat st;
@@ -98,21 +106,21 @@ int main(int argc, char **argv)
           "usage: SYMBOL INTERP [LIBC...]");
     for (int i = 2; i < argc; i++)
         CHECK(read_image(argv[i], &images[count++]) == 0, "unreadable image");
-    if (!dlfrz_runtime_probe(images, count))
+    if (!probe(images, count))
         return 77;
-    CHECK(dlfrz_runtime_probe(images, count), "second probe differs");
+    CHECK(probe(images, count), "second probe differs");
 
-    CHECK(!dlfrz_runtime_probe(NULL, 1), "NULL images accepted");
-    CHECK(!dlfrz_runtime_probe(images, 0), "empty runtime accepted");
-    CHECK(!dlfrz_runtime_probe(images,
+    CHECK(!probe(NULL, 1), "NULL images accepted");
+    CHECK(!probe(images, 0), "empty runtime accepted");
+    CHECK(!probe(images,
                                2 + DLFRZ_RUNTIME_PROBE_MAX_LIBS),
           "oversized runtime accepted");
     if (count > 1)
-        CHECK(!dlfrz_runtime_probe(images, 1),
+        CHECK(!probe(images, 1),
               "glibc interpreter accepted without its libc");
     else {
         images[1] = images[0];
-        CHECK(!dlfrz_runtime_probe(images, 2),
+        CHECK(!probe(images, 2),
               "musl accepted with a second libc");
     }
 
@@ -120,7 +128,7 @@ int main(int argc, char **argv)
     original = images[last];
     for (size_t size = 1; size < original.size; size *= 7) {
         images[last].size = size;
-        CHECK(!dlfrz_runtime_probe(images, count),
+        CHECK(!probe(images, count),
               "truncated libc accepted");
     }
     images[last] = original;
@@ -134,10 +142,10 @@ int main(int argc, char **argv)
     memcpy(damaged, original.bytes, original.size);
     memset(damaged + offset, 0, length);
     images[last].bytes = damaged;
-    CHECK(!dlfrz_runtime_probe(images, count),
+    CHECK(!probe(images, count),
           "undecodable libc accepted");
     images[last] = original;
-    CHECK(dlfrz_runtime_probe(images, count),
+    CHECK(probe(images, count),
           "a rejected probe changed later admission");
     return 0;
 }

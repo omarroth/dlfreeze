@@ -1496,6 +1496,7 @@ static void *(*g_target_malloc)(size_t);
 static void (*g_target_free)(void *);
 static uintptr_t g_musl_tp_self_delta;
 static uintptr_t g_musl_libc_addr;
+static struct dlfrz_musl_facts g_musl_facts;
 static const struct dlfrz_musl_layout *g_musl_layout;
 typedef void (*musl_init_libc_fn)(char **, char *);
 static musl_init_libc_fn g_target_musl_init_libc;
@@ -14289,6 +14290,102 @@ static int validate_musl_layout_from_target(const struct loaded_obj *libc_obj)
     return 1;
 }
 
+/* Every address the loader will write or call must still lie in memory of
+ * the right kind, so that a damaged artifact is refused, not executed. */
+static int musl_fact_address(const struct loaded_obj *obj, uint64_t offset,
+                             size_t size, uint32_t flags, uintptr_t *address)
+{
+    void *checked;
+
+    if (offset == 0 || offset > INT64_MAX ||
+        !loaded_obj_signed_offset_pointer(obj, (int64_t)offset, size, flags,
+                                          &checked))
+        return 0;
+    *address = (uintptr_t)checked;
+    return 1;
+}
+
+/* Adopt what the packer observed of this exact object, in place of
+ * validate_musl_layout_from_target(). */
+static int adopt_observed_musl_facts(const struct loaded_obj *libc_obj)
+{
+    const struct dlfrz_musl_facts *facts = &g_musl_facts;
+    const uint32_t words[] = {
+        facts->thread_dtv, facts->thread_prev, facts->thread_next,
+        facts->thread_robust, facts->thread_locale,
+    };
+    const uint32_t ints[] = {
+        facts->thread_tid, facts->thread_errno, facts->thread_detach,
+    };
+    uintptr_t init_libc;
+
+    if (!libc_obj || facts->version != DLFRZ_MUSL_FACTS_VERSION ||
+        facts->image_end != (uint64_t)(libc_obj->map_end - libc_obj->base) ||
+        !musl_defined_function_addr(libc_obj, "__libc_start_main"))
+        return 0;
+    if (facts->pthread_size > MUSL_THREAD_PROBE_LIMIT ||
+        facts->tp_self_delta !=
+            (musl_tls_above_tp() ? facts->pthread_size : 0))
+        return 0;
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+        if (words[i] < sizeof(uintptr_t) ||
+            words[i] % sizeof(uintptr_t) != 0 ||
+            words[i] + sizeof(uintptr_t) > facts->pthread_size)
+            return 0;
+    for (size_t i = 0; i < sizeof(ints) / sizeof(ints[0]); i++)
+        if (ints[i] < sizeof(uintptr_t) || ints[i] % sizeof(int) != 0 ||
+            ints[i] + sizeof(int) > facts->pthread_size)
+            return 0;
+    if (!musl_fact_address(libc_obj, facts->can_do_threads_addr, 1, PF_W,
+                           &g_musl_contract.libc_can_do_threads) ||
+        !musl_fact_address(libc_obj, facts->tls_head_addr,
+                           sizeof(uintptr_t), PF_W,
+                           &g_musl_contract.libc_tls_head) ||
+        !musl_fact_address(libc_obj, facts->tls_size_addr,
+                           sizeof(uintptr_t), PF_W,
+                           &g_musl_contract.libc_tls_size) ||
+        !musl_fact_address(libc_obj, facts->tls_align_addr,
+                           sizeof(uintptr_t), PF_W,
+                           &g_musl_contract.libc_tls_align) ||
+        !musl_fact_address(libc_obj, facts->tls_cnt_addr,
+                           sizeof(uintptr_t), PF_W,
+                           &g_musl_contract.libc_tls_cnt) ||
+        !musl_fact_address(libc_obj, facts->global_locale_addr,
+                           sizeof(uintptr_t), PF_W,
+                           &g_musl_contract.global_locale) ||
+        !musl_fact_address(libc_obj, facts->thread_list_lock_addr,
+                           sizeof(int), PF_W,
+                           &g_musl_contract.thread_list_lock) ||
+        !musl_fact_address(libc_obj, facts->init_libc_addr, 16, PF_X,
+                           &init_libc))
+        return 0;
+    /* The flag starts zero, so one byte sets it at any width. */
+    g_musl_contract.libc_flag_width = 1;
+    g_musl_contract.pthread_size = facts->pthread_size;
+    g_musl_libc_addr = g_musl_contract.libc_can_do_threads;
+    g_musl_tp_self_delta = facts->tp_self_delta;
+    g_musl_thread.dtv = facts->thread_dtv;
+    g_musl_thread.prev = facts->thread_prev;
+    g_musl_thread.next = facts->thread_next;
+    g_musl_thread.tid = facts->thread_tid;
+    g_musl_thread.errno_off = facts->thread_errno;
+    g_musl_thread.detach_state = facts->thread_detach;
+    g_musl_thread.robust_head = facts->thread_robust;
+    g_musl_thread.locale = facts->thread_locale;
+    g_musl_target_tid_known = 1;
+    g_musl_target_detach_known = 1;
+    g_musl_target_detach_value = facts->detach_initial;
+    g_target_musl_init_libc = (musl_init_libc_fn)init_libc;
+    return 1;
+}
+
+static int establish_musl_contract(const struct loaded_obj *libc_obj)
+{
+    return g_musl_facts.version != 0
+        ? adopt_observed_musl_facts(libc_obj)
+        : validate_musl_layout_from_target(libc_obj);
+}
+
 static void reset_musl_target_contract_candidate(void)
 {
     g_musl_libc_addr = 0;
@@ -14314,7 +14411,7 @@ static int initialize_musl_target_contract(struct loaded_obj *objs,
             (candidate->flags & (LDR_FLAG_MAIN_EXE | LDR_FLAG_DATA)))
             continue;
         reset_musl_target_contract_candidate();
-        if (!validate_musl_layout_from_target(candidate))
+        if (!establish_musl_contract(candidate))
             continue;
         if (matched) {
             reset_musl_target_contract_candidate();
@@ -14332,7 +14429,7 @@ static int initialize_musl_target_contract(struct loaded_obj *objs,
     /* Candidate probing is intentionally destructive to transient decoder
      * output.  Re-run the sole match to publish only its proven contract. */
     reset_musl_target_contract_candidate();
-    if (!validate_musl_layout_from_target(matched))
+    if (!establish_musl_contract(matched))
         return 0;
     g_target_musl_libc_obj = matched;
     return 1;
@@ -54129,6 +54226,11 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
     ldr_dbg("[loader] transferring to _start...\n");
     transfer_to_entry(entry, initial_sp, is_musl_runtime);
     /* NOTREACHED */
+}
+
+void loader_set_musl_facts(const struct dlfrz_musl_facts *facts)
+{
+    ldr_memcpy(&g_musl_facts, facts, sizeof(g_musl_facts));
 }
 
 int loader_run(const uint8_t *mem, uint64_t mem_foff, int srcfd,

@@ -3,6 +3,8 @@
  * production parser private while this gate covers malformed/miss states. */
 #include "../src/dep_resolver.c"
 
+#include <sys/time.h>
+
 static uint32_t append_string(uint8_t *image, size_t image_size,
                               size_t *cursor, const char *value)
 {
@@ -340,6 +342,14 @@ static int expect_snapshot_lookup(struct dep_list *deps, const char *name,
 
 int test_target_glibc_minor = 35;
 
+/* Catches unbounded work.  Elapsed time would also catch a busy machine. */
+static void limit_processor_seconds(time_t seconds)
+{
+    const struct itimerval limit = { .it_value = { .tv_sec = seconds } };
+
+    (void)setitimer(ITIMER_PROF, &limit, NULL);
+}
+
 static int repeated_string_cache_gate(uint32_t required_id)
 {
     const uint32_t entry_count = UINT32_C(16384);
@@ -388,7 +398,7 @@ static int repeated_string_cache_gate(uint32_t required_id)
      * one multi-megabyte key.  Validation must rank that storage
      * structurally, rather than rescanning successively shorter strings, and
      * later probes must reuse the immutable index. */
-    alarm(10);
+    limit_processor_seconds(10);
     if (gnu_cache_lookup_path(&deps, "libmissing.so", required_id, &path) !=
             GNU_CACHE_MISS || path || !deps.gnu_cache_index)
         goto out;
@@ -397,11 +407,11 @@ static int repeated_string_cache_gate(uint32_t required_id)
                               &path) != GNU_CACHE_MISS ||
         path || deps.gnu_cache_index != first_index)
         goto out;
-    alarm(0);
+    limit_processor_seconds(0);
     result = 0;
 
 out:
-    alarm(0);
+    limit_processor_seconds(0);
     free(path);
     gnu_cache_index_free(deps.gnu_cache_index);
     free(deps.gnu_cache_image);
