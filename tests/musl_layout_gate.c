@@ -182,6 +182,20 @@ static int selftest(void)
     static const char truncated_tail[] =
         "musl libc (x86_64)\0Version %s\0Dynamic Program Loade\0"
         "1.2.6\0";
+    /* A pooled 8-byte literal can directly precede the release string. */
+    static const char after_constant[] =
+        "/proc/se1.2.6\0"
+        "musl libc (aarch64)\0Version %s\0Dynamic Program Loader\0";
+    static const char after_misaligned_text[] =
+        "a/proc/se1.2.6\0"
+        "musl libc (aarch64)\0Version %s\0Dynamic Program Loader\0";
+    static const char standalone_wins[] =
+        "/proc/se1.2.6\0"
+        "musl libc (aarch64)\0Version %s\0Dynamic Program Loader\0"
+        "1.2.5\0";
+    static const char ambiguous_constants[] =
+        "/proc/se1.2.6\0\0\0/proc/se1.2.5\0"
+        "musl libc (aarch64)\0Version %s\0Dynamic Program Loader\0";
     const struct dlfrz_musl_layout *layout;
 
     layout = dlfrz_musl_layout_lookup(
@@ -221,6 +235,16 @@ static int selftest(void)
         dlfrz_musl_layout_lookup(EM_X86_64,
                                  (const uint8_t *)truncated_tail,
                                  sizeof(truncated_tail) - 1) ||
+        !profile_matches(EM_AARCH64, after_constant,
+                         sizeof(after_constant), 6, 200, 32) ||
+        !profile_matches(EM_AARCH64, standalone_wins,
+                         sizeof(standalone_wins), 5, 200, 32) ||
+        dlfrz_musl_layout_lookup(EM_AARCH64,
+                                 (const uint8_t *)after_misaligned_text,
+                                 sizeof(after_misaligned_text)) ||
+        dlfrz_musl_layout_lookup(EM_AARCH64,
+                                 (const uint8_t *)ambiguous_constants,
+                                 sizeof(ambiguous_constants)) ||
         dlfrz_musl_layout_lookup(EM_386,
                                  (const uint8_t *)x86_126,
                                  sizeof(x86_126)))

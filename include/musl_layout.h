@@ -89,6 +89,7 @@ dlfrz_musl_layout_lookup(uint16_t machine, const uint8_t *data, size_t size)
         char version[8];
         size_t length;
         int present;
+        int after_constant;
     } candidates[sizeof(dlfrz_musl_layouts) /
                  sizeof(dlfrz_musl_layouts[0])];
     static const char version_marker[] = "Version %s";
@@ -99,6 +100,7 @@ dlfrz_musl_layout_lookup(uint16_t machine, const uint8_t *data, size_t size)
     int have_arch_marker = 0;
     int have_version_marker = 0;
     int have_loader_marker = 0;
+    int standalone = 0;
     const struct dlfrz_musl_layout *matched = NULL;
 
     if (!data)
@@ -202,9 +204,19 @@ dlfrz_musl_layout_lookup(uint16_t machine, const uint8_t *data, size_t size)
              * not select whichever profile happens to appear first.  Test
              * release candidates only at possible C-string starts; repeated
              * copies of the same release remain one identity, matching the
-             * old presence predicate. */
-            if (position != 0 && data[position - 1] != '\0')
-                continue;
+             * old presence predicate.
+             *
+             * The linker can also place the string directly after a pooled
+             * 8-byte literal, such as part of an inlined pathname.  Note a
+             * release there separately; it counts only if none stands alone. */
+            int follows_constant = 0;
+
+            if (position != 0 && data[position - 1] != '\0') {
+                if (position % 8 != 0 ||
+                    memchr(data + position - 8, 0, 8) != NULL)
+                    continue;
+                follows_constant = 1;
+            }
             for (size_t i = 0; i < candidate_count; i++) {
                 struct dlfrz_musl_version_candidate *candidate =
                     &candidates[i];
@@ -216,7 +228,12 @@ dlfrz_musl_layout_lookup(uint16_t machine, const uint8_t *data, size_t size)
                     memcmp(data + position, candidate->version,
                            candidate->length) != 0)
                     continue;
-                candidate->present = 1;
+                if (follows_constant) {
+                    candidate->after_constant = 1;
+                } else {
+                    candidate->present = 1;
+                    standalone = 1;
+                }
             }
         }
         offset += chunk;
@@ -225,7 +242,8 @@ dlfrz_musl_layout_lookup(uint16_t machine, const uint8_t *data, size_t size)
     if (!have_arch_marker || !have_version_marker || !have_loader_marker)
         return NULL;
     for (size_t i = 0; i < candidate_count; i++) {
-        if (!candidates[i].present)
+        if (standalone ? !candidates[i].present
+                       : !candidates[i].after_constant)
             continue;
         if (matched)
             return NULL;

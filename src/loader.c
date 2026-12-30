@@ -12405,6 +12405,55 @@ static int decode_aarch64_musl_detach_offset(const uint8_t *code, size_t len,
         return 1;
     }
 
+    /* The retry loop in source order, again with an independent address for
+     * the load and the store (Alpine edge, musl 1.2.6-r8):
+     *   head: add; ldaxr; cmp #2; b.ne away; add; stlxr; cbnz head; return */
+    for (size_t b = 4; b + 28 < len; b += 4) {
+        uint32_t load_add = read_u32_le(code + b);
+        uint32_t load = read_u32_le(code + b + 4);
+        uint32_t compare = read_u32_le(code + b + 8);
+        uint32_t store_add = read_u32_le(code + b + 16);
+        uint32_t store = read_u32_le(code + b + 20);
+        unsigned int source = (load_add >> 5) & 31;
+        unsigned int load_base = load_add & 31;
+        unsigned int store_base = store_add & 31;
+        unsigned int loaded = load & 31;
+        unsigned int value = store & 31;
+        unsigned int status = (store >> 16) & 31;
+        unsigned int condition;
+        int64_t away, retry;
+        size_t offset = (load_add >> 10) & 0xfff;
+
+        if ((load_add & 0xffc00000u) != 0x91000000u ||
+            (store_add & ~UINT32_C(31)) != (load_add & ~UINT32_C(31)) ||
+            source == 31 || load_base == 31 || store_base == 31 ||
+            loaded == 31 || value == 31 || status == 31 ||
+            source == value || store_base == value ||
+            status == value || status == store_base ||
+            offset >= MUSL_THREAD_PROBE_LIMIT ||
+            (load & 0xfffffc00u) != 0x885ffc00u ||
+            ((load >> 5) & 31) != load_base ||
+            compare != (UINT32_C(0x7100081f) | (loaded << 5)) ||
+            !aarch64_cond_branch(b + 12, read_u32_le(code + b + 12),
+                                 &condition, &away) ||
+            condition != 1 || away <= (int64_t)b + 28 ||
+            (uint64_t)away >= len ||
+            (store & 0xffe0fc00u) != 0x8800fc00u ||
+            ((store >> 5) & 31) != store_base ||
+            !aarch64_cbnz_branch(b + 24, read_u32_le(code + b + 24), status,
+                                 &retry) ||
+            retry != (int64_t)b ||
+            !aarch64_musl_exit_returns(code, b + 28, len) ||
+            !aarch64_musl_arg0_at(code, b, source, 1) ||
+            !aarch64_musl_loop_value(code, b, b, b + 28, value) ||
+            !aarch64_musl_registers_preserved(
+                code, b, b + 28, (1u << source) | (1u << value)))
+            continue;
+        *off_out = offset;
+        *initial_out = 2;
+        return 1;
+    }
+
     /* The same retry loop with &thread->detach_state computed once before
      * entry, possibly from a caller-saved copy of the argument (Fedora 43).
      * Prove the address calculation in the linear prologue and that the

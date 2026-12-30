@@ -114,6 +114,54 @@ int main(void)
     CHECK(!decode_aarch64_musl_detach_offset(
               (const uint8_t *)code, sizeof(code), &offset, &initial),
           "accepted an exit which does not return");
+
+    /* Alpine edge 1.2.6-r8: the address is computed for each access. */
+    static const uint32_t twice[] = {
+        0x52800062, /* mov w2,#3 */
+        0x9100a001, /* add x1,x0,#0x28 */
+        0x885ffc21, /* ldaxr w1,[x1] */
+        0x7100083f, /* cmp w1,#2 */
+        0x540000e1, /* b.ne joining path */
+        0x9100a003, /* add x3,x0,#0x28 */
+        0x8801fc62, /* stlxr w1,w2,[x3] */
+        0x35ffff41, /* cbnz w1, first add */
+        0x52800000, /* mov w0,#0 */
+        0xd65f03c0, /* ret */
+        0xd503201f, /* nop */
+        0xd65f03c0, /* joining path (reduced) */
+    };
+    uint32_t loop[sizeof(twice) / sizeof(twice[0])];
+
+    memcpy(loop, twice, sizeof(loop));
+    CHECK(decode_aarch64_musl_detach_offset(
+              (const uint8_t *)loop, sizeof(loop), &offset, &initial) &&
+              offset == 0x28 && initial == 2,
+          "rejected the detach loop with two address calculations");
+    /* Each instruction up to RET carries part of the proof. */
+    static const uint32_t broken[] = {
+        0x52800082, /* another value: #4 */
+        0x9100b001, /* the two addresses differ */
+        0x885ffc61, /* load through another register */
+        0x7100043f, /* compare with 1 */
+        0x540000e0, /* b.eq */
+        0x9100a023, /* address from a clobbered register */
+        0x8801fc22, /* store through the loaded value */
+        0x35ffff61, /* retry which skips the address */
+        0x94000001, /* a call instead of the return path */
+        0x17fffff8, /* back into the loop */
+    };
+    for (size_t i = 0; i < sizeof(broken) / sizeof(broken[0]); i++) {
+        memcpy(loop, twice, sizeof(loop));
+        loop[i] = broken[i];
+        CHECK(!decode_aarch64_musl_detach_offset(
+                  (const uint8_t *)loop, sizeof(loop), &offset, &initial),
+              "accepted a mutated two-address detach loop");
+    }
+    for (size_t count = 0; count < 12; count++)
+        CHECK(!decode_aarch64_musl_detach_offset(
+                  (const uint8_t *)twice, count * sizeof(twice[0]),
+                  &offset, &initial),
+              "accepted a truncated two-address detach loop");
     return 0;
 }
 #endif
