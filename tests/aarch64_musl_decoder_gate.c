@@ -65,9 +65,7 @@ static const struct dlfrz_musl_layout *modern_aarch64_layout(void)
     for (size_t i = 0;
          i < sizeof(dlfrz_musl_layouts) / sizeof(dlfrz_musl_layouts[0]);
          i++)
-        if (dlfrz_musl_layouts[i].machine == EM_AARCH64 &&
-            dlfrz_musl_layouts[i].minor == 2 &&
-            dlfrz_musl_layouts[i].patch == 6)
+        if (dlfrz_musl_layouts[i].machine == EM_AARCH64)
             return &dlfrz_musl_layouts[i];
     return NULL;
 }

@@ -7133,6 +7133,39 @@ C
 # A libc which matches a known release and layout can still fail the loader's
 # code validators.  That must select extraction while packing: the artifact
 # has no way to recover once it was built for direct loading.
+test_derived_glibc_layout_gate() {
+    echo "--- derived glibc layouts equal the recorded ones ---"
+    local helper="$BUILD/derived_layout_gate" bin="$BUILD/derived_layout_bin"
+    local label="derived glibc layout" interp libc rc=0
+
+    if ! gcc -Wall -Wextra -Werror -O1 -D_GNU_SOURCE -Iinclude \
+            -fno-stack-protector -ffunction-sections -fdata-sections \
+            -Wl,--gc-sections -o "$helper" tests/derived_layout_gate.c \
+            src/lazy_trampoline.S; then
+        fail "$label" "gate compile failed"
+        return
+    fi
+    if ! printf 'int main(void) { return 0; }\n' | gcc -x c -o "$bin" -; then
+        fail "$label" "fixture compile failed"
+        rm -f "$helper"
+        return
+    fi
+    interp=$(LC_ALL=C readelf -lW "$bin" 2>/dev/null |
+        sed -n 's/.*interpreter: \(.*\)]/\1/p')
+    libc=$(ldd "$bin" 2>/dev/null | awk '$1 == "libc.so.6" { print $3 }')
+    if [ ! -r "$interp" ] || [ ! -r "$libc" ]; then
+        skip "$label" "fixture requires glibc"
+    else
+        run_with_timeout_seconds 60 "$helper" "$interp" "$libc" || rc=$?
+        case "$rc" in
+            0) pass "$label" ;;
+            77) skip "$label" "this glibc has no recorded 2.34+ layout" ;;
+            *) fail "$label" "exit=$rc" ;;
+        esac
+    fi
+    rm -f "$helper" "$bin"
+}
+
 test_runtime_probe_gate() {
     echo "--- pack-time runtime validation ---"
     local helper="$BUILD/runtime_probe_gate" src="$BUILD/runtime_probe.c"
@@ -8108,7 +8141,7 @@ int main(int argc, char **argv)
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_write, 0, 3),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
                  offsetof(struct seccomp_data, args[2])),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 576, 0, 1),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 768, 0, 1),
         BPF_STMT(BPF_RET | BPF_K,
                  SECCOMP_RET_ERRNO | (EIO & SECCOMP_RET_DATA)),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
@@ -33732,6 +33765,31 @@ C
 # ===================================================================
 # Test 23: private musl layouts are admitted only by exact identity
 # ===================================================================
+# Freeze a program whose dynamic linker is an altered copy of the host's which
+# dlfreeze has no record of, and expect it to load directly all the same.
+expect_unlisted_runtime_direct() { # LABEL OUTPUT EXPECTED BINARY
+    local label="$1" out="$2" expected="$3" bin="$4"
+    local log="$2.log" size meta_off="" actual="" rc=0
+
+    if ! run_freeze "$DLFREEZE" -d -o "$out" "$bin" >"$log" 2>&1; then
+        fail "$label" "dlfreeze failed: $(tail -1 "$log")"
+        rm -f "$out" "$log"
+        return
+    fi
+    size=$(stat -c %s "$out")
+    meta_off=$(od -An -tu8 -j $((size - 24)) -N8 "$out" | tr -d '[:space:]')
+    capture_output actual env DLFREEZE_NO_FORK=1 "$out" || rc=$?
+    actual=$(printf '%s\n' "$actual" | strip_dlfreeze_warnings)
+    if [ "$meta_off" != 0 ] && [ "$rc" -eq 0 ] && [ "$actual" = "$expected" ]
+    then
+        pass "$label"
+    else
+        fail "$label" \
+            "metadata=$meta_off exit=$rc output=$actual $(tail -1 "$log")"
+    fi
+    rm -f "$out" "$log"
+}
+
 test_musl_layout_gate() {
     echo "--- musl private runtime layout gate ---"
     local helper="$BUILD/musl_layout_gate"
@@ -33873,6 +33931,19 @@ C
         fi
     fi
     rm -f "$bad_bin" "$bad_interp" "$bad_out" "$bad_log"
+
+    # A release which nobody has seen is judged by its code alone.
+    if cp "$interp" "$bad_interp" &&
+       "$helper" --elf-release "$bad_interp" &&
+       musl-gcc -Wl,--dynamic-linker="$bad_interp_abs" \
+            -Wl,-rpath="$libc_dir" -o "$bad_bin" "$src"; then
+        expect_unlisted_runtime_direct "unseen musl release direct load" \
+            "$bad_out" musl-layout-target-ran "$bad_bin"
+    else
+        skip "unseen musl release direct load" \
+            "the host musl has no plain release string"
+    fi
+    rm -f "$bad_bin" "$bad_interp"
 
     freeze_require_direct "stale direct musl layout refusal" "$log" \
         "$out" "$bin" || freeze_rc=$?
@@ -34067,7 +34138,7 @@ C
         return
     fi
 
-    if ! cp "$interp" "$bad_interp" || ! "$helper" --elf "$bad_interp"; then
+    if ! cp "$interp" "$bad_interp" || ! "$helper" --elf-unprovable "$bad_interp"; then
         fail "unknown glibc rtld layout extraction gate" \
             "could not construct an unknown-layout interpreter"
         rm -f "$helper" "$src" "$bin" "$bad_interp"
@@ -34107,6 +34178,21 @@ C
         fi
     fi
     rm -f "$bad_bin" "$bad_interp" "$bad_out" "$bad_log"
+
+    # The same unlisted size with all evidence intact: since the 2.34 merge of
+    # libpthread every offset can be found in the target itself.
+    if glibc_has_separate_libdl; then
+        skip "unlisted glibc layout direct load" \
+            "layouts before glibc 2.34 are not derived"
+    elif cp "$interp" "$bad_interp" && "$helper" --elf "$bad_interp" &&
+         gcc -Wl,--dynamic-linker="$bad_interp_abs" -o "$bad_bin" "$src"; then
+        expect_unlisted_runtime_direct "unlisted glibc layout direct load" \
+            "$bad_out" layout-target-ran "$bad_bin"
+    else
+        fail "unlisted glibc layout direct load" \
+            "could not construct an unlisted-layout interpreter"
+    fi
+    rm -f "$bad_bin" "$bad_interp"
 
     # Matching an rtld size tuple is insufficient if libc comes from a
     # different release.  Mutate only the copied interpreter's stable release
@@ -34606,6 +34692,7 @@ test_vfs_directory_snapshot
 test_vfs_dir_handle_registry
 test_direct_handoff_once
 test_direct_fortify_readonly_area
+test_derived_glibc_layout_gate
 test_runtime_probe_gate
 test_symbol_name_demand_gate
 test_musl_startup_gate

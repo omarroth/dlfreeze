@@ -165,6 +165,7 @@ static int probe_admits_runtime(const struct dlfrz_runtime_image *images,
     g_glibc_dlfcn_hook_offset = -1;
     g_glibc_find_object_offset = -1;
     g_glibc_readonly_area_offset = -1;
+    g_glibc_layout_derived = 0;
     g_glibc_off = detect_glibc_offsets_from_interp(
         payload, 0, entries, metas, (uint32_t)count);
     musl_layout = detect_musl_layout_from_interp(

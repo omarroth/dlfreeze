@@ -3200,6 +3200,11 @@ static int g_glibc_legacy_rtld_active_offset = -1;
 static int g_glibc_dlfcn_hook_offset = -1;
 static int g_glibc_find_object_offset = -1;
 static int g_glibc_readonly_area_offset = -1;
+/* Set for a glibc without a table entry, whose offsets are searched for. */
+static int g_glibc_layout_derived;
+/* ld.so itself fills the callback word after _dl_find_object's. */
+static int g_glibc_derived_extra_callback;
+static size_t g_glibc_rtld_global_size;
 static uintptr_t g_glibc_rtld_active_sentinel;
 static size_t g_tls_static_size;
 static size_t g_tls_static_align;
@@ -4785,6 +4790,7 @@ static int x86_cet_reachable_instruction(
     for (size_t entry = search_begin; entry < search_end; entry++) {
         uint64_t jump_target_vaddr;
         size_t jump_target;
+        size_t jump = entry + 4;
 
         if (segment_size - entry < 4 ||
             segment[entry] != UINT8_C(0xf3) ||
@@ -4797,12 +4803,16 @@ static int x86_cet_reachable_instruction(
             return 1;
         /* Hidden dl_cet_check is reached through a public/local landing-pad
          * wrapper in some builds.  Root that exact direct tail branch in
-         * ENDBR64 and then follow the static function's fallthrough path. */
-        if (segment_size - entry < 9 ||
-            segment[entry + 4] != UINT8_C(0xe9) ||
-            segment_vaddr > UINT64_MAX - entry - 9 ||
+         * ENDBR64, after any NOPs reserved for live patching, and then
+         * follow the static function's fallthrough path. */
+        while (jump < segment_size && jump - entry < 4 + 16 &&
+               segment[jump] == UINT8_C(0x90))
+            jump++;
+        if (segment_size - jump < 5 ||
+            segment[jump] != UINT8_C(0xe9) ||
+            segment_vaddr > UINT64_MAX - jump - 5 ||
             !x86_cet_rip_target(
-                segment_vaddr + entry + 9, segment + entry + 5,
+                segment_vaddr + jump + 5, segment + jump + 1,
                 &jump_target_vaddr) ||
             jump_target_vaddr < segment_vaddr ||
             jump_target_vaddr - segment_vaddr > SIZE_MAX)
@@ -5300,6 +5310,28 @@ static void install_glibc_rtld_lock_callbacks(
             (void *)glro_dl_unlock_recursive;
 }
 
+/* A derived layout learns these offsets only from the mapped libc, so it is
+ * published again once they are known. */
+static void publish_glibc_stack_fields(const struct glibc_ver_offsets *o)
+{
+    /* _rtld_global: fields consumed by target pthread_create. */
+    /* Through 2.42 this word holds PT_GNU_STACK segment flags, where PF_X is
+     * 1; 2.43 replaced it with mprotect bits.  Either way it must describe a
+     * readable, writable, non-executable stack: pthread_create and
+     * posix_spawn map their stacks from it. */
+    if (o->gl_stack_flags >= 0)
+        *(int    *)(g_fake_rtld_global + o->gl_stack_flags) =
+            g_glibc_minor >= 43 ? PROT_READ | PROT_WRITE : PF_R | PF_W;
+
+    /* Empty circular lists for stack tracking (glibc ≥ 2.34) */
+    if (o->gl_stack_used >= 0)
+        init_empty_list(g_fake_rtld_global, o->gl_stack_used);
+    if (o->gl_stack_user >= 0)
+        init_empty_list(g_fake_rtld_global, o->gl_stack_user);
+    if (o->gl_stack_cache >= 0)
+        init_empty_list(g_fake_rtld_global, o->gl_stack_cache);
+}
+
 /*
  * Set version-dependent fields in fake _rtld_global / _rtld_global_ro.
  * Called only after mapped target libc has proved every private consumer.
@@ -5430,23 +5462,7 @@ static void fixup_rtld_for_glibc(const struct glibc_ver_offsets *o)
                    (size_t)g_glibc_readonly_area_offset) =
             (void *)glro_dl_readonly_area;
 
-    /* _rtld_global: fields consumed by target pthread_create. */
-    /* Through 2.42 this word holds PT_GNU_STACK segment flags, where PF_X is
-     * 1; 2.43 replaced it with mprotect bits.  Either way it must describe a
-     * readable, writable, non-executable stack: pthread_create and
-     * posix_spawn map their stacks from it. */
-    if (o->gl_stack_flags >= 0)
-        *(int    *)(g_fake_rtld_global + o->gl_stack_flags) =
-            g_glibc_minor >= 43 ? PROT_READ | PROT_WRITE : PF_R | PF_W;
-
-    /* Empty circular lists for stack tracking (glibc ≥ 2.34) */
-    if (o->gl_stack_used >= 0)
-        init_empty_list(g_fake_rtld_global, o->gl_stack_used);
-    if (o->gl_stack_user >= 0)
-        init_empty_list(g_fake_rtld_global, o->gl_stack_user);
-    if (o->gl_stack_cache >= 0)
-        init_empty_list(g_fake_rtld_global, o->gl_stack_cache);
-
+    publish_glibc_stack_fields(o);
     install_glibc_rtld_lock_callbacks(o);
     if (o->gl_make_stack_executable >= 0)
         *(void **)(g_fake_rtld_global + o->gl_make_stack_executable) = (void *)glro_dl_make_stack_executable;
@@ -5710,6 +5726,138 @@ static int glibc_split_tls_geometry_valid(
 #endif
 }
 
+/* Whether every private word which direct mode writes lies inside the
+ * objects whose sizes the target publishes.  Neither a table nor a search
+ * authorizes a write outside them. */
+static int glibc_private_fields_fit(const struct glibc_ver_offsets *offsets,
+                                    size_t glro_size, size_t gl_size)
+{
+    return glibc_private_field_fits(
+               GLRO_DL_PAGESIZE_OFF, sizeof(size_t), glro_size) &&
+           glibc_private_field_fits(
+               GLRO_DL_MINSIGSTKSZ_OFF, sizeof(size_t), glro_size) &&
+           glibc_private_field_fits(
+               GLRO_DL_CLKTCK_OFF, sizeof(int), glro_size) &&
+           glibc_private_field_fits(
+               GLRO_DL_AUXV_OFF, sizeof(void *), glro_size) &&
+#if defined(__x86_64__)
+           glibc_private_field_fits(
+               GLRO_DL_FPU_CONTROL_OFF, sizeof(uint16_t), glro_size) &&
+#endif
+           glibc_private_field_fits(0, sizeof(void *), gl_size) &&
+           glibc_private_field_fits(
+               offsets->gl_stack_flags, sizeof(int), gl_size) &&
+           (g_glibc_split_pthread
+            ? glibc_private_field_fits(
+                  offsets->gl_tls_static_size, sizeof(size_t), gl_size) &&
+              glibc_private_field_fits(
+                  offsets->gl_tls_static_align, sizeof(size_t), gl_size) &&
+              glibc_private_field_fits(
+                  offsets->gl_rtld_lock_recursive, sizeof(void *),
+                  gl_size) &&
+              glibc_private_field_fits(
+                  offsets->gl_rtld_unlock_recursive, sizeof(void *),
+                  gl_size) &&
+              glibc_private_field_fits(
+                  offsets->gl_make_stack_executable, sizeof(void *),
+                  gl_size) &&
+              glibc_private_field_fits(
+                  offsets->glro_sysinfo_map, sizeof(void *), glro_size) &&
+              glibc_private_field_fits(
+                  offsets->glro_lookup_symbol, sizeof(void *), glro_size)
+            : glibc_private_field_fits(
+                  offsets->glro_tls_static_size, 2 * sizeof(size_t),
+                  glro_size) &&
+              glibc_private_field_fits(
+                  offsets->gl_stack_used, 2 * sizeof(void *), gl_size) &&
+              glibc_private_field_fits(
+                  offsets->gl_stack_user, 2 * sizeof(void *), gl_size) &&
+              glibc_private_field_fits(
+                  offsets->gl_stack_cache, 2 * sizeof(void *), gl_size));
+}
+
+/* A glibc whose sizes and release have no table entry.  Its offsets are
+ * found in the target itself, in three steps which follow the order in which
+ * its objects become available: the callback block from ld.so's relocations
+ * here, the dlfcn hook from libc's file, and the TLS and stack fields from
+ * the mapped libc.  Every witness required of a listed layout then applies
+ * unchanged.  All of this relies on the 2.34 merge of libpthread. */
+static struct glibc_ver_offsets g_glibc_derived_offsets;
+
+static const struct glibc_ver_offsets *derive_glibc_callback_offsets(
+    const uint8_t *elf, size_t elf_size,
+    const struct dlfrz_glibc_rtld_identity *identity)
+{
+    struct glibc_ver_offsets *o = &g_glibc_derived_offsets;
+    struct dlfrz_glibc_callbacks callbacks;
+    size_t extra;
+
+    if (!dlfrz_glibc_find_callbacks(elf, elf_size, identity, &callbacks))
+        return NULL;
+    o->glro_debug_printf = callbacks.block;
+    o->glro_mcount = callbacks.block + 1 * (int)sizeof(void *);
+    o->glro_lookup_symbol = callbacks.block + 2 * (int)sizeof(void *);
+    o->glro_open = callbacks.block + 3 * (int)sizeof(void *);
+    o->glro_close = callbacks.block + 4 * (int)sizeof(void *);
+    o->glro_catch_error = callbacks.block + 5 * (int)sizeof(void *);
+    o->glro_error_free = callbacks.block + 6 * (int)sizeof(void *);
+    o->glro_find_object = -1;
+    o->glro_tls_static_size = -1;
+    o->glro_tls_static_align = -1;
+    o->gl_tls_static_size = -1;
+    o->gl_tls_static_align = -1;
+    o->gl_stack_flags = -1;
+    o->gl_stack_used = -1;
+    o->gl_stack_user = -1;
+    o->gl_stack_cache = -1;
+    o->gl_rtld_lock_recursive = -1;
+    o->gl_rtld_unlock_recursive = -1;
+    o->gl_make_stack_executable = -1;
+    o->glro_sysinfo_map = -1;
+    extra = (size_t)callbacks.block / sizeof(void *) + 10;
+    g_glibc_derived_extra_callback =
+        extra < DLFRZ_GLIBC_CALLBACK_WORDS_MAX && callbacks.function[extra];
+    return o;
+}
+
+/* libc's public dlfcn functions all dispatch through GLRO(dl_dlfcn_hook).
+ * Exactly one word after the callback block may satisfy that contract, and
+ * its distance shows which optional words glibc placed before it. */
+static int derive_glibc_hook_offsets(const uint8_t *libc, size_t libc_size)
+{
+    struct glibc_ver_offsets *o = &g_glibc_derived_offsets;
+    int word = (int)sizeof(void *);
+    int first = o->glro_debug_printf + 9 * word;
+    int hook = -1;
+
+    for (int offset = first; offset <= first + 4 * word; offset += word) {
+        if (!glibc_private_field_fits(offset, sizeof(void *),
+                                      g_glibc_rtld_global_ro_size) ||
+            !dlfrz_glibc_dlfcn_hook_consumer_valid(
+                libc, libc_size, offset, NULL))
+            continue;
+        if (hook >= 0)
+            return 0;
+        hook = offset;
+    }
+    if (hook < 0 || hook > first + 2 * word)
+        return 0;
+    if (hook > first)
+        o->glro_find_object = first;
+    /* 2.35 has a callback here which only ld.so uses.  From 2.42 the word is
+     * _dl_readonly_area, which ld.so leaves to be filled at startup. */
+    if (hook == first + 2 * word && !g_glibc_derived_extra_callback) {
+        if (g_glibc_minor < 42)
+            return 0;
+        g_glibc_readonly_area_offset = first + word;
+    } else if (g_glibc_minor >= 42) {
+        return 0;
+    }
+    g_glibc_find_object_offset = o->glro_find_object;
+    g_glibc_dlfcn_hook_offset = hook;
+    return 1;
+}
+
 /*
  * Detect glibc offsets from the embedded ld-linux.so's .dynsym.
  * Returns a pointer to the matching offset profile, or NULL on failure.
@@ -5762,8 +5910,11 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
         return NULL;
     }
     if (development_release) {
-        ldr_dbg("[loader] refusing glibc development snapshot\n");
-        return NULL;
+        release_minor = dlfrz_glibc_elf_snapshot_minor(elf, elf_size);
+        if (release_minor < 0) {
+            ldr_dbg("[loader] refusing glibc development snapshot\n");
+            return NULL;
+        }
     }
 
     /* Use the shared, bounded dynamic view for all interpreter metadata.
@@ -5783,6 +5934,7 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
     enum dlfrz_glibc_layout_id layout =
         dlfrz_glibc_layout_lookup(identity.machine, glro_size, gl_size);
     int abi_minor;
+    int derived;
 
     {
         /* A highest GLIBC_2.* symbol version is only an ABI floor.  It must
@@ -5794,7 +5946,21 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
             ldr_dbg("[loader] missing stable glibc release identity\n");
             return NULL;
         }
-        abi_minor = dlfrz_glibc_layout_abi_minor(layout, release_minor);
+        /* A snapshot can keep a stable release's sizes after moving private
+         * fields, so its layout is never taken from the table. */
+        derived = development_release ||
+#ifdef DLFRZ_TEST_DERIVE_LAYOUTS
+            (DLFRZ_TEST_DERIVE_LAYOUTS && release_minor >= 34) ||
+#endif
+            !dlfrz_glibc_layout_release_is_supported(layout, release_minor);
+        if (derived) {
+            layout = DLFRZ_GLIBC_LAYOUT_UNKNOWN;
+            /* Vendors backport at most the next release's interfaces. */
+            abi_minor = glibc_minor == release_minor + 1
+                ? glibc_minor : release_minor;
+        } else {
+            abi_minor = dlfrz_glibc_layout_abi_minor(layout, release_minor);
+        }
         if (glibc_minor > abi_minor) {
             ldr_dbg("[loader] inconsistent glibc release identity\n");
             return NULL;
@@ -5802,16 +5968,20 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
         glibc_minor = release_minor;
     }
 
-    if (!dlfrz_glibc_layout_release_is_supported(layout, glibc_minor)) {
-        ldr_dbg("[loader] ambiguous glibc private rtld layout identity\n");
+    g_glibc_layout_derived = derived;
+    g_glibc_rtld_global_ro_size = glro_size;
+    g_glibc_rtld_global_size = gl_size;
+    if (derived && glibc_minor < 34) {
+        ldr_dbg("[loader] unknown glibc private rtld layout\n");
         return NULL;
     }
-    if (!dlfrz_glibc_direct_thread_layout_is_supported(layout)) {
+    if (!derived && !dlfrz_glibc_direct_thread_layout_is_supported(layout)) {
         ldr_dbg("[loader] glibc private thread layout is not admitted\n");
         return NULL;
     }
-    const struct glibc_ver_offsets *offsets =
-        glibc_offsets_for_layout(layout, glibc_minor);
+    const struct glibc_ver_offsets *offsets = derived
+        ? derive_glibc_callback_offsets(elf, elf_size, &identity)
+        : glibc_offsets_for_layout(layout, glibc_minor);
 
     g_glibc_split_pthread = dlfrz_glibc_split_pthread_layout(layout);
     g_glibc_2_31 = dlfrz_glibc_2_31_layout(layout);
@@ -5821,54 +5991,7 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
         ldr_dbg_hex("[loader]   _rtld_global size=0x", gl_size);
         return NULL;
     }
-    /* Public symbol sizes bound every non-callback field which direct mode
-     * may synthesize.  Profiles nominate offsets, but never authorize a
-     * write outside the target-published object identity. */
-    if (!glibc_private_field_fits(
-            GLRO_DL_PAGESIZE_OFF, sizeof(size_t), glro_size) ||
-        !glibc_private_field_fits(
-            GLRO_DL_MINSIGSTKSZ_OFF, sizeof(size_t), glro_size) ||
-        !glibc_private_field_fits(
-            GLRO_DL_CLKTCK_OFF, sizeof(int), glro_size) ||
-        !glibc_private_field_fits(
-            GLRO_DL_AUXV_OFF, sizeof(void *), glro_size) ||
-#if defined(__x86_64__)
-        !glibc_private_field_fits(
-            GLRO_DL_FPU_CONTROL_OFF, sizeof(uint16_t), glro_size) ||
-#endif
-        !glibc_private_field_fits(0, sizeof(void *), gl_size) ||
-        !glibc_private_field_fits(
-            offsets->gl_stack_flags, sizeof(int), gl_size) ||
-        (g_glibc_split_pthread
-         ? !glibc_private_field_fits(
-               offsets->gl_tls_static_size, sizeof(size_t), gl_size) ||
-           !glibc_private_field_fits(
-               offsets->gl_tls_static_align, sizeof(size_t), gl_size) ||
-           !glibc_private_field_fits(
-               offsets->gl_rtld_lock_recursive, sizeof(void *),
-               gl_size) ||
-           !glibc_private_field_fits(
-               offsets->gl_rtld_unlock_recursive, sizeof(void *),
-               gl_size) ||
-           !glibc_private_field_fits(
-               offsets->gl_make_stack_executable, sizeof(void *), gl_size)
-         : !glibc_private_field_fits(
-               offsets->glro_tls_static_size,
-               2 * sizeof(size_t), glro_size) ||
-           !glibc_private_field_fits(
-               offsets->gl_stack_used, 2 * sizeof(void *), gl_size) ||
-           !glibc_private_field_fits(
-               offsets->gl_stack_user, 2 * sizeof(void *), gl_size) ||
-           !glibc_private_field_fits(
-               offsets->gl_stack_cache, 2 * sizeof(void *), gl_size))) {
-        ldr_dbg("[loader] glibc private rtld field exceeds identity\n");
-        return NULL;
-    }
-    if (g_glibc_split_pthread &&
-        (!glibc_private_field_fits(
-             offsets->glro_sysinfo_map, sizeof(void *), glro_size) ||
-         !glibc_private_field_fits(
-             offsets->glro_lookup_symbol, sizeof(void *), glro_size))) {
+    if (!derived && !glibc_private_fields_fit(offsets, glro_size, gl_size)) {
         ldr_dbg("[loader] glibc private rtld field exceeds identity\n");
         return NULL;
     }
@@ -5877,14 +6000,14 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
         ldr_dbg("[loader] target rtld TLS geometry accessor disagrees\n");
         return NULL;
     }
-    if (!dlfrz_glibc_glro_reloc_profile_matches(
+    if (!derived && !dlfrz_glibc_glro_reloc_profile_matches(
             layout, offsets->glro_debug_printf, offsets->glro_mcount,
             offsets->glro_open, offsets->glro_close,
             offsets->glro_catch_error, offsets->glro_error_free)) {
         ldr_dbg("[loader] glibc relocation profile disagrees with offsets\n");
         return NULL;
     }
-    if (!dlfrz_glibc_glro_relocations_valid(
+    if (!derived && !dlfrz_glibc_glro_relocations_valid(
             elf, elf_size, layout, glro_vaddr, glro_size)) {
         ldr_dbg("[loader] missing glibc _rtld_global_ro relocation evidence\n");
         return NULL;
@@ -5918,7 +6041,7 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
         }
         g_glibc_legacy_rtld_active_offset = offset;
     }
-    {
+    if (!derived) {
         int hook_offset = dlfrz_glibc_dlfcn_hook_offset(
             layout, glibc_minor);
         int find_object_offset = dlfrz_glibc_find_object_offset(
@@ -5958,13 +6081,14 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
     if (glibc_minor >= 0)
         g_glibc_minor = glibc_minor;
     g_glibc_abi_minor = abi_minor;
-    g_glibc_rtld_global_ro_size = glro_size;
 #if defined(__x86_64__)
     g_glibc_x86_cpu_contract_ready = 1;
     g_x86_cet_contract_ready = 1;
 #endif
-    if (layout == DLFRZ_GLIBC_X86_2_37_OR_2_40_LEGACY &&
-        glibc_minor >= 40)
+    if (derived)
+        ldr_dbg("[loader] deriving an unlisted glibc private rtld layout\n");
+    else if (layout == DLFRZ_GLIBC_X86_2_37_OR_2_40_LEGACY &&
+             glibc_minor >= 40)
         ldr_dbg("[loader] detected x86-64 glibc 2.40+ legacy-sized rtld layout\n");
     else
         ldr_dbg("[loader] matched validated glibc private rtld layout\n");
@@ -6063,10 +6187,15 @@ static int embedded_glibc_libc_release_matches(
             continue;
         if (!dlfrz_glibc_elf_release_profile(
                 elf, (size_t)entry->data_size,
-                &libc_minor, &development_release) ||
-            found || development_release)
+                &libc_minor, &development_release) || found)
             return 0;
+        if (development_release)
+            libc_minor = g_glibc_layout_derived
+                ? dlfrz_glibc_elf_snapshot_minor(
+                      elf, (size_t)entry->data_size) : -1;
         if (libc_minor != interpreter_minor ||
+            (g_glibc_layout_derived &&
+             !derive_glibc_hook_offsets(elf, (size_t)entry->data_size)) ||
             (g_glibc_dlfcn_hook_offset >= 0 &&
              !dlfrz_glibc_dlfcn_hook_consumer_valid(
                  elf, (size_t)entry->data_size,
@@ -14813,8 +14942,7 @@ static int allocate_runtime_tls_block(const struct loaded_obj *obj,
 static int glibc_dtv_uses_to_free(void)
 {
     /* Direct mode admits only the modern two-pointer DTV generation. */
-    return g_glibc_split_pthread ||
-           (g_glibc_minor >= 34 && g_glibc_minor <= 44);
+    return g_glibc_split_pthread || g_glibc_minor >= 34;
 }
 
 static uintptr_t glibc_static_tls_marker(void)
@@ -14828,12 +14956,11 @@ static uintptr_t glibc_dynamic_tls_marker(void *allocation)
 }
 
 /* thread_db proves that each admitted target uses a two-pointer DTV entry and
- * that the value member starts at word zero.  Within the separately bounded
- * glibc 2.34--2.44 contract, the other word is the unaligned allocation
- * pointer (`to_free`).  That meaning is release policy, not a public ABI;
- * future releases are refused until it is revalidated.  PT_TLS first-byte
- * residue remains a static-placement concern; dynamic blocks themselves are
- * zero-mod-p_align. */
+ * that the value member starts at word zero.  Since glibc 2.25 the other word
+ * is the unaligned allocation pointer (`to_free`).  That meaning is release
+ * policy, not a public ABI; it is assumed to hold for later releases which
+ * keep a two-pointer entry.  PT_TLS first-byte residue remains a
+ * static-placement concern; dynamic blocks themselves are zero-mod-p_align. */
 static int allocate_glibc_runtime_tls_block(
     const struct loaded_obj *obj, void **allocation_out,
     uintptr_t *tls_base_out)
@@ -31191,6 +31318,43 @@ static int glibc_split_private_rtld_contract(
     return 1;
 }
 
+/* thread_db publishes where the used and user stack lists are.  The cache
+ * list follows them, and the stack flags precede them, at distances which
+ * every 2.34+ build shares; the caller still proves both.  The static TLS
+ * pair is the only one which libc's early initialization reads. */
+static int derive_glibc_stack_and_tls_offsets(
+    const struct loaded_obj *libc_obj,
+    const struct glibc_thread_contract *thread_contract)
+{
+    struct glibc_ver_offsets *o = &g_glibc_derived_offsets;
+    size_t used = thread_contract->rtld_stack_used_off;
+    int tls = -1;
+
+    if (used < 9 * sizeof(void *) || used > g_glibc_rtld_global_size ||
+        thread_contract->rtld_stack_user_off != used + 2 * sizeof(void *))
+        return 0;
+    for (int offset = 0; offset < o->glro_debug_printf;
+         offset += (int)sizeof(size_t)) {
+        if (!glibc_target_rtld_word_pair_access(
+                libc_obj, "__libc_early_init", 64, 512,
+                "_rtld_global_ro", (size_t)offset))
+            continue;
+        if (tls >= 0)
+            return 0;
+        tls = offset;
+    }
+    if (tls < 0)
+        return 0;
+    o->glro_tls_static_size = tls;
+    o->glro_tls_static_align = tls + (int)sizeof(size_t);
+    o->gl_stack_used = (int)used;
+    o->gl_stack_user = (int)(used + 2 * sizeof(void *));
+    o->gl_stack_cache = (int)(used + 4 * sizeof(void *));
+    o->gl_stack_flags = (int)(used - 9 * sizeof(void *));
+    return glibc_private_fields_fit(o, g_glibc_rtld_global_ro_size,
+                                    g_glibc_rtld_global_size);
+}
+
 /* Admit every non-callback word which the direct runtime writes into the
  * synthetic glibc rtld objects.  Size/release profiles merely nominate
  * offsets; target libc must independently publish or execute a consumer for
@@ -32226,6 +32390,13 @@ static int initialize_glibc_thread_contract(struct loaded_obj *objs, int nobj)
             ldr_dbg("[loader] target libc selection failed thread contract\n");
         return -1;
     }
+    if (g_glibc_layout_derived &&
+        !derive_glibc_stack_and_tls_offsets(libc_obj, &selected)) {
+        if (g_debug)
+            ldr_dbg("[loader] target libc TLS or stack fields were not "
+                    "found\n");
+        return -1;
+    }
     if (g_glibc_split_pthread
             ? !glibc_split_private_rtld_contract(libc_obj, objs, nobj)
             : !glibc_private_rtld_contract(libc_obj, &selected)) {
@@ -32294,6 +32465,8 @@ static int initialize_glibc_thread_contract(struct loaded_obj *objs, int nobj)
         return -1;
 #endif
 
+    if (g_glibc_layout_derived && g_fake_rtld_global)
+        publish_glibc_stack_fields(&g_glibc_derived_offsets);
     g_glibc_pthread_size = selected.pthread_size;
     g_glibc_pthread_tid_off = selected.tid_off;
     g_glibc_pthread_list_off = selected.list_off;
@@ -40722,7 +40895,13 @@ static int seal_object(struct loaded_obj *obj,
  * symbol lookup, constructors, or private link-map state is executed. */
 static struct loaded_obj g_target_tunable_service;
 #if defined(__x86_64__)
-enum { TARGET_X86_CPU_PREFIX_MAX = 424 };
+/* The end of rep_stosb_threshold and of the whole cpu_features object, in
+ * the largest shape which the layout search tries. */
+enum {
+    TARGET_X86_CPU_FEATURES_END =
+        20 + 32 * (int)DLFRZ_GLIBC_X86_CPU_FEATURE_COUNT_MAX + 12,
+    TARGET_X86_CPU_PREFIX_MAX = TARGET_X86_CPU_FEATURES_END + 9 * 8,
+};
 typedef void (*target_x86_cpu_wrapper_fn)(void);
 static uint8_t *g_target_x86_service_glro;
 static size_t g_target_x86_service_glro_size;
@@ -41818,7 +41997,7 @@ fail:
 
 #if defined(__x86_64__)
 enum {
-    TARGET_X86_CPU_OBJECT_MAX = 528,
+    TARGET_X86_CPU_OBJECT_MAX = TARGET_X86_CPU_FEATURES_END + 22 * 8,
     TARGET_X86_CPU_PROBE_CHILD_PREP = 120,
     TARGET_X86_CPU_PROBE_CHILD_TARGET = 121,
     TARGET_X86_CPU_PROBE_FAILED = -1,
@@ -41846,6 +42025,9 @@ struct target_x86_cpu_probe_result {
 
 _Static_assert(sizeof(struct target_x86_cpu_probe_result) <= PIPE_BUF,
                "contained CPU probe result must be one atomic pipe write");
+/* The suite's seccomp cases recognize this write by its length. */
+_Static_assert(sizeof(struct target_x86_cpu_probe_result) == 768,
+               "update deny_result_write in tests/run_tests.sh too");
 
 static int target_x86_glro_ranges_overlap(uint64_t first,
                                            uint64_t first_size,
@@ -52924,6 +53106,7 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
     g_glibc_dlfcn_hook_offset = -1;
     g_glibc_find_object_offset = -1;
     g_glibc_readonly_area_offset = -1;
+    g_glibc_layout_derived = 0;
     g_glibc_rtld_active_sentinel = 0;
     g_glibc_pthread_size = 0;
     g_glibc_pthread_tid_off = 0;

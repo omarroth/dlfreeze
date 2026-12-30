@@ -4,8 +4,6 @@
 #include "elf_parser.h"
 #include "elf_sections.h"
 #include "gnu_properties.h"
-#include "glibc_layout.h"
-#include "musl_layout.h"
 #include "runtime_probe.h"
 #include "load_segments.h"
 #include "loader_errors.h"
@@ -2724,69 +2722,6 @@ static int bounded_elf_section_read(const struct bounded_elf_sections *table,
     *data_out = data;
     *size_out = size;
     return 0;
-}
-
-/* Returns 1 when found, 0 when absent, and -1 for malformed/I/O input. */
-static int find_named_symbol(FILE *file, const ElfW(Ehdr) *ehdr,
-                             const char *target, uint64_t *value_out)
-{
-    struct bounded_elf_sections table;
-    int result = -1;
-
-    *value_out = 0;
-    if (bounded_elf_sections_open(file, ehdr, &table) < 0)
-        return -1;
-    result = 0;
-    for (size_t i = 0; i < table.count; i++) {
-        const ElfW(Shdr) *sym_section = &table.items[i];
-        ElfW(Sym) *symbols = NULL;
-        char *strings = NULL;
-        void *symbols_data = NULL;
-        void *strings_data = NULL;
-        size_t symbols_size = 0;
-        size_t strings_size = 0;
-
-        if (sym_section->sh_type != SHT_SYMTAB &&
-            sym_section->sh_type != SHT_DYNSYM)
-            continue;
-        if (bounded_elf_section_read(&table, sym_section->sh_link,
-                                     &strings_data,
-                                     &strings_size) < 0 ||
-            bounded_elf_section_read(&table, i, &symbols_data,
-                                     &symbols_size) < 0) {
-            free(strings_data);
-            free(symbols_data);
-            goto out;
-        }
-        strings = strings_data;
-        symbols = symbols_data;
-
-        size_t symbol_count = symbols_size / sizeof(*symbols);
-        for (size_t j = 0; j < symbol_count; j++) {
-            const ElfW(Sym) *symbol = &symbols[j];
-            const char *name;
-
-            if (symbol->st_name >= strings_size) {
-                result = -1;
-                break;
-            }
-            name = strings + symbol->st_name;
-            if (symbol->st_shndx != SHN_UNDEF &&
-                strcmp(name, target) == 0) {
-                *value_out = symbol->st_value;
-                result = 1;
-                break;
-            }
-        }
-        free(strings);
-        free(symbols);
-        if (result != 0)
-            break;
-    }
-
-out:
-    bounded_elf_sections_close(&table);
-    return result;
 }
 
 /* Check if an ELF imports _rtld_global or _rtld_global_ro (undefined refs).
@@ -9122,132 +9057,6 @@ static int append_combined_symtab(const char *path,
     return 0;
 }
 
-/* ------------------------------------------------------------------ */
-static int elf_defines_symbol(const char *path, const char *name)
-{
-    FILE *file = fopen(path, "rb");
-    ElfW(Ehdr) ehdr;
-    uint64_t value = 0;
-    int found = 0;
-
-    if (!file)
-        return 0;
-    if (fread(&ehdr, 1, sizeof(ehdr), file) == sizeof(ehdr) &&
-        memcmp(ehdr.e_ident, ELFMAG, SELFMAG) == 0 &&
-        ehdr.e_ident[EI_CLASS] == DLFRZ_ELF_CLASS)
-        found = find_named_symbol(file, &ehdr, name, &value) > 0;
-    fclose(file);
-    return found;
-}
-
-/* Read the two exported private-rtld object sizes used as a validated glibc
- * layout key.  This intentionally requires a bounded on-disk DYNSYM: if the
- * interpreter does not expose enough metadata to identify a known layout,
- * the safe result is extraction mode. */
-static enum dlfrz_glibc_layout_id elf_glibc_layout(const char *path,
-                                                    int *minor_out)
-{
-    enum dlfrz_glibc_layout_id layout = DLFRZ_GLIBC_LAYOUT_UNKNOWN;
-    struct dlfrz_glibc_rtld_identity identity;
-    struct packer_stable_file_image image = {0};
-    int development_release;
-    int minor;
-
-    if (minor_out)
-        *minor_out = -1;
-
-    if (packer_read_stable_file(path, &image) < 0 ||
-        image.size < sizeof(ElfW(Ehdr)))
-        goto out;
-    if (!dlfrz_glibc_elf_release_profile(
-            image.bytes, image.size, &minor, &development_release) ||
-        development_release)
-        goto out;
-    if (!dlfrz_glibc_rtld_identity(image.bytes, image.size, &identity))
-        goto out;
-    layout = dlfrz_glibc_layout_lookup(
-        identity.machine, identity.global_ro_size, identity.global_size);
-    minor = dlfrz_glibc_interp_release_minor(layout, minor);
-    {
-        if (minor < 0 ||
-            !dlfrz_glibc_layout_release_is_supported(layout, minor) ||
-            !dlfrz_glibc_glro_relocations_valid(
-                image.bytes, image.size, layout,
-                identity.global_ro_vaddr, identity.global_ro_size) ||
-            (identity.machine == EM_X86_64 &&
-             !dlfrz_glibc_x86_cpu_contract_valid(
-                 image.bytes, image.size, layout, minor,
-                 identity.global_ro_vaddr, identity.global_ro_size,
-                 NULL, NULL))) {
-            layout = DLFRZ_GLIBC_LAYOUT_UNKNOWN;
-        } else if (minor_out) {
-            *minor_out = minor;
-        }
-    }
-
-out:
-    packer_stable_file_image_free(&image);
-    return layout;
-}
-
-static int file_glibc_release_minor(const char *path)
-{
-    struct packer_stable_file_image image = {0};
-    int minor = -1;
-    int development_release;
-
-    if (packer_read_stable_file(path, &image) < 0)
-        goto out;
-    if (!dlfrz_glibc_elf_release_profile(
-            image.bytes, image.size, &minor, &development_release) ||
-        development_release)
-        minor = -1;
-
-out:
-    packer_stable_file_image_free(&image);
-    return minor;
-}
-
-static int file_glibc_dlfcn_hook_consumer(const char *path,
-                                          int hook_offset)
-{
-    struct packer_stable_file_image image = {0};
-    int valid = 0;
-
-    if (packer_read_stable_file(path, &image) < 0)
-        goto out;
-    valid = dlfrz_glibc_dlfcn_hook_consumer_valid(
-        image.bytes, image.size, hook_offset, NULL);
-
-out:
-    packer_stable_file_image_free(&image);
-    return valid;
-}
-
-static const struct dlfrz_musl_layout *file_musl_layout(const char *path)
-{
-    struct packer_stable_file_image image = {0};
-    const struct dlfrz_musl_layout *layout = NULL;
-    ElfW(Ehdr) ehdr;
-
-    if (packer_read_stable_file(path, &image) < 0 ||
-        image.size < sizeof(ElfW(Ehdr)))
-        goto out;
-    memcpy(&ehdr, image.bytes, sizeof(ehdr));
-    if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) == 0 &&
-        ehdr.e_ident[EI_CLASS] == DLFRZ_ELF_CLASS &&
-        ehdr.e_ident[EI_DATA] == ELFDATA2LSB &&
-        ehdr.e_ident[EI_VERSION] == EV_CURRENT &&
-        ehdr.e_version == EV_CURRENT &&
-        dlfrz_musl_rtld_identity(image.bytes, image.size))
-        layout = dlfrz_musl_layout_lookup(ehdr.e_machine, image.bytes,
-                                          image.size);
-
-out:
-    packer_stable_file_image_free(&image);
-    return layout;
-}
-
 static int file_soname_matches(const char *path, const char *expected)
 {
     struct elf_info info = {0};
@@ -9259,9 +9068,8 @@ static int file_soname_matches(const char *path, const char *expected)
     return matches;
 }
 
-/* The structural checks below recognize a runtime family and release.  The
- * loader's own validators then decide whether this exact build can start;
- * a rejection here selects extraction instead of producing an artifact which
+/* The loader's own validators decide whether this exact runtime can start: a
+ * rejection here selects extraction instead of producing an artifact which
  * can only fail at startup. */
 static int packed_runtime_passes_loader_validation(
     const struct pack_options *opts,
@@ -9306,11 +9114,6 @@ static int direct_runtime_supported(
     const struct pack_options *opts,
     const struct packed_dep_source_plan *source_plan)
 {
-    const char *interp_path = opts->deps->interp_path;
-    enum dlfrz_glibc_layout_id glibc_layout;
-    int hook_offset;
-    int interp_minor = -1;
-
     if (!source_plan || source_plan->aliases_main ||
         source_plan->unique_group_count >
             DLFRZ_DIRECT_MAX_OBJECTS - 1U)
@@ -9319,44 +9122,11 @@ static int direct_runtime_supported(
     /* The in-process loader is bootstrap-libc-neutral after replacing the
      * thread pointer: syscall-like work uses its architecture raw layer and
      * exposed wrappers publish errno through the admitted target libc. */
-    if (!interp_path)
+    if (!opts->deps->interp_path ||
+        (opts->deps->runtime_family != DEP_RUNTIME_MUSL &&
+         opts->deps->runtime_family != DEP_RUNTIME_GNU))
         return 0;
-    if (opts->deps->runtime_family == DEP_RUNTIME_MUSL)
-        return file_musl_layout(interp_path) != NULL &&
-               packed_runtime_passes_loader_validation(opts, source_plan);
-    if (opts->deps->runtime_family != DEP_RUNTIME_GNU)
-        return 0;
-    glibc_layout = elf_glibc_layout(interp_path, &interp_minor);
-    if (glibc_layout == DLFRZ_GLIBC_LAYOUT_UNKNOWN ||
-        !dlfrz_glibc_direct_thread_layout_is_supported(glibc_layout))
-        return 0;
-    hook_offset = dlfrz_glibc_dlfcn_hook_offset(
-        glibc_layout, interp_minor);
-    if (interp_minor >= 34 && hook_offset < 0)
-        return 0;
-
-    for (int i = 0; i < opts->deps->count; i++) {
-        if (source_plan->group_leaders[i] != i)
-            continue;
-        /* Manifest lookup spelling is not provider identity: a valid
-         * slash-containing DT_NEEDED retains its raw pathname.  Identify
-         * glibc through the object's exact ELF DT_SONAME, consistent with
-         * the runtime loader's structural libc admission. */
-        if (file_soname_matches(opts->deps->libs[i].path, "libc.so.6") &&
-            file_glibc_release_minor(opts->deps->libs[i].path) ==
-                interp_minor &&
-            (hook_offset < 0 ||
-             file_glibc_dlfcn_hook_consumer(
-                 opts->deps->libs[i].path, hook_offset)) &&
-            elf_defines_symbol(opts->deps->libs[i].path,
-                               "gnu_get_libc_version") &&
-            (dlfrz_glibc_2_31_layout(glibc_layout) ||
-             elf_defines_symbol(opts->deps->libs[i].path,
-                                "__libc_early_init")))
-            return packed_runtime_passes_loader_validation(
-                opts, source_plan);
-    }
-    return 0;
+    return packed_runtime_passes_loader_validation(opts, source_plan);
 }
 
 static int string_table_size_add(size_t *total, const char *value,

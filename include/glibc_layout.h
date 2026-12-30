@@ -3671,6 +3671,55 @@ struct dlfrz_glibc_x86_rip_write {
     size_t displacement_offset;
 };
 
+/* cpu_features has kept its member order since 2.33.  Releases and vendor
+ * backports differ only in how many CPUID leaves it records, and in whether
+ * two later scalars exist: 2.40's memset_non_temporal_threshold and 2.38's
+ * cachesize_non_temporal_divisor. */
+#define DLFRZ_GLIBC_X86_CPU_FEATURE_COUNT_MIN 9U
+#define DLFRZ_GLIBC_X86_CPU_FEATURE_COUNT_MAX 16U
+
+static inline void
+dlfrz_glibc_x86_cpu_shape(unsigned int feature_count, int has_memset,
+                          int has_divisor,
+                          struct dlfrz_glibc_x86_cpu_layout *shape)
+{
+    int next = 20 + (int)feature_count * 32;
+
+    shape->feature_count = feature_count;
+    shape->preferred = next;
+    shape->isa_1 = next + 4;
+    next += 12;
+#define DLFRZ_GLIBC_X86_CPU_NEXT(field) (shape->field = next, next += 8)
+    DLFRZ_GLIBC_X86_CPU_NEXT(xsave_state_size);
+    DLFRZ_GLIBC_X86_CPU_NEXT(xsave_state_full_size);
+    DLFRZ_GLIBC_X86_CPU_NEXT(data_cache_size);
+    DLFRZ_GLIBC_X86_CPU_NEXT(shared_cache_size);
+    DLFRZ_GLIBC_X86_CPU_NEXT(non_temporal_threshold);
+    shape->memset_non_temporal_threshold = DLFRZ_GLIBC_X86_CPU_FIELD_ABSENT;
+    if (has_memset)
+        DLFRZ_GLIBC_X86_CPU_NEXT(memset_non_temporal_threshold);
+    DLFRZ_GLIBC_X86_CPU_NEXT(rep_movsb_threshold);
+    DLFRZ_GLIBC_X86_CPU_NEXT(rep_movsb_stop_threshold);
+    DLFRZ_GLIBC_X86_CPU_NEXT(rep_stosb_threshold);
+    DLFRZ_GLIBC_X86_CPU_NEXT(level1_icache_size);
+    DLFRZ_GLIBC_X86_CPU_NEXT(level1_icache_linesize);
+    DLFRZ_GLIBC_X86_CPU_NEXT(level1_dcache_size);
+    DLFRZ_GLIBC_X86_CPU_NEXT(level1_dcache_assoc);
+    DLFRZ_GLIBC_X86_CPU_NEXT(level1_dcache_linesize);
+    DLFRZ_GLIBC_X86_CPU_NEXT(level2_cache_size);
+    DLFRZ_GLIBC_X86_CPU_NEXT(level2_cache_assoc);
+    DLFRZ_GLIBC_X86_CPU_NEXT(level2_cache_linesize);
+    DLFRZ_GLIBC_X86_CPU_NEXT(level3_cache_size);
+    DLFRZ_GLIBC_X86_CPU_NEXT(level3_cache_assoc);
+    DLFRZ_GLIBC_X86_CPU_NEXT(level3_cache_linesize);
+    DLFRZ_GLIBC_X86_CPU_NEXT(level4_cache_size);
+    shape->cachesize_non_temporal_divisor = DLFRZ_GLIBC_X86_CPU_FIELD_ABSENT;
+    if (has_divisor)
+        DLFRZ_GLIBC_X86_CPU_NEXT(cachesize_non_temporal_divisor);
+#undef DLFRZ_GLIBC_X86_CPU_NEXT
+    shape->object_size = (uint64_t)next;
+}
+
 static inline int
 dlfrz_glibc_x86_cpu_layout_profile(
     enum dlfrz_glibc_layout_id layout, int minor,
@@ -3756,104 +3805,16 @@ dlfrz_glibc_x86_cpu_layout_profile(
         return 0;
     }
 
-    if (minor >= 34 && minor <= 38) {
-        /* Anolis 23 and updated openEuler 24.03 carry 2.39's
-         * memset_non_temporal_threshold, which moves what follows it. */
-        int shift = layout == DLFRZ_GLIBC_X86_RTLD_912_4328 ||
-                    layout == DLFRZ_GLIBC_X86_RTLD_928_4336 ? 8 : 0;
-
-        profile = (struct dlfrz_glibc_x86_cpu_layout){
-            .feature_count = 9,
-            .object_size = (minor == 38 ? 488 : 480) + shift,
-            .preferred = 308,
-            .isa_1 = 312,
-            .xsave_state_size = 320,
-            .xsave_state_full_size = 328,
-            .data_cache_size = 336,
-            .shared_cache_size = 344,
-            .non_temporal_threshold = 352,
-            .memset_non_temporal_threshold =
-                shift ? 360 : DLFRZ_GLIBC_X86_CPU_FIELD_ABSENT,
-            .rep_movsb_threshold = 360 + shift,
-            .rep_movsb_stop_threshold = 368 + shift,
-            .rep_stosb_threshold = 376 + shift,
-            .level1_icache_size = 384 + shift,
-            .level1_icache_linesize = 392 + shift,
-            .level1_dcache_size = 400 + shift,
-            .level1_dcache_assoc = 408 + shift,
-            .level1_dcache_linesize = 416 + shift,
-            .level2_cache_size = 424 + shift,
-            .level2_cache_assoc = 432 + shift,
-            .level2_cache_linesize = 440 + shift,
-            .level3_cache_size = 448 + shift,
-            .level3_cache_assoc = 456 + shift,
-            .level3_cache_linesize = 464 + shift,
-            .level4_cache_size = 472 + shift,
-            .cachesize_non_temporal_divisor =
-                minor == 38 ? 480 + shift : DLFRZ_GLIBC_X86_CPU_FIELD_ABSENT,
-        };
-    } else if (minor == 39) {
-        profile = (struct dlfrz_glibc_x86_cpu_layout){
-            .feature_count = 10,
-            .object_size = 520,
-            .preferred = 340,
-            .isa_1 = 344,
-            .xsave_state_size = 352,
-            .xsave_state_full_size = 360,
-            .data_cache_size = 368,
-            .shared_cache_size = 376,
-            .non_temporal_threshold = 384,
-            .memset_non_temporal_threshold =
-                DLFRZ_GLIBC_X86_CPU_FIELD_ABSENT,
-            .rep_movsb_threshold = 392,
-            .rep_movsb_stop_threshold = 400,
-            .rep_stosb_threshold = 408,
-            .level1_icache_size = 416,
-            .level1_icache_linesize = 424,
-            .level1_dcache_size = 432,
-            .level1_dcache_assoc = 440,
-            .level1_dcache_linesize = 448,
-            .level2_cache_size = 456,
-            .level2_cache_assoc = 464,
-            .level2_cache_linesize = 472,
-            .level3_cache_size = 480,
-            .level3_cache_assoc = 488,
-            .level3_cache_linesize = 496,
-            .level4_cache_size = 504,
-            .cachesize_non_temporal_divisor = 512,
-        };
-    } else if (minor >= 40 && minor <= 44) {
-        profile = (struct dlfrz_glibc_x86_cpu_layout){
-            .feature_count = 10,
-            .object_size = 528,
-            .preferred = 340,
-            .isa_1 = 344,
-            .xsave_state_size = 352,
-            .xsave_state_full_size = 360,
-            .data_cache_size = 368,
-            .shared_cache_size = 376,
-            .non_temporal_threshold = 384,
-            .memset_non_temporal_threshold = 392,
-            .rep_movsb_threshold = 400,
-            .rep_movsb_stop_threshold = 408,
-            .rep_stosb_threshold = 416,
-            .level1_icache_size = 424,
-            .level1_icache_linesize = 432,
-            .level1_dcache_size = 440,
-            .level1_dcache_assoc = 448,
-            .level1_dcache_linesize = 456,
-            .level2_cache_size = 464,
-            .level2_cache_assoc = 472,
-            .level2_cache_linesize = 480,
-            .level3_cache_size = 488,
-            .level3_cache_assoc = 496,
-            .level3_cache_linesize = 504,
-            .level4_cache_size = 512,
-            .cachesize_non_temporal_divisor = 520,
-        };
-    } else {
+    if (minor < 34 || minor > 44)
         return 0;
-    }
+    /* Anolis 23 and updated openEuler 24.03 carry 2.40's
+     * memset_non_temporal_threshold in 2.38. */
+    dlfrz_glibc_x86_cpu_shape(
+        minor <= 38 ? 9 : 10,
+        minor >= 40 || (minor <= 38 &&
+                        (layout == DLFRZ_GLIBC_X86_RTLD_912_4328 ||
+                         layout == DLFRZ_GLIBC_X86_RTLD_928_4336)),
+        minor >= 38, &profile);
     if (profile_out)
         *profile_out = profile;
     return 1;
@@ -3898,8 +3859,9 @@ dlfrz_glibc_x86_cpu_object_profile_complete(
                layout->isa_1 == DLFRZ_GLIBC_X86_CPU_FIELD_ABSENT &&
                layout->level1_icache_size ==
                    DLFRZ_GLIBC_X86_CPU_FIELD_ABSENT;
-    if (!layout || layout->feature_count < 9 ||
-        layout->feature_count > 10 ||
+    if (!layout ||
+        layout->feature_count < DLFRZ_GLIBC_X86_CPU_FEATURE_COUNT_MIN ||
+        layout->feature_count > DLFRZ_GLIBC_X86_CPU_FEATURE_COUNT_MAX ||
         layout->preferred !=
             20 + (int)layout->feature_count * 32 ||
         layout->isa_1 != layout->preferred + 4 ||
@@ -5495,6 +5457,70 @@ dlfrz_glibc_x86_2_31_cpu_contract_valid(
 }
 
 static inline int
+dlfrz_glibc_x86_cpu_find_shape(
+    const struct dlfrz_elf64_dyn_view *view, const unsigned char *code,
+    size_t code_size, uint64_t code_vaddr, size_t code_file_offset,
+    uint64_t cpu_vaddr, uint64_t cpu_offset, uint64_t glro_size, int minor,
+    struct dlfrz_glibc_x86_cpu_layout *shape_out)
+{
+    unsigned char state[32769];
+    unsigned char written[1024];    /* widths of the writes at each offset */
+    struct dlfrz_glibc_x86_cpu_layout shape;
+    int matches = 0;
+
+    if (code_size >= sizeof(state) ||
+        !dlfrz_glibc_x86_reachable_instructions(
+            code, code_size, code_vaddr, state, sizeof(state), NULL, 0))
+        return 0;
+    memset(written, 0, sizeof(written));
+    for (size_t position = 0; position < code_size; position++) {
+        struct dlfrz_glibc_x86_rip_write write;
+
+        if ((state[position] & DLFRZ_X86_INSN_DECODED) &&
+            dlfrz_glibc_x86_rip_write(
+                code + position, code_size - position,
+                code_vaddr + position, &write) &&
+            write.target_vaddr >= cpu_vaddr &&
+            write.target_vaddr - cpu_vaddr < sizeof(written))
+            written[write.target_vaddr - cpu_vaddr] |=
+                (unsigned char)write.width;
+    }
+    for (unsigned int count = DLFRZ_GLIBC_X86_CPU_FEATURE_COUNT_MIN;
+         count <= DLFRZ_GLIBC_X86_CPU_FEATURE_COUNT_MAX; count++) {
+        for (int has_memset = 0; has_memset < 2; has_memset++) {
+            /* A shape also fits without its final word, so look for the
+             * complete one first.  Every release since 2.38 has it. */
+            for (int has_divisor = 1; has_divisor >= (minor >= 38);
+                 has_divisor--) {
+                dlfrz_glibc_x86_cpu_shape(count, has_memset, has_divisor,
+                                          &shape);
+                /* Three writes every match needs rule out nearly all shapes
+                 * without another scan. */
+                if (!dlfrz_glibc_x86_cpu_object_fits(
+                        &shape, cpu_offset, glro_size) ||
+                    shape.object_size > sizeof(written) ||
+                    !(written[shape.preferred] & 4) ||
+                    !written[shape.data_cache_size] ||
+                    !((written[shape.object_size - 8] & 8) ||
+                      (written[shape.object_size - 16] & 16)) ||
+                    !dlfrz_glibc_x86_cpu_initializer_matches(
+                        code, code_size, code_vaddr, code_file_offset,
+                        cpu_vaddr, &shape, NULL, NULL, NULL, NULL, NULL,
+                        state, sizeof(state),
+                        dlfrz_glibc_x86_cpu_helper_writes(
+                            view, code_vaddr,
+                            cpu_vaddr + (uint64_t)shape.xsave_state_size)))
+                    continue;
+                *shape_out = shape;
+                matches++;
+                break;
+            }
+        }
+    }
+    return matches == 1;
+}
+
+static inline int
 dlfrz_glibc_x86_cpu_contract_valid(
     const void *data, size_t elf_size, enum dlfrz_glibc_layout_id layout,
     int minor, uint64_t glro_vaddr, uint64_t glro_size,
@@ -5527,6 +5553,7 @@ dlfrz_glibc_x86_cpu_contract_valid(
     int32_t displacement;
     unsigned char initializer_state[32769];
     int compact;
+    int searching;
 
     /* Keep this an explicit call so loader.c's private memset redirection is
      * honored.  GCC may otherwise lower a large aggregate initializer to a
@@ -5542,8 +5569,11 @@ dlfrz_glibc_x86_cpu_contract_valid(
             memcpy(evidence_out, &evidence, sizeof(evidence));
         return 1;
     }
-    if (!dlfrz_glibc_x86_cpu_layout_profile(
-            layout, minor, &profile))
+    searching = layout == DLFRZ_GLIBC_LAYOUT_UNKNOWN;
+    if (searching)
+        dlfrz_glibc_x86_cpu_shape(DLFRZ_GLIBC_X86_CPU_FEATURE_COUNT_MIN,
+                                  0, 0, &profile);
+    else if (!dlfrz_glibc_x86_cpu_layout_profile(layout, minor, &profile))
         return 0;
     compact = profile.feature_count == 8;
     if (!dlfrz_elf64_dyn_view_init(data, elf_size, &view) ||
@@ -5637,6 +5667,13 @@ dlfrz_glibc_x86_cpu_contract_valid(
             initializer_vaddr, initializer_size))
         return 0;
     initializer_code = view.elf + initializer_offset;
+    /* A layout without a table entry has to match exactly one shape. */
+    if (searching &&
+        !dlfrz_glibc_x86_cpu_find_shape(
+            &view, initializer_code, (size_t)initializer_size,
+            initializer_vaddr, initializer_offset, cpu_vaddr,
+            cpu_vaddr - glro_vaddr, glro_size, minor, &profile))
+        return 0;
     xsave_written_by_helper = dlfrz_glibc_x86_cpu_helper_writes(
         &view, initializer_vaddr,
         cpu_vaddr + (uint64_t)profile.xsave_state_size);
@@ -5663,67 +5700,8 @@ dlfrz_glibc_x86_cpu_contract_valid(
      * positions from offset 392 onward (with different member meanings), so
      * their distinction comes from the exact stable-release profile above,
      * not from a misleading absence-of-write test. */
-    alternative = profile;
-    if (profile.feature_count == 9) {
-        alternative = (struct dlfrz_glibc_x86_cpu_layout){
-            .feature_count = 10,
-            .object_size = 528,
-            .preferred = 340,
-            .isa_1 = 344,
-            .xsave_state_size = 352,
-            .xsave_state_full_size = 360,
-            .data_cache_size = 368,
-            .shared_cache_size = 376,
-            .non_temporal_threshold = 384,
-            .memset_non_temporal_threshold = 392,
-            .rep_movsb_threshold = 400,
-            .rep_movsb_stop_threshold = 408,
-            .rep_stosb_threshold = 416,
-            .level1_icache_size = 424,
-            .level1_icache_linesize = 432,
-            .level1_dcache_size = 440,
-            .level1_dcache_assoc = 448,
-            .level1_dcache_linesize = 456,
-            .level2_cache_size = 464,
-            .level2_cache_assoc = 472,
-            .level2_cache_linesize = 480,
-            .level3_cache_size = 488,
-            .level3_cache_assoc = 496,
-            .level3_cache_linesize = 504,
-            .level4_cache_size = 512,
-            .cachesize_non_temporal_divisor = 520,
-        };
-    } else {
-        alternative = (struct dlfrz_glibc_x86_cpu_layout){
-            .feature_count = 9,
-            .object_size = 488,
-            .preferred = 308,
-            .isa_1 = 312,
-            .xsave_state_size = 320,
-            .xsave_state_full_size = 328,
-            .data_cache_size = 336,
-            .shared_cache_size = 344,
-            .non_temporal_threshold = 352,
-            .memset_non_temporal_threshold =
-                DLFRZ_GLIBC_X86_CPU_FIELD_ABSENT,
-            .rep_movsb_threshold = 360,
-            .rep_movsb_stop_threshold = 368,
-            .rep_stosb_threshold = 376,
-            .level1_icache_size = 384,
-            .level1_icache_linesize = 392,
-            .level1_dcache_size = 400,
-            .level1_dcache_assoc = 408,
-            .level1_dcache_linesize = 416,
-            .level2_cache_size = 424,
-            .level2_cache_assoc = 432,
-            .level2_cache_linesize = 440,
-            .level3_cache_size = 448,
-            .level3_cache_assoc = 456,
-            .level3_cache_linesize = 464,
-            .level4_cache_size = 472,
-            .cachesize_non_temporal_divisor = 480,
-        };
-    }
+    dlfrz_glibc_x86_cpu_shape(profile.feature_count == 9 ? 10 : 9,
+                              profile.feature_count == 9, 1, &alternative);
     if (dlfrz_glibc_x86_cpu_initializer_matches(
             initializer_code, (size_t)initializer_size,
             initializer_vaddr, initializer_offset, cpu_vaddr, &alternative,
@@ -6557,35 +6535,21 @@ dlfrz_musl_rtld_identity(const void *data, size_t elf_size)
     return 1;
 }
 
-static inline void
-dlfrz_glibc_mark_glro_reloc_target(const uint64_t *targets,
-                                    size_t target_count, uint64_t target,
-                                    unsigned int *found_mask)
-{
-    for (size_t i = 0; i < target_count; i++) {
-        if (targets[i] == target)
-            *found_mask |= 1U << i;
-    }
-}
-
-/* Validate the exact function-pointer relocation targets used as positive
- * evidence for a selected glibc private layout.  Only bounded ELF64
+/* Report every RELATIVE relocation target of a dynamic linker.  Only bounded
  * little-endian PT_DYNAMIC metadata is accepted.  RELA entries must be the
- * architecture's RELATIVE relocation; RELR targets are relative by design. */
+ * architecture's RELATIVE relocation and carry their value; RELR targets are
+ * relative by design and keep theirs in the relocated word. */
+typedef void (*dlfrz_glibc_relative_visitor)(void *context, uint64_t slot,
+                                             int have_value, uint64_t value);
+
 static inline int
-dlfrz_glibc_glro_relocations_valid(
-    const void *data, size_t elf_size, enum dlfrz_glibc_layout_id layout,
-    uint64_t glro_vaddr, uint64_t glro_size)
+dlfrz_glibc_visit_relative_relocations(
+    const void *data, size_t elf_size, uint16_t machine,
+    dlfrz_glibc_relative_visitor visit, void *context)
 {
     const unsigned char *elf = (const unsigned char *)data;
-    struct dlfrz_glibc_glro_reloc_profile profile;
     ElfW(Ehdr) ehdr;
     ElfW(Phdr) dynamic_phdr = {0};
-    uint64_t targets[6];
-    int offsets[6];
-    size_t target_count = 0;
-    unsigned int found_mask = 0;
-    unsigned int required_mask;
     int dynamic_found = 0;
     int dynamic_terminated = 0;
     uint64_t rela_vaddr = 0, rela_size = 0, rela_ent = 0;
@@ -6593,8 +6557,7 @@ dlfrz_glibc_glro_relocations_valid(
     int have_rela_vaddr = 0, have_rela_size = 0, have_rela_ent = 0;
     int have_relr_vaddr = 0, have_relr_size = 0, have_relr_ent = 0;
 
-    if (!elf || elf_size < sizeof(ehdr) ||
-        !dlfrz_glibc_glro_reloc_profile(layout, &profile))
+    if (!elf || elf_size < sizeof(ehdr))
         return 0;
     memcpy(&ehdr, elf, sizeof(ehdr));
     if (memcmp(ehdr.e_ident, ELFMAG, SELFMAG) != 0 ||
@@ -6602,34 +6565,12 @@ dlfrz_glibc_glro_relocations_valid(
         ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
         ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
         ehdr.e_version != EV_CURRENT || ehdr.e_type != ET_DYN ||
-        ehdr.e_machine != profile.machine ||
+        ehdr.e_machine != machine ||
         ehdr.e_phentsize != sizeof(ElfW(Phdr)) || ehdr.e_phnum == 0 ||
         ehdr.e_phnum == PN_XNUM || ehdr.e_phoff > elf_size ||
         (size_t)ehdr.e_phnum >
             (elf_size - (size_t)ehdr.e_phoff) / sizeof(ElfW(Phdr)))
         return 0;
-
-    offsets[0] = profile.debug_printf;
-    offsets[1] = profile.mcount;
-    offsets[2] = profile.open;
-    offsets[3] = profile.close;
-    offsets[4] = profile.catch_error;
-    offsets[5] = profile.error_free;
-    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
-        uint64_t offset;
-
-        if (offsets[i] < 0)
-            continue;
-        offset = (uint64_t)offsets[i];
-        if ((offset & (sizeof(ElfW(Addr)) - 1)) != 0 ||
-            offset > glro_size || sizeof(ElfW(Addr)) > glro_size - offset ||
-            glro_vaddr > UINT64_MAX - offset)
-            return 0;
-        targets[target_count++] = glro_vaddr + offset;
-    }
-    if (target_count == 0)
-        return 1;
-    required_mask = (1U << target_count) - 1U;
 
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
         ElfW(Phdr) phdr;
@@ -6685,7 +6626,7 @@ dlfrz_glibc_glro_relocations_valid(
 
     if (have_rela_vaddr || have_rela_size || have_rela_ent) {
         size_t rela_offset;
-        uint32_t relative_type = profile.machine == EM_X86_64 ? 8U : 1027U;
+        uint32_t relative_type = ehdr.e_machine == EM_X86_64 ? 8U : 1027U;
 
         if (!have_rela_vaddr || !have_rela_size || !have_rela_ent ||
             rela_ent != sizeof(ElfW(Rela)) ||
@@ -6698,8 +6639,7 @@ dlfrz_glibc_glro_relocations_valid(
 
             memcpy(&rela, elf + rela_offset + (size_t)pos, sizeof(rela));
             if (ELFW(R_TYPE)(rela.r_info) == relative_type)
-                dlfrz_glibc_mark_glro_reloc_target(
-                    targets, target_count, rela.r_offset, &found_mask);
+                visit(context, rela.r_offset, 1, (uint64_t)rela.r_addend);
         }
     }
 
@@ -6722,8 +6662,7 @@ dlfrz_glibc_glro_relocations_valid(
                 if ((entry & (sizeof(ElfW(Addr)) - 1)) != 0 ||
                     entry > UINT64_MAX - sizeof(ElfW(Addr)))
                     return 0;
-                dlfrz_glibc_mark_glro_reloc_target(
-                    targets, target_count, entry, &found_mask);
+                visit(context, entry, 0, 0);
                 where = entry + sizeof(ElfW(Addr));
                 have_where = 1;
             } else {
@@ -6732,17 +6671,174 @@ dlfrz_glibc_glro_relocations_valid(
                     return 0;
                 for (unsigned int bit = 0; bit < 63; bit++) {
                     if (entry & (UINT64_C(2) << bit))
-                        dlfrz_glibc_mark_glro_reloc_target(
-                            targets, target_count,
-                            where + (uint64_t)bit * sizeof(ElfW(Addr)),
-                            &found_mask);
+                        visit(context,
+                              where + (uint64_t)bit * sizeof(ElfW(Addr)),
+                              0, 0);
                 }
                 where += DLFRZ_ELF_RELR_SPAN;
             }
         }
     }
 
-    return found_mask == required_mask;
+    return 1;
+}
+
+struct dlfrz_glibc_reloc_targets {
+    uint64_t targets[6];
+    size_t count;
+    unsigned int found_mask;
+};
+
+static inline void
+dlfrz_glibc_mark_glro_reloc_target(void *context, uint64_t slot,
+                                   int have_value, uint64_t value)
+{
+    struct dlfrz_glibc_reloc_targets *wanted =
+        (struct dlfrz_glibc_reloc_targets *)context;
+
+    (void)have_value;
+    (void)value;
+    for (size_t i = 0; i < wanted->count; i++) {
+        if (wanted->targets[i] == slot)
+            wanted->found_mask |= 1U << i;
+    }
+}
+
+/* Validate the exact function-pointer relocation targets used as positive
+ * evidence for a selected glibc private layout. */
+static inline int
+dlfrz_glibc_glro_relocations_valid(
+    const void *data, size_t elf_size, enum dlfrz_glibc_layout_id layout,
+    uint64_t glro_vaddr, uint64_t glro_size)
+{
+    struct dlfrz_glibc_glro_reloc_profile profile;
+    struct dlfrz_glibc_reloc_targets wanted;
+    int offsets[6];
+
+    if (!dlfrz_glibc_glro_reloc_profile(layout, &profile))
+        return 0;
+    offsets[0] = profile.debug_printf;
+    offsets[1] = profile.mcount;
+    offsets[2] = profile.open;
+    offsets[3] = profile.close;
+    offsets[4] = profile.catch_error;
+    offsets[5] = profile.error_free;
+    wanted.count = 0;
+    wanted.found_mask = 0;
+    for (size_t i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+        uint64_t offset;
+
+        if (offsets[i] < 0)
+            continue;
+        offset = (uint64_t)offsets[i];
+        if ((offset & (sizeof(ElfW(Addr)) - 1)) != 0 ||
+            offset > glro_size || sizeof(ElfW(Addr)) > glro_size - offset ||
+            glro_vaddr > UINT64_MAX - offset)
+            return 0;
+        wanted.targets[wanted.count++] = glro_vaddr + offset;
+    }
+    return dlfrz_glibc_visit_relative_relocations(
+               data, elf_size, profile.machine,
+               dlfrz_glibc_mark_glro_reloc_target, &wanted) &&
+           wanted.found_mask == (1U << wanted.count) - 1U;
+}
+
+/* The callback block of _rtld_global_ro, found instead of looked up.  glibc
+ * has kept its order since 2.34: _dl_debug_printf, _dl_mcount,
+ * _dl_lookup_symbol_x, _dl_open, _dl_close, _dl_catch_error, _dl_error_free,
+ * _dl_tls_get_addr_soft.  _dl_mcount is also a public symbol, so the slot
+ * holding its address identifies the block. */
+#define DLFRZ_GLIBC_CALLBACK_COUNT 8U
+#define DLFRZ_GLIBC_CALLBACK_WORDS_MAX 1024U
+
+struct dlfrz_glibc_callbacks {
+    int block;              /* offset of _dl_debug_printf */
+    unsigned char function[DLFRZ_GLIBC_CALLBACK_WORDS_MAX];
+};
+
+struct dlfrz_glibc_callback_search {
+    const struct dlfrz_elf64_dyn_view *view;
+    struct dlfrz_glibc_callbacks *result;
+    uint64_t glro_vaddr;
+    uint64_t glro_size;
+    uint64_t mcount;
+    uint64_t mcount_word;
+    unsigned int mcount_matches;
+};
+
+static inline void
+dlfrz_glibc_note_callback(void *context, uint64_t slot, int have_value,
+                          uint64_t value)
+{
+    struct dlfrz_glibc_callback_search *search =
+        (struct dlfrz_glibc_callback_search *)context;
+    const struct dlfrz_elf64_dyn_view *view = search->view;
+    uint64_t word;
+    size_t offset;
+
+    if (slot < search->glro_vaddr ||
+        slot - search->glro_vaddr >= search->glro_size ||
+        (slot - search->glro_vaddr) % sizeof(ElfW(Addr)) != 0)
+        return;
+    word = (slot - search->glro_vaddr) / sizeof(ElfW(Addr));
+    if (!have_value) {
+        ElfW(Addr) stored;
+
+        if (!dlfrz_glibc_vaddr_file_range(
+                view->elf, view->elf_size, &view->ehdr, slot,
+                sizeof(stored), &offset))
+            return;
+        memcpy(&stored, view->elf + offset, sizeof(stored));
+        value = stored;
+    }
+    if (!dlfrz_glibc_vaddr_executable_file_range(
+            view->elf, view->elf_size, &view->ehdr, value, 1))
+        return;
+    search->result->function[word] = 1;
+    if (value == search->mcount) {
+        if (search->mcount_matches == 0 || search->mcount_word != word)
+            search->mcount_matches++;
+        search->mcount_word = word;
+    }
+}
+
+static inline int
+dlfrz_glibc_find_callbacks(
+    const void *data, size_t elf_size,
+    const struct dlfrz_glibc_rtld_identity *identity,
+    struct dlfrz_glibc_callbacks *result)
+{
+    struct dlfrz_elf64_dyn_view view;
+    struct dlfrz_glibc_callback_search search;
+    ElfW(Sym) mcount;
+    uint64_t words = identity->global_ro_size / sizeof(ElfW(Addr));
+
+    memset(result, 0, sizeof(*result));
+    memset(&search, 0, sizeof(search));
+    if (words > DLFRZ_GLIBC_CALLBACK_WORDS_MAX ||
+        !dlfrz_elf64_dyn_view_init(data, elf_size, &view) ||
+        dlfrz_elf64_dyn_view_find(&view, "_dl_mcount", &mcount, NULL) != 1 ||
+        ELFW(ST_TYPE)(mcount.st_info) != STT_FUNC ||
+        mcount.st_shndx == SHN_UNDEF || mcount.st_shndx >= SHN_LORESERVE)
+        return 0;
+    search.view = &view;
+    search.result = result;
+    search.glro_vaddr = identity->global_ro_vaddr;
+    search.glro_size = identity->global_ro_size;
+    search.mcount = mcount.st_value;
+    if (!dlfrz_glibc_visit_relative_relocations(
+            data, elf_size, identity->machine, dlfrz_glibc_note_callback,
+            &search) ||
+        search.mcount_matches != 1 || search.mcount_word < 2 ||
+        search.mcount_word - 1 + DLFRZ_GLIBC_CALLBACK_COUNT > words ||
+        result->function[search.mcount_word - 2])
+        return 0;
+    for (unsigned int i = 0; i < DLFRZ_GLIBC_CALLBACK_COUNT; i++)
+        if (!result->function[search.mcount_word - 1 + i])
+            return 0;
+    result->block =
+        (int)((search.mcount_word - 1) * sizeof(ElfW(Addr)));
+    return 1;
 }
 
 /* Find an exact byte literal without examining every non-candidate position
@@ -6795,6 +6891,7 @@ struct dlfrz_glibc_release_profile_state {
     int stable_minor;
     int stable_invalid;
     int development;
+    int development_minor;  /* -1 unless one snapshot banner names it */
 };
 
 static inline void
@@ -6804,6 +6901,27 @@ dlfrz_glibc_release_profile_state_init(
     state->stable_minor = -1;
     state->stable_invalid = 0;
     state->development = 0;
+    state->development_minor = -1;
+}
+
+/* The minor in " 2.<minor>" at BYTES + AFTER, or -1. */
+static inline int
+dlfrz_glibc_banner_minor(const unsigned char *bytes, size_t size,
+                         size_t after)
+{
+    int minor = 0;
+    size_t p = after + 3;
+
+    if (after > size || size - after < 4 || bytes[after] != ' ' ||
+        bytes[after + 1] != '2' || bytes[after + 2] != '.' ||
+        bytes[p] < '0' || bytes[p] > '9')
+        return -1;
+    for (; p < size && bytes[p] >= '0' && bytes[p] <= '9'; p++) {
+        if (minor > 1000)
+            return -1;
+        minor = minor * 10 + (int)(bytes[p] - '0');
+    }
+    return minor;
 }
 
 /* Accumulate one independent byte range.  Callers which inspect multiple
@@ -6848,6 +6966,8 @@ dlfrz_glibc_release_profile_accumulate(
                        development_prefix,
                        sizeof(development_prefix) - 1) == 0) {
                 state->development = 1;
+                state->development_minor =
+                    dlfrz_glibc_banner_minor(bytes, size, after);
             } else if (after < size && bytes[after] == ' ') {
                 p = after + 1;
                 while (p < size && bytes[p] >= '0' && bytes[p] <= '9')
@@ -7235,15 +7355,14 @@ dlfrz_glibc_config_path(const void *data, size_t data_size,
  * structurally valid.  A valid ELF can still report no stable witness (-1),
  * or a development witness which callers must reject for direct loading. */
 static inline int
-dlfrz_glibc_elf_release_profile(const void *data, size_t elf_size,
-                                int *stable_minor_out,
-                                int *development_out)
+dlfrz_glibc_elf_release_state(const void *data, size_t elf_size,
+                              struct dlfrz_glibc_release_profile_state *state,
+                              int want_stable, int want_development)
 {
     const unsigned char *elf = (const unsigned char *)data;
-    struct dlfrz_glibc_release_profile_state state;
     ElfW(Ehdr) ehdr;
 
-    dlfrz_glibc_release_profile_state_init(&state);
+    dlfrz_glibc_release_profile_state_init(state);
     if (!dlfrz_glibc_immutable_elf_loads(elf, elf_size, &ehdr))
         goto invalid;
 
@@ -7257,17 +7376,46 @@ dlfrz_glibc_elf_release_profile(const void *data, size_t elf_size,
             continue;
         dlfrz_glibc_release_profile_accumulate(
             elf + (size_t)phdr.p_offset, (size_t)phdr.p_filesz,
-            &state, stable_minor_out != NULL, development_out != NULL);
+            state, want_stable, want_development);
     }
-    dlfrz_glibc_release_profile_state_finish(
-        &state, stable_minor_out, development_out);
     return 1;
 
 invalid:
-    dlfrz_glibc_release_profile_state_init(&state);
+    dlfrz_glibc_release_profile_state_init(state);
+    return 0;
+}
+
+static inline int
+dlfrz_glibc_elf_release_profile(const void *data, size_t elf_size,
+                                int *stable_minor_out,
+                                int *development_out)
+{
+    struct dlfrz_glibc_release_profile_state state;
+    int valid = dlfrz_glibc_elf_release_state(
+        data, elf_size, &state, stable_minor_out != NULL,
+        development_out != NULL);
+
     dlfrz_glibc_release_profile_state_finish(
         &state, stable_minor_out, development_out);
-    return 0;
+    return valid;
+}
+
+/* The release whose behavior a development snapshot is known to share, or -1.
+ * A snapshot after 2.N may already behave like 2.N+1.  The last behavior
+ * which the loader selects by release arrived in 2.43, so any later snapshot
+ * is unambiguous; its layout is never taken from a table. */
+#define DLFRZ_GLIBC_SNAPSHOT_MINOR_MIN 43
+
+static inline int
+dlfrz_glibc_elf_snapshot_minor(const void *data, size_t elf_size)
+{
+    struct dlfrz_glibc_release_profile_state state;
+
+    if (!dlfrz_glibc_elf_release_state(data, elf_size, &state, 0, 1) ||
+        !state.development ||
+        state.development_minor < DLFRZ_GLIBC_SNAPSHOT_MINOR_MIN)
+        return -1;
+    return state.development_minor;
 }
 
 /* glibc development snapshots can retain a stable release's size tuple while

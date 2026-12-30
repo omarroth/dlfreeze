@@ -686,6 +686,14 @@ static int patch_x86_cpu_contract(uint8_t *elf, size_t elf_size,
     return 0;
 }
 
+/* Change the published size to an unlisted one and also take away a callback
+ * relocation, so that the layout can be neither looked up nor derived. */
+static int patch_unprovable_layout(uint8_t *elf, size_t elf_size)
+{
+    return remove_required_glro_relocation(elf, elf_size) == 0
+        ? patch_rtld_global_size(elf, elf_size) : -1;
+}
+
 static int patch_frozen_interp(uint8_t *map, size_t size, int operation)
 {
     struct dlfrz_footer *footer;
@@ -731,7 +739,7 @@ static int patch_frozen_interp(uint8_t *map, size_t size, int operation)
             return remove_stable_release_identity(
                 map + entries[i].data_offset,
                 (size_t)entries[i].data_size);
-        return patch_rtld_global_size(
+        return patch_unprovable_layout(
             map + entries[i].data_offset,
             (size_t)entries[i].data_size);
     }
@@ -4912,6 +4920,8 @@ int main(int argc, char **argv)
         return selftest();
     if (argc == 3 && strcmp(argv[1], "--elf") == 0)
         return patch_file(argv[2], 0);
+    if (argc == 3 && strcmp(argv[1], "--elf-unprovable") == 0)
+        return patch_mapped_file(argv[2], patch_unprovable_layout);
     if (argc == 3 && strcmp(argv[1], "--cache-add-tag2") == 0)
         return patch_mapped_file(argv[2], patch_cache_tag2_map);
     if (argc == 4 && strcmp(argv[1], "--frozen-cache-path") == 0)
@@ -5002,6 +5012,7 @@ int main(int argc, char **argv)
         return validate_dlfcn_hook_file(argv[3], argv[2]);
     fprintf(stderr,
             "usage: %s --selftest | --elf FILE | --frozen FILE | "
+            "--elf-unprovable FILE | "
             "--cache-add-tag2 FILE | --frozen-cache-path PATH FILE | "
             "--release-mismatch FILE | --frozen-release-missing FILE | "
             "--frozen-reloc-missing FILE | --elf-reloc-missing FILE | "
