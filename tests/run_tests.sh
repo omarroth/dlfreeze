@@ -35369,17 +35369,49 @@ __attribute__((constructor)) static void add(void) { (*pointer)++; }
 int image_library_value(int value) { return *pointer * value; }
 int image_library_add(int value) { return image_library_tls += value; }
 C
-    echo 'int image_shared_value(void) { return 100; }' >"$root/dep.c"
+    # Its relocated memory can be saved: pointers on several pages, one which
+    # another library can redirect, and a function chosen when it is opened.
+    cat > "$root/dep.c" <<'C'
+#include <stdlib.h>
+#define TEN(x) x, x, x, x, x, x, x, x, x, x
+#define HUNDRED(x) TEN(x), TEN(x), TEN(x), TEN(x), TEN(x), \
+                   TEN(x), TEN(x), TEN(x), TEN(x), TEN(x)
+extern int image_library_value(int);
+int image_shared_value(void) { return 100; }
+static int one = 1;
+static int *pointers[] = {
+    HUNDRED(&one), HUNDRED(&one), HUNDRED(&one), HUNDRED(&one), HUNDRED(&one),
+    HUNDRED(&one), HUNDRED(&one), HUNDRED(&one), HUNDRED(&one), HUNDRED(&one),
+};
+static int (*volatile shared)(void) = image_shared_value;
+static int (*volatile library)(int) = image_library_value;
+#if defined(__GLIBC__)
+static int chosen(void) { return 20000; }
+static int (*choose(void))(void) { return chosen; }
+int image_chosen(void) __attribute__((ifunc("choose")));
+#else
+int image_chosen(void) { return 20000; }
+#endif
+int image_dep_value(void)
+{
+    int sum = 0;
+
+    for (size_t i = 0; i < sizeof(pointers) / sizeof(pointers[0]); i++)
+        sum += (*pointers[i])++ > 0;
+    return sum + shared() + library(3) + image_chosen();
+}
+C
     echo 'int image_shared_value(void) { return 200; }' >"$root/other.c"
     cat > "$root/plugin.c" <<'C'
 extern __thread int image_library_tls;
 extern int image_shared_value(void);
+extern int image_dep_value(void);
 extern int image_library_value(int);
 extern int image_absent(void) __attribute__((weak));
 int image_plugin_call(void)
 {
     return image_shared_value() + image_library_value(1) +
-        image_library_tls * 1000 + (image_absent ? 1 : 0);
+        image_dep_value() + image_library_tls * 1000 + (image_absent ? 1 : 0);
 }
 C
     if ! gcc -shared -fPIC -O2 -o "$root/libimage.so" "$root/library.c" ||

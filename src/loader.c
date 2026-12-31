@@ -685,6 +685,8 @@ struct startup_capture {
     int active;
     int failed;
     int recording;                   /* note resolver calls, do not make them */
+    const struct loaded_obj **descriptions;  /* g_dlopen_descriptions to be */
+    struct loaded_obj *description_space;    /* one for each manifest entry */
     int fd;
     uint64_t file_offset;
     uint8_t seed[16];
@@ -17062,6 +17064,21 @@ struct dlopen_prediction_object {
     uint32_t manifest_index_plus_one;
     uint32_t symbol_count;
     const uint32_t *symbols;       /* DLOPEN_PREDICTION_*, by symbol index */
+    const struct dlopen_prediction_pages *pages;   /* NULL if not saved */
+};
+/* What relocating one object does to its memory.  The resolvers to call for
+ * symbols, those for the object's own functions, the changed runs and their
+ * new contents follow in this order. */
+struct dlopen_prediction_run {
+    uint64_t address;
+    uint64_t size;
+};
+struct dlopen_prediction_pages {
+    uint32_t symbol_resolver_count;
+    uint32_t own_resolver_count;
+    uint32_t run_count;
+    uint32_t reserved;
+    uint64_t size;                 /* of all this */
 };
 struct dlopen_prediction {
     const struct dlopen_prediction *next;
@@ -17079,6 +17096,9 @@ struct dlopen_prediction {
 #define DLOPEN_PREDICTION_PLACE_MAX \
     (UINT32_MAX >> DLOPEN_PREDICTION_INDEX_BITS)
 static const struct dlopen_prediction *g_dlopen_predictions;
+/* The description of each embedded library which was opened while packing, as
+ * it was before anything depended on other objects.  By manifest index. */
+static const struct loaded_obj *const *g_dlopen_descriptions;
 static int g_startup_object_count;
 
 struct dl_load_transaction {
@@ -27310,6 +27330,54 @@ static const ElfW(Sym) *dlopen_predicted_definition(
         return &owner->dynsym[index];
     }
     return NULL;
+}
+
+static void invoke_saved_resolvers(
+    const struct dlfrz_image_resolver *resolvers, size_t count)
+{
+    for (size_t i = 0; i < count; i++)
+        relocation_store_word(
+            (void *)(uintptr_t)resolvers[i].slot,
+            arch_invoke_ifunc((uintptr_t)resolvers[i].function) +
+                resolvers[i].addend);
+}
+
+/* Return the saved memory of an object which is being opened, if any. */
+static const struct dlopen_prediction_pages *dlopen_predicted_pages(
+    const struct loaded_obj *obj)
+{
+    const struct dlopen_prediction *prediction = g_dl_transaction.prediction;
+
+    if (!prediction || obj->frozen_manifest_index_plus_one == 0 ||
+        obj < &g_all_objs[g_dl_transaction.start_nobj] ||
+        obj >= &g_all_objs[g_nobj] || obj->lazy_plt)
+        return NULL;
+    for (uint16_t i = 0; i < prediction->object_count; i++)
+        if (prediction->objects[i].manifest_index_plus_one ==
+                obj->frozen_manifest_index_plus_one)
+            return prediction->objects[i].pages;
+    return NULL;
+}
+
+static const struct dlfrz_image_resolver *dlopen_prediction_resolvers(
+    const struct dlopen_prediction_pages *pages)
+{
+    return (const struct dlfrz_image_resolver *)(pages + 1);
+}
+
+static const struct dlopen_prediction_run *dlopen_prediction_runs(
+    const struct dlopen_prediction_pages *pages)
+{
+    return (const struct dlopen_prediction_run *)(
+        dlopen_prediction_resolvers(pages) +
+        pages->symbol_resolver_count + pages->own_resolver_count);
+}
+
+static int dlopen_prediction_has_resolvers(
+    const struct dlopen_prediction_pages *pages)
+{
+    return pages->symbol_resolver_count != 0 ||
+           pages->own_resolver_count != 0;
 }
 
 /* The startup objects of one artifact always have the same table index. */
@@ -39009,6 +39077,21 @@ static int publish_loaded_dynamic_semantics(
     return 0;
 }
 
+/* Whether the PLT of an object whose dynamic section was admitted is bound at
+ * the first call.  This depends on how the object is being opened. */
+static int object_binds_lazily(const struct loaded_obj *obj,
+                               const struct dlfrz_lib_meta *meta)
+{
+    return !g_is_musl_runtime && obj->jmprel_count != 0 &&
+        (meta->flags & LDR_FLAG_INTERP) == 0 &&
+        ((meta->flags & LDR_FLAG_DLOPEN) == 0 ||
+         ((meta->flags & LDR_FLAG_DLOPEN_EARLY) != 0 &&
+          !g_dl_transaction.active) ||
+         (g_dl_transaction.active && g_dl_transaction.lazy_binding)) &&
+        (obj->admitted_dynamic_flags & DLFRZ_DF_BIND_NOW) == 0 &&
+        (obj->admitted_dynamic_flags_1 & DLFRZ_DF_1_NOW) == 0;
+}
+
 static int parse_dynamic(struct loaded_obj *obj,
                          const struct dlfrz_lib_meta *meta)
 {
@@ -39522,14 +39605,7 @@ static int parse_dynamic(struct loaded_obj *obj,
             dynamic_flags, dynamic_flags_1) < 0)
         return -1;
     obj->pltgot_vaddr = have_pltgot ? pltgot : 0;
-    obj->lazy_plt = !g_is_musl_runtime && obj->jmprel_count != 0 &&
-        (meta->flags & LDR_FLAG_INTERP) == 0 &&
-        ((meta->flags & LDR_FLAG_DLOPEN) == 0 ||
-         ((meta->flags & LDR_FLAG_DLOPEN_EARLY) != 0 &&
-          !g_dl_transaction.active) ||
-         (g_dl_transaction.active && g_dl_transaction.lazy_binding)) &&
-        (dynamic_flags & DLFRZ_DF_BIND_NOW) == 0 &&
-        (dynamic_flags_1 & DLFRZ_DF_1_NOW) == 0;
+    obj->lazy_plt = object_binds_lazily(obj, meta);
     return 0;
 }
 
@@ -48984,8 +49060,32 @@ static void dl_release_file_image(struct loaded_obj *obj)
     obj->runtime_file_image_size = 0;
 }
 
+/* The tables of a saved description belong to the image, and the next object
+ * which is made from that description needs them. */
+static void dl_disown_description_tables(struct loaded_obj *obj)
+{
+    void **const mappings[] = {
+        &obj->runtime_version_mapping,
+        &obj->runtime_symbol_name_mapping,
+        &obj->runtime_sparse_name_mapping,
+        &obj->runtime_version_name_mapping,
+        &obj->runtime_dynamic_semantic_mapping,
+        &obj->runtime_relocation_mapping,
+    };
+    const uint32_t index = obj->frozen_manifest_index_plus_one;
+
+    if (!g_dlopen_descriptions || index == 0 ||
+        !g_dlopen_descriptions[index - 1])
+        return;
+    for (size_t i = 0; i < sizeof(mappings) / sizeof(mappings[0]); i++)
+        if (startup_arena_contains(*mappings[i]))
+            *mappings[i] = NULL;
+}
+
 static void dl_release_runtime_mapping(struct loaded_obj *obj)
 {
+    if (obj)
+        dl_disown_description_tables(obj);
     /* Revoke direct-dereference proofs before their backing reservation can
      * disappear.  Runtime unload is serialized, but this ordering also keeps
      * failure cleanup from leaving a transient stale proof. */
@@ -49966,10 +50066,37 @@ static void dl_transaction_gate_signal_stage(const char *stage)
 }
 #endif
 
+/* Do at once what relocating the object would do in one pass. */
+static void dlopen_apply_predicted_pages(
+    struct loaded_obj *obj, const struct dlopen_prediction_pages *pages,
+    enum relocation_pass pass)
+{
+    const struct dlfrz_image_resolver *resolvers =
+        dlopen_prediction_resolvers(pages);
+    const struct dlopen_prediction_run *runs = dlopen_prediction_runs(pages);
+    const uint8_t *contents = (const uint8_t *)(runs + pages->run_count);
+
+    if (pass == RELOC_PASS_ORDINARY) {
+        for (uint32_t i = 0; i < pages->run_count; i++) {
+            memcpy((void *)(uintptr_t)runs[i].address, contents,
+                   (size_t)runs[i].size);
+            contents += runs[i].size;
+        }
+        if (obj->relr_count != 0)
+            obj->relr_replay_state = LOADED_RELR_REPLAYED;
+    } else if (pass == RELOC_PASS_IFUNC) {
+        invoke_saved_resolvers(resolvers, pages->symbol_resolver_count);
+    } else if (pass == RELOC_PASS_IRELATIVE) {
+        invoke_saved_resolvers(resolvers + pages->symbol_resolver_count,
+                               pages->own_resolver_count);
+    }
+}
+
 static int dl_transaction_commit(void)
 {
     struct lazy_plt_now_plan lazy_now_plan;
     struct loaded_obj *pending[MAX_TOTAL_OBJS];
+    const struct dlopen_prediction_pages *saved[MAX_TOTAL_OBJS];
     struct loaded_obj *scope_root;
     uint8_t dormant_pending[MAX_TOTAL_OBJS];
     uint8_t scope_members[MAX_TOTAL_OBJS];
@@ -50052,14 +50179,21 @@ static int dl_transaction_commit(void)
      * relocation.  A dependency may resolve an undefined symbol from a
      * later sibling in the requester's DT_NEEDED list. */
     clear_resolution_caches();
-    if (preflight_resolver_relocation_destinations(
-            g_all_objs + g_dl_transaction.start_nobj,
-            g_nobj - g_dl_transaction.start_nobj,
-            g_all_objs, g_nobj,
-            &irreversible_effects_possible) < 0) {
-        dl_set_error("dlopen dependency graph",
-                     ": resolver relocation targets PT_TLS");
-        return -1;
+    for (int i = start_nobj; i < g_nobj; i++) {
+        int object_has_resolvers = 0;
+
+        saved[i] = dlopen_predicted_pages(&g_all_objs[i]);
+        if (saved[i])
+            object_has_resolvers = dlopen_prediction_has_resolvers(saved[i]);
+        else if (preflight_resolver_relocation_destinations(
+                     &g_all_objs[i], 1, g_all_objs, g_nobj,
+                     &object_has_resolvers) < 0) {
+            dl_set_error("dlopen dependency graph",
+                         ": resolver relocation targets PT_TLS");
+            return -1;
+        }
+        if (object_has_resolvers)
+            irreversible_effects_possible = 1;
     }
     for (int i = 0; i < start_nobj; i++) {
         int object_has_resolvers = 0;
@@ -50079,6 +50213,8 @@ static int dl_transaction_commit(void)
     for (size_t i = 0; i < count; i++) {
         struct loaded_obj *obj = pending[i];
 
+        if (saved[obj - g_all_objs])
+            continue;
         if (preseed_rtld_got(obj, g_all_objs, g_nobj) < 0) {
             dl_set_error(obj->name ? obj->name : "dlopen object",
                          ": malformed relocation metadata");
@@ -50088,6 +50224,11 @@ static int dl_transaction_commit(void)
     for (size_t i = 0; i < count; i++) {
         struct loaded_obj *obj = pending[i];
 
+        if (saved[obj - g_all_objs]) {
+            dlopen_apply_predicted_pages(obj, saved[obj - g_all_objs],
+                                         RELOC_PASS_ORDINARY);
+            continue;
+        }
         if (apply_all_relocs(obj, g_all_objs, g_nobj,
                              RELOC_PASS_ORDINARY) < 0) {
             dl_set_error(obj->name ? obj->name : "dlopen object",
@@ -50098,6 +50239,8 @@ static int dl_transaction_commit(void)
     for (size_t i = 0; i < count; i++) {
         struct loaded_obj *obj = pending[i];
 
+        if (saved[obj - g_all_objs])
+            continue;
         if (apply_all_relocs(obj, g_all_objs, g_nobj,
                              RELOC_PASS_COPY) < 0) {
             dl_set_error(obj->name ? obj->name : "dlopen object",
@@ -50233,6 +50376,11 @@ static int dl_transaction_commit(void)
     for (size_t i = 0; i < count; i++) {
         struct loaded_obj *obj = pending[i];
 
+        if (saved[obj - g_all_objs]) {
+            dlopen_apply_predicted_pages(obj, saved[obj - g_all_objs],
+                                         RELOC_PASS_IFUNC);
+            continue;
+        }
         if (apply_all_relocs(obj, g_all_objs, g_nobj,
                              RELOC_PASS_IFUNC) < 0) {
             dl_set_error(obj->name ? obj->name : "dlopen object",
@@ -50261,6 +50409,11 @@ static int dl_transaction_commit(void)
     for (size_t i = 0; i < count; i++) {
         struct loaded_obj *obj = pending[i];
 
+        if (saved[obj - g_all_objs]) {
+            dlopen_apply_predicted_pages(obj, saved[obj - g_all_objs],
+                                         RELOC_PASS_IRELATIVE);
+            continue;
+        }
         if (apply_all_relocs(obj, g_all_objs, g_nobj,
                              RELOC_PASS_IRELATIVE) < 0) {
             dl_set_error(obj->name ? obj->name : "dlopen object",
@@ -50864,6 +51017,44 @@ static struct loaded_obj *load_elf_from_file_fd(
     return obj;
 }
 
+/* Keep what is known about an embedded object which was just examined.  It is
+ * always mapped at the same address, so this holds in every process. */
+static void startup_save_description(const struct loaded_obj *obj,
+                                     uint32_t mi)
+{
+    struct loaded_obj *copy;
+
+    if (g_capture.descriptions[mi])
+        return;
+    copy = &g_capture.description_space[mi];
+    ldr_memcpy(copy, obj, sizeof(*copy));
+    copy->runtime_reservation = NULL;
+    copy->runtime_reservation_size = 0;
+    copy->runtime_phdr_mapping = NULL;
+    copy->runtime_phdr_mapping_size = 0;
+    g_capture.descriptions[mi] = copy;
+}
+
+/* Describe an object which was just mapped, but keep its own mappings. */
+static void dl_restore_object_description(
+    struct loaded_obj *obj, const struct loaded_obj *description)
+{
+    const ElfW(Phdr) *phdr = obj->phdr;
+    const ElfW(Phdr) *public_phdr = obj->public_phdr;
+    void *reservation = obj->runtime_reservation;
+    size_t reservation_size = obj->runtime_reservation_size;
+    void *phdr_mapping = obj->runtime_phdr_mapping;
+    size_t phdr_mapping_size = obj->runtime_phdr_mapping_size;
+
+    ldr_memcpy(obj, description, sizeof(*obj));
+    obj->phdr = phdr;
+    obj->public_phdr = public_phdr;
+    obj->runtime_reservation = reservation;
+    obj->runtime_reservation_size = reservation_size;
+    obj->runtime_phdr_mapping = phdr_mapping;
+    obj->runtime_phdr_mapping_size = phdr_mapping_size;
+}
+
 /* Pseudo-handle for dlopen(NULL) — search all loaded objects */
 #define DL_GLOBAL_HANDLE ((void *)(uintptr_t)1)
 
@@ -50944,20 +51135,25 @@ static struct loaded_obj *load_embedded_object(
     }
     dl_transaction_note_mapping(idx);
 
+    const struct loaded_obj *description =
+        g_dlopen_descriptions ? g_dlopen_descriptions[mi] : NULL;
+
+    if (description)
+        dl_restore_object_description(obj, description);
     obj->name     = ename;
     obj->flags    = emeta->flags;
     obj->map_start = obj->base + page_floor(emeta->vaddr_lo);
     obj->map_end   = obj->base + emeta->vaddr_hi;
     obj->map_contiguous = loaded_obj_mapping_is_contiguous(obj);
 
-    int unwind_status = discover_unwind_segments(obj);
+    int unwind_status = description ? 0 : discover_unwind_segments(obj);
     if (unwind_status < 0) {
         dl_set_error(ename, unwind_status == UNWIND_SEGMENT_BAD_EH_FRAME
                                 ? ": malformed PT_GNU_EH_FRAME"
                                 : ": malformed PT_GNU_SFRAME");
         return NULL;
     }
-    if (revalidate_loaded_gnu_properties(obj) < 0 ||
+    if ((!description && revalidate_loaded_gnu_properties(obj) < 0) ||
         !late_gnu_properties_admitted(obj)) {
         dl_set_error(ename, ": unsupported GNU property contract");
         return NULL;
@@ -50974,26 +51170,31 @@ static struct loaded_obj *load_embedded_object(
     struct dlfrz_lib_meta *meta = &g_dl_metas[idx];
     *meta = *emeta;
 
-    if (parse_dynamic(obj, meta) < 0) {
+    if (description) {
+        obj->lazy_plt = object_binds_lazily(obj, meta);
+    } else if (parse_dynamic(obj, meta) < 0) {
         dl_set_error(ename, ": malformed dynamic metadata");
         return NULL;
     }
     if (dl_lazy_dynamic_flags_admitted(obj, ename) < 0)
         return NULL;
-    if (validate_object_relocations(obj) < 0) {
+    if (!description && validate_object_relocations(obj) < 0) {
         dl_set_error(ename, ": malformed relocation metadata");
         return NULL;
     }
-    if (!g_is_musl_runtime &&
+    if (!description && !g_is_musl_runtime &&
         loaded_object_requires_native_glibc_gmon(obj)) {
         dl_set_error(ename,
                      ": glibc gmon profiling requires the native loader");
         return NULL;
     }
-    if (discover_tls_template(obj, obj->phdr, obj->phdr_num) < 0) {
+    if (!description &&
+        discover_tls_template(obj, obj->phdr, obj->phdr_num) < 0) {
         dl_set_error(ename, ": malformed TLS program header");
         return NULL;
     }
+    if (g_capture.descriptions)
+        startup_save_description(obj, mi);
     /* Bump count so symbol resolution includes this object */
     g_nobj = idx + 1;
     if (dl_assign_new_object_scope(obj) < 0) {
@@ -54572,18 +54773,6 @@ static void startup_relocate_resolvers(const struct startup_plan *plan)
     }
 }
 
-static void startup_replay_resolvers(const struct startup_plan *plan)
-{
-    for (size_t i = 0; i < plan->resolver_count; i++) {
-        const struct dlfrz_image_resolver *resolver = &plan->resolvers[i];
-
-        relocation_store_word(
-            (void *)(uintptr_t)resolver->slot,
-            arch_invoke_ifunc((uintptr_t)resolver->function) +
-                resolver->addend);
-    }
-}
-
 /* Start the program whose objects are mapped and described by g_all_objs.
  * Returns only if it fails before the target's thread pointer is live. */
 static int start_prepared_program(const struct startup_plan *plan)
@@ -54687,7 +54876,7 @@ static int start_prepared_program(const struct startup_plan *plan)
     }
     notify_application_started_or_exit(&handoff_fd);
     if (plan->restored)
-        startup_replay_resolvers(plan);
+        invoke_saved_resolvers(plan->resolvers, plan->resolver_count);
     else
         startup_relocate_resolvers(plan);
 
@@ -55613,6 +55802,16 @@ static void *startup_table_add(struct startup_table_builder *tables,
     return result;
 }
 
+/* Take back the table which was added last. */
+static void startup_table_drop(struct startup_table_builder *tables,
+                               const void *table)
+{
+    const size_t start = (size_t)((const uint8_t *)table - tables->base);
+
+    memset(tables->base + start, 0, tables->used - start);
+    tables->used = start;
+}
+
 /* Record what one object which was just mapped would bind to. */
 static const uint32_t *startup_predict_symbols(
     struct startup_table_builder *tables,
@@ -55679,6 +55878,265 @@ static const uint32_t *startup_predict_symbols(
     return symbols;
 }
 
+/* Whether relocating an object which was just mapped, whose symbols resolve
+ * as given, does nothing but write the same values in every process. */
+static int startup_relocations_are_plain(
+    struct loaded_obj *obj, const uint32_t *symbols, uint32_t symbol_count)
+{
+    if (obj->tls.memsz != 0 || obj->lazy_plt)
+        return 0;
+    for (enum loaded_rela_table table = LOADED_RELA_DYNAMIC;
+         table < LOADED_RELA_TABLE_COUNT; table++) {
+        size_t count = loaded_rela_table_count(obj, table);
+
+        for (size_t i = 0; i < count; i++) {
+            ElfW(Rela) relocation;
+            uint32_t type;
+            uint32_t index;
+
+            if (!loaded_rela_read(obj, table, i, &relocation))
+                return 0;
+            type = ELFW(R_TYPE)(relocation.r_info);
+            index = ELFW(R_SYM)(relocation.r_info);
+            if (type == 0 || type == ARCH_RELOC_RELATIVE ||
+                type == ARCH_RELOC_IRELATIVE)
+                continue;
+            if (type != ARCH_RELOC_ABS && type != ARCH_RELOC_GLOB_DAT &&
+                type != ARCH_RELOC_JUMP_SLOT)
+                return 0;
+            if (index == 0)
+                continue;
+            if (index >= obj->dynsym_count ||
+                relocation_resolves_gnu_unique(obj, index, g_all_objs,
+                                               g_nobj))
+                return 0;
+            if ((index >= symbol_count || symbols[index] == 0) &&
+                ELFW(ST_BIND)(obj->dynsym[index].st_info) != STB_WEAK &&
+                lookup_relocation_special(obj, index, g_all_objs,
+                                          g_nobj, 0) == 0)
+                return 0;
+        }
+    }
+    return 1;
+}
+
+/* Find the next page, or part of one, of a writable segment whose memory is
+ * not what the file holds.  Begin at *OFFSET into the segment. */
+static size_t startup_changed_part(
+    const struct loaded_obj *obj, const uint8_t *file,
+    const ElfW(Phdr) *segment, uint64_t *offset)
+{
+    const uint8_t *memory =
+        (const uint8_t *)(uintptr_t)(obj->base + segment->p_vaddr);
+
+    while (*offset < segment->p_memsz) {
+        const uint64_t start = *offset;
+        const uint64_t address = obj->base + segment->p_vaddr + start;
+        uint64_t size = g_page_size - (address & (g_page_size - 1));
+        uint64_t stored = 0;
+
+        if (size > segment->p_memsz - start)
+            size = segment->p_memsz - start;
+        if (start < segment->p_filesz) {
+            stored = segment->p_filesz - start;
+            if (stored > size)
+                stored = size;
+        }
+        if (memcmp(memory + start, file + segment->p_offset + start,
+                   (size_t)stored) != 0 ||
+            !startup_bytes_are_zero(memory + start + stored,
+                                    (size_t)(size - stored)))
+            return (size_t)size;
+        *offset += size;
+    }
+    return 0;
+}
+
+/* Relocate an object which was just mapped, except for what calls into the
+ * target, and save the memory which that changes. */
+static const struct dlopen_prediction_pages *startup_predict_pages(
+    struct startup_table_builder *tables, struct loaded_obj *obj,
+    const uint32_t *symbols, uint32_t symbol_count)
+{
+    /* Leave most of the space for symbols, which help more objects. */
+    const size_t limit = tables->capacity / 2;
+    const struct dlfrz_entry *entry =
+        &g_frozen_entries[obj->frozen_manifest_index_plus_one - 1];
+    const uint8_t *file =
+        g_frozen_mem + (size_t)(entry->data_offset - g_frozen_mem_foff);
+    struct dlopen_prediction_pages *pages = NULL;
+    const struct startup_capture capture = g_capture;
+    const size_t unique_count = g_gnu_unique_count;
+    struct dlfrz_image_resolver *resolvers = NULL;
+    size_t resolver_space = obj->rela_count + obj->jmprel_count;
+    size_t symbol_resolvers = 0;
+    size_t own_resolvers = 0;
+    int has_resolvers = 0;
+    int relocated;
+
+    if (!startup_relocations_are_plain(obj, symbols, symbol_count) ||
+        preflight_resolver_relocation_destinations(
+            obj, 1, g_all_objs, g_nobj, &has_resolvers) < 0)
+        return NULL;
+    for (uint16_t i = 0; i < obj->phdr_num; i++) {
+        uint64_t offset = 0;
+
+        if (obj->phdr[i].p_type == PT_LOAD &&
+            (obj->phdr[i].p_flags & PF_W) != 0 &&
+            startup_changed_part(obj, file, &obj->phdr[i], &offset) != 0)
+            return NULL;
+    }
+    g_capture.recording = 0;
+    relocated = preseed_rtld_got(obj, g_all_objs, g_nobj) == 0 &&
+        apply_all_relocs(obj, g_all_objs, g_nobj, RELOC_PASS_ORDINARY) == 0;
+    g_capture.recording = 1;
+    if (!relocated || g_capture.resolver_count != capture.resolver_count ||
+        g_gnu_unique_count != unique_count)
+        return NULL;
+    for (int pass = 0; pass < 2; pass++) {
+        struct dlopen_prediction_run *run = NULL;
+        uint8_t *contents = NULL;
+        uint64_t run_end = 0;
+        uint64_t total = 0;
+        uint32_t runs = 0;
+
+        if (pass) {
+            run = (struct dlopen_prediction_run *)(uintptr_t)
+                dlopen_prediction_runs(pages);
+            contents = (uint8_t *)(run + pages->run_count);
+        }
+        for (uint16_t i = 0; i < obj->phdr_num; i++) {
+            const ElfW(Phdr) *segment = &obj->phdr[i];
+            uint64_t offset = 0;
+            size_t size;
+
+            if (segment->p_type != PT_LOAD || !(segment->p_flags & PF_W))
+                continue;
+            while ((size = startup_changed_part(obj, file, segment,
+                                                &offset)) != 0) {
+                const uint64_t address =
+                    obj->base + segment->p_vaddr + offset;
+
+                if (runs == 0 || address != run_end) {
+                    if (pass)
+                        run[runs].address = address;
+                    runs++;
+                }
+                if (pass) {
+                    run[runs - 1].size += size;
+                    memcpy(contents + total,
+                           (const void *)(uintptr_t)address, size);
+                }
+                run_end = address + size;
+                total += size;
+                offset += size;
+            }
+        }
+        if (pass == 0) {
+            const size_t space = has_resolvers ? resolver_space : 0;
+            const size_t bytes = sizeof(*pages) +
+                space * sizeof(*resolvers) + runs * sizeof(*run) +
+                (size_t)total;
+
+            if (tables->used > limit || bytes > limit - tables->used)
+                return NULL;
+            pages = startup_table_add(tables, 1, bytes);
+            if (!pages)
+                return NULL;
+            pages->run_count = runs;
+            if (space) {
+                /* Noting a resolver leaves its slot as it is. */
+                resolvers = startup_scratch(space * sizeof(*resolvers));
+                g_capture.resolvers = resolvers;
+                g_capture.resolver_count = 0;
+                g_capture.resolver_capacity = space;
+                relocated = apply_all_relocs(obj, g_all_objs, g_nobj,
+                                             RELOC_PASS_IFUNC) == 0;
+                symbol_resolvers = g_capture.resolver_count;
+                relocated = relocated &&
+                    apply_all_relocs(obj, g_all_objs, g_nobj,
+                                     RELOC_PASS_IRELATIVE) == 0;
+                own_resolvers =
+                    g_capture.resolver_count - symbol_resolvers;
+                relocated = relocated && !g_capture.pending_resolver &&
+                    !g_capture.failed;
+                g_capture.resolvers = capture.resolvers;
+                g_capture.resolver_count = capture.resolver_count;
+                g_capture.resolver_capacity = capture.resolver_capacity;
+                g_capture.pending_resolver = capture.pending_resolver;
+                g_capture.failed = capture.failed;
+                if (relocated)
+                    memcpy(pages + 1, resolvers,
+                           (symbol_resolvers + own_resolvers) *
+                               sizeof(*resolvers));
+                (void)arch_raw_syscall2(
+                    SYS_munmap, (long)resolvers,
+                    (long)(space * sizeof(*resolvers)));
+                if (!relocated) {
+                    startup_table_drop(tables, pages);
+                    return NULL;
+                }
+            }
+            pages->symbol_resolver_count = (uint32_t)symbol_resolvers;
+            pages->own_resolver_count = (uint32_t)own_resolvers;
+            pages->size = bytes -
+                (space - symbol_resolvers - own_resolvers) *
+                    sizeof(*resolvers);
+            tables->used = (size_t)((uint8_t *)pages - tables->base) +
+                (size_t)((pages->size + 7) & ~UINT64_C(7));
+        }
+    }
+    return pages;
+}
+
+/* Another library may have brought the same object with the same result. */
+static const struct dlopen_prediction_pages *startup_share_pages(
+    struct startup_table_builder *tables,
+    const struct dlopen_prediction *predictions, uint32_t manifest_index,
+    const struct dlopen_prediction_pages *pages)
+{
+    for (; pages && predictions; predictions = predictions->next)
+        for (uint16_t i = 0; i < predictions->object_count; i++) {
+            const struct dlopen_prediction_pages *other =
+                predictions->objects[i].pages;
+
+            if (!other || other->size != pages->size ||
+                predictions->objects[i].manifest_index_plus_one !=
+                    manifest_index ||
+                memcmp(other, pages, (size_t)pages->size) != 0)
+                continue;
+            startup_table_drop(tables, pages);
+            return other;
+        }
+    return pages;
+}
+
+/* Fill what was unmapped again since the arena grew past START, so that few
+ * mappings cover the read-only tables between.  An empty page would get a
+ * mapping of its own. */
+static void startup_fill_holes(uintptr_t start)
+{
+    const size_t page_size = (size_t)g_page_size;
+
+    for (uintptr_t page = start; page < g_capture.arena_next;
+         page += page_size) {
+        uint8_t *mapping = mmap((void *)page, page_size,
+                                PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS |
+                                    MAP_FIXED_NOREPLACE, -1, 0);
+
+        if (mapping == MAP_FAILED)
+            continue;
+        if (mapping != (uint8_t *)page) {
+            (void)munmap(mapping, page_size);
+            continue;
+        }
+        mapping[0] = 1;
+        if (mprotect(mapping, page_size, PROT_READ) < 0)
+            startup_capture_fail("cannot protect memory");
+    }
+}
+
 /* Open every library which was seen being opened, note what its symbols
  * resolve to, and take it back without running any of its code. */
 static void startup_predict_dlopen(int nobj)
@@ -55688,12 +56146,25 @@ static void startup_predict_dlopen(int nobj)
         (DLFRZ_IMAGE_ARENA_END - DLFRZ_IMAGE_ARENA_START) / 2;
     struct startup_table_builder tables = { .capacity = 64U << 20 };
     struct dlopen_prediction *first = NULL;
+    const int demand_fill = g_symbol_name_demand_fill;
+    const int names_sealed = g_symbol_names_sealed;
+    const uintptr_t arena_start = g_capture.arena_next;
+    const struct loaded_obj **descriptions;
     uint8_t *kept;
 
     if (g_frozen_num_entries == 0)
         return;
     tables.base = startup_scratch(tables.capacity);
     g_startup_object_count = nobj;
+    /* Describe the objects as they will be described at run time, when other
+     * threads may be looking symbols up. */
+    g_symbol_name_demand_fill = 0;
+    g_symbol_names_sealed = 1;
+    g_capture.descriptions = startup_scratch(
+        g_frozen_num_entries * sizeof(*g_capture.descriptions));
+    g_capture.description_space = startup_scratch(
+        g_frozen_num_entries * sizeof(*g_capture.description_space));
+    g_dlopen_descriptions = g_capture.descriptions;
     for (uint32_t mi = 0; mi < g_frozen_num_entries &&
              g_capture.arena_next < arena_limit; mi++) {
         const struct dl_rpath_scope *own = NULL;
@@ -55711,7 +56182,7 @@ static void startup_predict_dlopen(int nobj)
         if (!(g_frozen_metas[mi].flags & LDR_FLAG_DLOPEN) ||
             (g_frozen_metas[mi].flags & (LDR_FLAG_INTERP | LDR_FLAG_DATA)))
             continue;
-        dl_transaction_begin(0, 1);
+        dl_transaction_begin(0, 0);
         main_object = dl_main_object();
         known = main_object &&
             (g_is_musl_runtime
@@ -55763,6 +56234,12 @@ static void startup_predict_dlopen(int nobj)
                 if (!objects[i].symbols)
                     objects[i].symbol_count = 0;
             }
+            for (int i = 0; i < added; i++)
+                objects[i].pages = startup_share_pages(
+                    &tables, first, objects[i].manifest_index_plus_one,
+                    startup_predict_pages(
+                        &tables, &g_all_objs[nobj + i], objects[i].symbols,
+                        objects[i].symbol_count));
             prediction->root_manifest_index_plus_one = mi + 1;
             prediction->order_count = order_count;
             prediction->object_count = (uint16_t)added;
@@ -55773,6 +56250,21 @@ static void startup_predict_dlopen(int nobj)
         }
         dl_transaction_rollback();
     }
+    g_dlopen_descriptions = NULL;
+    descriptions = startup_table_add(&tables, g_frozen_num_entries,
+                                     sizeof(*descriptions));
+    for (uint32_t mi = 0; descriptions && mi < g_frozen_num_entries; mi++) {
+        struct loaded_obj *copy;
+
+        if (!g_capture.descriptions[mi])
+            continue;
+        copy = startup_table_add(&tables, 1, sizeof(*copy));
+        if (!copy)
+            break;
+        memcpy(copy, g_capture.descriptions[mi], sizeof(*copy));
+        descriptions[mi] = copy;
+    }
+    startup_fill_holes(arena_start);
     if (first) {
         kept = mmap(NULL, tables.used, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -55782,14 +56274,26 @@ static void startup_predict_dlopen(int nobj)
 #define STARTUP_KEPT(pointer) \
     ((void *)(kept + ((const uint8_t *)(pointer) - tables.base)))
         g_dlopen_predictions = STARTUP_KEPT(first);
+        if (descriptions) {
+            const struct loaded_obj **kept_descriptions =
+                STARTUP_KEPT(descriptions);
+
+            for (uint32_t mi = 0; mi < g_frozen_num_entries; mi++)
+                if (descriptions[mi])
+                    kept_descriptions[mi] = STARTUP_KEPT(descriptions[mi]);
+            g_dlopen_descriptions = kept_descriptions;
+        }
         while (first) {
             struct dlopen_prediction *copy = STARTUP_KEPT(first);
             struct dlopen_prediction_object *objects =
                 STARTUP_KEPT(first->objects);
 
-            for (uint16_t i = 0; i < first->object_count; i++)
+            for (uint16_t i = 0; i < first->object_count; i++) {
                 if (objects[i].symbols)
                     objects[i].symbols = STARTUP_KEPT(objects[i].symbols);
+                if (objects[i].pages)
+                    objects[i].pages = STARTUP_KEPT(objects[i].pages);
+            }
             copy->objects = objects;
             copy->order = STARTUP_KEPT(first->order);
             if (first->next)
@@ -55802,6 +56306,16 @@ static void startup_predict_dlopen(int nobj)
     }
     (void)arch_raw_syscall2(SYS_munmap, (long)tables.base,
                             (long)tables.capacity);
+    (void)arch_raw_syscall2(
+        SYS_munmap, (long)g_capture.descriptions,
+        (long)(g_frozen_num_entries * sizeof(*g_capture.descriptions)));
+    (void)arch_raw_syscall2(
+        SYS_munmap, (long)g_capture.description_space,
+        (long)(g_frozen_num_entries * sizeof(*g_capture.description_space)));
+    g_capture.descriptions = NULL;
+    g_capture.description_space = NULL;
+    g_symbol_name_demand_fill = demand_fill;
+    g_symbol_names_sealed = names_sealed;
     dl_clear_error();
     /* Object numbers used in the rehearsal will name other objects. */
     clear_resolution_caches();
