@@ -7403,17 +7403,20 @@ dlfrz_glibc_elf_release_profile(const void *data, size_t elf_size,
 /* The release whose behavior a development snapshot is known to share, or -1.
  * A snapshot after 2.N may already behave like 2.N+1.  The last behavior
  * which the loader selects by release arrived in 2.43, so any later snapshot
- * is unambiguous; its layout is never taken from a table. */
+ * is unambiguous; its layout is never taken from a table.  An earlier one is
+ * usable when those behaviors have been observed instead. */
 #define DLFRZ_GLIBC_SNAPSHOT_MINOR_MIN 43
 
 static inline int
-dlfrz_glibc_elf_snapshot_minor(const void *data, size_t elf_size)
+dlfrz_glibc_elf_snapshot_minor(const void *data, size_t elf_size,
+                               int observed)
 {
     struct dlfrz_glibc_release_profile_state state;
 
     if (!dlfrz_glibc_elf_release_state(data, elf_size, &state, 0, 1) ||
         !state.development ||
-        state.development_minor < DLFRZ_GLIBC_SNAPSHOT_MINOR_MIN)
+        state.development_minor <
+            (observed ? 34 : DLFRZ_GLIBC_SNAPSHOT_MINOR_MIN))
         return -1;
     return state.development_minor;
 }

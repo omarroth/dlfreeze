@@ -103,6 +103,10 @@ static void dep_snapshot_from_stat(struct dep_file_snapshot *snapshot,
     snapshot->valid = 1;
 }
 
+/* Set while resolving a library which the frozen program may never load: an
+ * incomplete closure then leaves the library out instead of failing. */
+static int closure_is_optional;
+
 static int dep_snapshot_matches_stat(
     const struct dep_file_snapshot *snapshot, const struct stat *st)
 {
@@ -2472,7 +2476,7 @@ static char *find_library(const char *name,
             /* glibc may admit a non-default cache entry here only after
              * classifying it against its private system-directory table.
              * Without that private table, either choice could be wrong. */
-            if (diagnostics)
+            if (diagnostics && !closure_is_optional)
                 fprintf(stderr,
                         "dlfreeze: uncaptured GNU DF_1_NODEFLIB cache lookup "
                         "cannot be classified safely: %s\n",
@@ -2500,7 +2504,7 @@ static char *find_library(const char *name,
             else
                 *lookup_result = LIBRARY_LOOKUP_INTERNAL;
         }
-        if (!diagnostics)
+        if (!diagnostics || closure_is_optional)
             return NULL;
         if (cache_status == GNU_CACHE_UNREADABLE)
             fprintf(stderr,
@@ -3101,10 +3105,11 @@ static int resolve_needed(struct elf_info *info, char *origin,
              deps->runtime_family != DEP_RUNTIME_MUSL))
             continue;
         if (strchr(name, '$')) {
-            fprintf(stderr,
-                    "dlfreeze: dynamic string tokens in DT_NEEDED names "
-                    "are unsupported: %s\n",
-                    name);
+            if (!closure_is_optional)
+                fprintf(stderr,
+                        "dlfreeze: dynamic string tokens in DT_NEEDED names "
+                        "are unsupported: %s\n",
+                        name);
             return -1;
         }
 
@@ -3122,9 +3127,10 @@ static int resolve_needed(struct elf_info *info, char *origin,
                            &logical_path, &snapshot);
         if (!path) {
             free(logical_path);
-            fprintf(stderr,
-                    "dlfreeze: required library not found or incompatible: %s\n",
-                    name);
+            if (!closure_is_optional)
+                fprintf(stderr,
+                        "dlfreeze: required library not found or "
+                        "incompatible: %s\n", name);
             return -1;
         }
         int identity_was_known =
@@ -4673,6 +4679,101 @@ static int inspect_dlopen_closure(
 
     *needs_early_out = needs_early;
     return 0;
+}
+
+/* Undo everything added past COUNT. */
+static void dep_list_truncate(struct dep_list *deps, int count)
+{
+    while (deps->count > count) {
+        struct resolved_lib *lib = &deps->libs[--deps->count];
+
+        free(lib->name);
+        free(lib->path);
+        free(lib->logical_path);
+        free(lib->dlopen_request);
+    }
+}
+
+int dep_add_included_library(struct dep_list *deps, const char *request)
+{
+    struct dep_file_snapshot snapshot = {0};
+    struct elf_info info = {0};
+    struct bfs_queue q;
+    const char *name;
+    char *path;
+    int previous_count;
+    int known;
+    int result = 0;
+
+    if (!deps || !request || request[0] != '/') {
+        errno = EINVAL;
+        return -1;
+    }
+    for (int i = 0; i < deps->count; i++)
+        if (deps->libs[i].dlopen_request &&
+            strcmp(deps->libs[i].dlopen_request, request) == 0)
+            return 1;
+    path = validated_candidate(request, deps, CANDIDATE_NON_GNU, NULL, NULL,
+                               &snapshot);
+    if (!path)
+        return 0;
+    known = dependency_snapshot_index(deps, &snapshot);
+    if (snapshot_is_interpreter(&snapshot, deps) ||
+        elf_parse_path_snapshot(path, &snapshot, &info, NULL) < 0)
+        goto out;
+    /* A program, or something else which dlopen would not accept. */
+    if (!info.is_dynamic || !info.is_pie || strchr(request, '$') ||
+        info.ei_class != deps->target_ei_class ||
+        info.e_machine != deps->target_e_machine ||
+        (known < 0 && ((info.interp && !info.soname) ||
+                       (info.flags_1 & DF_1_PIE))))
+        goto out;
+
+    if (bfs_init(&q) < 0) {
+        result = -1;
+        goto out;
+    }
+    previous_count = deps->count;
+    name = info.soname && info.soname[0] ? info.soname
+                                         : strrchr(request, '/') + 1;
+    result = dep_list_add(deps, name, path, request, &snapshot, 1, 1, 1, 0,
+                          request);
+    if (result < 0)
+        goto out_queue;
+    result = 1;
+    if (known < 0) {
+        int early = 1;
+
+        closure_is_optional = 1;
+        if (bfs_push(&q, path, request, &snapshot, NULL) == 0 &&
+            resolve_dlopen_dependency_queue(deps, &q) == 0) {
+            unsigned char *closure = calloc((size_t)deps->count, 1);
+            struct closure_queue_item *queue =
+                calloc((size_t)deps->count, sizeof(*queue));
+
+            /* Static TLS has to be set aside before the program starts,
+             * which is only worth it for a library known to be used. */
+            if (!closure || !queue)
+                result = -1;
+            else if (inspect_dlopen_closure(deps, previous_count, closure,
+                                            queue, &early) < 0)
+                early = 1;
+            free(closure);
+            free(queue);
+        }
+        closure_is_optional = 0;
+        if (early) {
+            dep_list_truncate(deps, previous_count);
+            if (result > 0)
+                result = 0;
+        }
+    }
+out_queue:
+    bfs_free(&q);
+out:
+    elf_info_free(&info);
+    free(path);
+    return result;
 }
 
 int dep_mark_dlopen_early_closures(struct dep_list *deps)

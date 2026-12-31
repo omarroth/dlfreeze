@@ -117,6 +117,54 @@ static int probe_load_object(const uint8_t *payload,
            validate_object_relocations(obj) < 0 ? -1 : 0;
 }
 
+static void refuse_tunable_callback(union target_tunable_value *value)
+{
+    (void)value;
+    _exit(1);
+}
+
+static uint64_t writable_checksum(const struct loaded_obj *obj)
+{
+    uint64_t sum = 0;
+
+    for (size_t i = 0; i < obj->phdr_num; i++) {
+        const ElfW(Phdr) *phdr = &obj->phdr[i];
+        const uint8_t *bytes = (const uint8_t *)(obj->base + phdr->p_vaddr);
+
+        if (phdr->p_type != PT_LOAD || !(phdr->p_flags & PF_W))
+            continue;
+        for (uint64_t j = 0; j < phdr->p_memsz; j++)
+            sum = (sum ^ bytes[j]) * UINT64_C(0x100000001b3);
+    }
+    return sum;
+}
+
+/* The loader lends libc this function of its unstarted copy of ld.so.  When
+ * its code is not one the loader recognizes, call it as libc would: it may
+ * write only the value, and must not apply a tunable which nobody set. */
+static int tunable_accessor_behaves(void)
+{
+    uint64_t before = writable_checksum(&g_target_tunable_service);
+
+    /* Every release has more tunables than this. */
+    for (int id = 0; id < 24; id++) {
+        uint8_t values[2][64];
+
+        for (int i = 0; i < 2; i++) {
+            memset(values[i], i ? 0x5a : 0xa5, sizeof(values[i]));
+            g_target_tunable_get_val((enum target_tunable_id)id, values[i],
+                                     refuse_tunable_callback);
+            for (size_t j = sizeof(union target_tunable_value);
+                 j < sizeof(values[i]); j++)
+                if (values[i][j] != (i ? 0x5a : 0xa5))
+                    return 0;
+        }
+        if (memcmp(values[0], values[1], sizeof(int32_t)) != 0)
+            return 0;
+    }
+    return writable_checksum(&g_target_tunable_service) == before;
+}
+
 static int probe_admits_runtime(const struct dlfrz_runtime_image *images,
                                 size_t count)
 {
@@ -218,6 +266,8 @@ static int probe_admits_runtime(const struct dlfrz_runtime_image *images,
                 payload, 0, -1, 0, metas, entries, g_frozen_strtab,
                 (uint32_t)count) < 0)
             return 0;
+        if (g_glibc_facts.version != 0 && !tunable_accessor_behaves())
+            return 0;
     }
     return initialize_target_libc_helpers(g_all_objs, (int)nobj) == 0;
 }
@@ -238,10 +288,12 @@ static int probe_in_child(const struct dlfrz_runtime_image *images,
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-/* src/musl_observer_blob.S; tests which exercise only the validators link
- * without it. */
+/* src/observer_blobs.S; tests which exercise only the validators link without
+ * it. */
 extern const uint8_t dlfrz_musl_observer[] __attribute__((weak));
 extern const uint8_t dlfrz_musl_observer_end[] __attribute__((weak));
+extern const uint8_t dlfrz_glibc_observer[] __attribute__((weak));
+extern const uint8_t dlfrz_glibc_observer_end[] __attribute__((weak));
 
 #define OBSERVER_TIME_LIMIT_MS 20000
 /* Linux 5.9; the same number everywhere, and absent from older headers. */
@@ -266,9 +318,12 @@ static int memory_file(const char *name, const uint8_t *bytes, size_t size)
     return fd;
 }
 
-/* Only the two images and the result pipe reach the target's code. */
+/* Only these images and the result pipe reach the target's code: ld.so at
+ * descriptor 3, the observer at 4 and, for glibc, libc at 5. */
+#define OBSERVER_FILES 3
+
 __attribute__((noreturn))
-static void run_musl_observer(int interp, int observer, int output)
+static void run_observer(const int files[OBSERVER_FILES], int output)
 {
     const char *debug = getenv("DLFREEZE_DEBUG");
     char interp_path[] = "/proc/self/fd/3";
@@ -277,7 +332,7 @@ static void run_musl_observer(int interp, int observer, int output)
     char *envp[1] = { NULL };
     struct rlimit processor = { 10, 10 };
     int quiet = open("/dev/null", O_RDWR);
-    int fds[3];
+    int moved[OBSERVER_FILES];
 
     if (quiet < 0 || setsid() < 0 || chdir("/") < 0 ||
         prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) < 0 ||
@@ -285,17 +340,18 @@ static void run_musl_observer(int interp, int observer, int output)
         setrlimit(RLIMIT_CPU, &processor) < 0)
         _exit(127);
     /* Clear of the descriptors which are about to be replaced. */
-    fds[0] = fcntl(interp, F_DUPFD, 10);
-    fds[1] = fcntl(observer, F_DUPFD, 10);
-    fds[2] = fcntl(output, F_DUPFD, 10);
-    if (fds[0] < 0 || fds[1] < 0 || fds[2] < 0 || dup2(quiet, 0) < 0 ||
-        dup2(fds[2], 1) < 0 ||
+    output = fcntl(output, F_DUPFD, 10);
+    for (int i = 0; i < OBSERVER_FILES; i++)
+        moved[i] = fcntl(files[i] >= 0 ? files[i] : quiet, F_DUPFD, 10);
+    if (output < 0 || dup2(quiet, 0) < 0 || dup2(output, 1) < 0 ||
         ((!debug || debug[0] == '\0' || debug[0] == '0') &&
-         dup2(quiet, 2) < 0) ||
-        dup2(fds[0], 3) < 0 || dup2(fds[1], 4) < 0)
+         dup2(quiet, 2) < 0))
         _exit(127);
-    if (syscall(SYS_close_range_, 5U, ~0U, 0U) != 0)
-        for (int fd = 5; fd < 1024; fd++)
+    for (int i = 0; i < OBSERVER_FILES; i++)
+        if (moved[i] < 0 || dup2(moved[i], 3 + i) < 0)
+            _exit(127);
+    if (syscall(SYS_close_range_, 3U + OBSERVER_FILES, ~0U, 0U) != 0)
+        for (int fd = 3 + OBSERVER_FILES; fd < 1024; fd++)
             close(fd);
     execve(interp_path, argv, envp);
     _exit(127);
@@ -309,66 +365,63 @@ static int64_t monotonic_ms(void)
     return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
-static int read_observed_facts(int fd, struct dlfrz_musl_facts *facts)
+/* The answer must have exactly this size. */
+static int read_observed_facts(int fd, void *facts, size_t size)
 {
-    /* One byte more than the answer, to notice a longer one. */
-    uint8_t bytes[sizeof(*facts) + 1];
     size_t length = 0;
     int64_t deadline = monotonic_ms() + OBSERVER_TIME_LIMIT_MS;
 
-    while (length < sizeof(bytes)) {
+    for (;;) {
         struct pollfd ready = { .fd = fd, .events = POLLIN };
         int64_t left = deadline - monotonic_ms();
+        uint8_t extra;
         ssize_t got;
 
         if (left <= 0)
             return 0;
         if (poll(&ready, 1, (int)left) <= 0)
             continue;
-        got = read(fd, bytes + length, sizeof(bytes) - length);
+        got = length < size
+            ? read(fd, (uint8_t *)facts + length, size - length)
+            : read(fd, &extra, 1);
         if (got < 0 && errno == EINTR)
             continue;
-        if (got < 0)
-            return 0;
         if (got == 0)
-            break;
+            return length == size;
+        if (got < 0 || length == size)
+            return 0;
         length += (size_t)got;
     }
-    if (length != sizeof(*facts))
-        return 0;
-    memcpy(facts, bytes, sizeof(*facts));
-    return facts->version == DLFRZ_MUSL_FACTS_VERSION;
 }
 
-static int observe_musl(const struct dlfrz_runtime_image *image,
-                        struct dlfrz_musl_facts *facts)
+static int observe(const struct dlfrz_runtime_image *interp,
+                   const struct dlfrz_runtime_image *libc,
+                   const uint8_t *observer, const uint8_t *observer_end,
+                   void *facts, size_t facts_size)
 {
     const char *disabled = getenv("DLFREEZE_NO_OBSERVE");
-    struct dlfrz_lib_meta meta = {0};
-    int interp = -1, observer = -1, output[2] = { -1, -1 };
+    int files[OBSERVER_FILES] = { -1, -1, -1 }, output[2] = { -1, -1 };
     pid_t child = -1;
     int status = -1;
     int observed = 0;
 
-    if (!dlfrz_musl_observer ||
-        (disabled && disabled[0] != '\0' && disabled[0] != '0') ||
-        !image->bytes ||
-        !dlfrz_musl_layout_lookup(ARCH_ELF_MACHINE, image->bytes,
-                                  image->size) ||
-        probe_image_meta(image, &meta) < 0)
+    if (!observer || !interp->bytes ||
+        (disabled && disabled[0] != '\0' && disabled[0] != '0'))
         return 0;
-    interp = memory_file("libc", image->bytes, image->size);
-    observer = memory_file(
-        "observer", dlfrz_musl_observer,
-        (size_t)(dlfrz_musl_observer_end - dlfrz_musl_observer));
-    if (interp >= 0 && observer >= 0 && pipe2(output, O_CLOEXEC) == 0)
+    files[0] = memory_file("libc", interp->bytes, interp->size);
+    files[1] = memory_file("observer", observer,
+                           (size_t)(observer_end - observer));
+    if (libc)
+        files[2] = memory_file("libc", libc->bytes, libc->size);
+    if (files[0] >= 0 && files[1] >= 0 && (!libc || files[2] >= 0) &&
+        pipe2(output, O_CLOEXEC) == 0)
         child = fork();
     if (child == 0)
-        run_musl_observer(interp, observer, output[1]);
+        run_observer(files, output[1]);
     if (output[1] >= 0)
         close(output[1]);
     if (child > 0) {
-        observed = read_observed_facts(output[0], facts);
+        observed = read_observed_facts(output[0], facts, facts_size);
         if (!observed)
             kill(child, SIGKILL);
         while (waitpid(child, &status, 0) < 0 && errno == EINTR)
@@ -378,19 +431,73 @@ static int observe_musl(const struct dlfrz_runtime_image *image,
     }
     if (output[0] >= 0)
         close(output[0]);
-    if (interp >= 0)
-        close(interp);
-    if (observer >= 0)
-        close(observer);
+    for (int i = 0; i < OBSERVER_FILES; i++)
+        if (files[i] >= 0)
+            close(files[i]);
     if (!observed)
-        memset(facts, 0, sizeof(*facts));
-    else
-        facts->image_end = meta.vaddr_hi;
+        memset(facts, 0, facts_size);
     return observed;
 }
 
+static int observe_musl(const struct dlfrz_runtime_image *image,
+                        struct dlfrz_musl_facts *facts)
+{
+    struct dlfrz_lib_meta meta = {0};
+
+    if (!image->bytes ||
+        !dlfrz_musl_layout_lookup(ARCH_ELF_MACHINE, image->bytes,
+                                  image->size) ||
+        probe_image_meta(image, &meta) < 0 ||
+        !observe(image, NULL, dlfrz_musl_observer, dlfrz_musl_observer_end,
+                 facts, sizeof(*facts)))
+        return 0;
+    facts->image_end = meta.vaddr_hi;
+    return facts->version == DLFRZ_MUSL_FACTS_VERSION;
+}
+
+static int observe_glibc(const struct dlfrz_runtime_image *images,
+                         size_t count, struct dlfrz_glibc_facts *facts)
+{
+    struct dlfrz_lib_meta rtld_meta = {0}, libc_meta = {0};
+    const struct dlfrz_runtime_image *libc = NULL;
+    int minor, development;
+
+    for (size_t i = 0; i < count; i++) {
+        struct dlfrz_elf64_dyn_view view;
+
+        if (!images[i].bytes)
+            return 0;
+        if (i == 0 || !dlfrz_elf64_dyn_view_init(images[i].bytes,
+                                                 images[i].size, &view) ||
+            !view.have_soname ||
+            strcmp((const char *)view.elf + view.dynstr_offset +
+                       (size_t)view.soname_offset, "libc.so.6") != 0)
+            continue;
+        if (libc)
+            return 0;
+        libc = &images[i];
+    }
+    /* The loader understands older releases only through their code. */
+    if (!libc || !dlfrz_glibc_elf_release_profile(
+                     images[0].bytes, images[0].size, &minor, &development))
+        return 0;
+    if (development)
+        minor = dlfrz_glibc_elf_snapshot_minor(images[0].bytes,
+                                               images[0].size, 1);
+    if (minor < 34 || probe_image_meta(&images[0], &rtld_meta) < 0 ||
+        probe_image_meta(libc, &libc_meta) < 0 ||
+        !observe(&images[0], libc, dlfrz_glibc_observer,
+                 dlfrz_glibc_observer_end, facts, sizeof(*facts)))
+        return 0;
+    facts->rtld_end = rtld_meta.vaddr_hi;
+    facts->libc_end = libc_meta.vaddr_hi;
+    /* Holds only if probe_admits_runtime() then finds it to be true. */
+    facts->tunables_called = 1;
+    return facts->version == DLFRZ_GLIBC_FACTS_VERSION;
+}
+
 int dlfrz_runtime_probe(const struct dlfrz_runtime_image *images,
-                        size_t count, struct dlfrz_musl_facts *facts)
+                        size_t count, struct dlfrz_observed_facts *facts)
 {
     int admitted;
 
@@ -401,12 +508,16 @@ int dlfrz_runtime_probe(const struct dlfrz_runtime_image *images,
         return 0;
     if (probe_in_child(images, count))
         return 1;
-    if (count != 1 || !observe_musl(&images[0], facts))
-        return 0;
-    /* The loader has the last word on what was observed, too. */
-    g_musl_facts = *facts;
-    admitted = probe_in_child(images, count);
-    memset(&g_musl_facts, 0, sizeof(g_musl_facts));
+    if (!(count == 1 ? observe_musl(&images[0], &facts->musl)
+                     : observe_glibc(images, count, &facts->glibc)))
+        admitted = 0;
+    else {
+        /* The loader has the last word on what was observed, too. */
+        loader_set_observed_facts(&facts->musl, &facts->glibc);
+        admitted = probe_in_child(images, count);
+        memset(&g_musl_facts, 0, sizeof(g_musl_facts));
+        memset(&g_glibc_facts, 0, sizeof(g_glibc_facts));
+    }
     if (!admitted)
         memset(facts, 0, sizeof(*facts));
     return admitted;

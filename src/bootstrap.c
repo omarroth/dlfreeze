@@ -11,6 +11,7 @@
  *      parent waits and cleans up the tmpdir.
  */
 #include <stdio.h>
+#include <alloca.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -5419,6 +5420,79 @@ static void report_extraction_fallback_refusal(
     }
 }
 
+/* The size of a process start block for the frozen command line followed by
+ * the caller's arguments, or zero if the description of the former is bad. */
+static size_t invocation_block_size(const char *strings, size_t strings_size,
+                                    uint32_t offset, uint32_t count,
+                                    int argc, char **envp)
+{
+    size_t words = 4; /* argc, both terminators and room to align */
+    size_t position = offset;
+    size_t env_count = 0;
+    const ElfW(auxv_t) *auxv;
+
+    for (uint32_t i = 0; i < count; i++) {
+        const char *end;
+
+        if (position >= strings_size)
+            return 0;
+        end = memchr(strings + position, '\0', strings_size - position);
+        if (!end)
+            return 0;
+        position = (size_t)(end - strings) + 1;
+    }
+    if (argc < 0 || count > (uint32_t)(INT_MAX - argc))
+        return 0;
+    while (envp[env_count])
+        env_count++;
+    auxv = (const ElfW(auxv_t) *)(envp + env_count + 1);
+    do
+        words += sizeof(*auxv) / sizeof(uintptr_t);
+    while (auxv++->a_type != AT_NULL);
+    words += count + (size_t)argc + env_count;
+    return words * sizeof(uintptr_t) + (position - offset);
+}
+
+/* Lay out BLOCK as the kernel does the start of a stack, which is where
+ * libcs look for the environment and the auxiliary vector. */
+static char **invocation_block_fill(void *block, const char *strings,
+                                    uint32_t offset, uint32_t count,
+                                    int *argc, char **argv, char ***envp)
+{
+    uintptr_t *start = (uintptr_t *)(((uintptr_t)block + 15) &
+                                     ~(uintptr_t)15);
+    uintptr_t *word = start + 1;
+    char **caller_env = *envp;
+    const ElfW(auxv_t) *auxv;
+    uintptr_t *first_string = word;
+    size_t size = 0;
+    char *text;
+
+    word += count;
+    for (int i = 1; i < *argc; i++)
+        *word++ = (uintptr_t)argv[i];
+    start[0] = (uintptr_t)(word - first_string);
+    *word++ = 0;
+    *envp = (char **)word;
+    while (*caller_env)
+        *word++ = (uintptr_t)*caller_env++;
+    *word++ = 0;
+    auxv = (const ElfW(auxv_t) *)(caller_env + 1);
+    do {
+        memcpy(word, auxv, sizeof(*auxv));
+        word += sizeof(*auxv) / sizeof(*word);
+    } while (auxv++->a_type != AT_NULL);
+
+    text = (char *)word;
+    for (uint32_t i = 0; i < count; i++) {
+        first_string[i] = (uintptr_t)(text + size);
+        size += strlen(strings + offset + size) + 1;
+    }
+    memcpy(text, strings + offset, size);
+    *argc = (int)start[0];
+    return (char **)first_string;
+}
+
 /* ---- main -------------------------------------------------------- */
 int main(int argc, char **argv)
 {
@@ -5580,6 +5654,23 @@ int main(int argc, char **argv)
         free(ent); free(strtab); close(sfd); return 127;
     }
 
+    if (g_loader_info.invocation_count != 0 &&
+        !bs_env_enabled("DLFREEZE_NO_INVOCATION")) {
+        const uint32_t offset = g_loader_info.invocation_offset;
+        const uint32_t count = g_loader_info.invocation_count;
+        size_t size = invocation_block_size(
+            strtab, (size_t)ft.strtab_size, offset, count, argc, environ);
+
+        if (size == 0) {
+            fprintf(stderr, "dlfreeze-bootstrap: invalid invocation\n");
+            free(ent); free(strtab); close(sfd); return 127;
+        }
+        /* In this frame, which the program never returns to: its initial
+         * stack pointer must be on the process's own stack. */
+        argv = invocation_block_fill(alloca(size), strtab, offset, count,
+                                     &argc, argv, &environ);
+    }
+
     int has_data_entries = 0;
     int has_shlib_entries = 0;
     int has_kernel_only_interpreter = 0;
@@ -5735,11 +5826,14 @@ int main(int argc, char **argv)
             source_flags |= DLFRZ_SOURCE_MREMAP_DONTUNMAP;
 
         {
-            struct dlfrz_musl_facts facts;
+            struct dlfrz_musl_facts musl;
+            struct dlfrz_glibc_facts glibc;
 
-            memcpy(&facts, (const void *)&g_loader_info.musl_facts,
-                   sizeof(facts));
-            loader_set_musl_facts(&facts);
+            memcpy(&musl, (const void *)&g_loader_info.musl_facts,
+                   sizeof(musl));
+            memcpy(&glibc, (const void *)&g_loader_info.glibc_facts,
+                   sizeof(glibc));
+            loader_set_observed_facts(&musl, &glibc);
         }
 
         const enum extraction_fallback_refusal fallback_refusal =

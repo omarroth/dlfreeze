@@ -1078,19 +1078,27 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
         "Usage: %s [options] [--] <executable> [args...]\n\n"
-        "Options:\n"
-        "  -o <path>   Output file  (default: <name>.frozen)\n"
-        "  -d          Prefer direct-load mode (the default)\n"
-        "  -x          Force extraction mode instead of direct loading\n"
-        "  -t          Trace runtime loading by running the program (TTY preserved)\n"
-        "  -f <glob>   Embed data files matching glob (requires -t, repeatable)\n"
-        "  --record <dir>  Trace one invocation into a reusable record directory\n"
-        "  --merge <dir>   Merge a trace record when packing (repeatable)\n"
-        "  -v          Verbose\n"
-        "  -h          Help\n\n"
+        "Output:\n"
+        "  -o, --output <path>  Output file  (default: <name>.frozen)\n"
+        "  -a, --invocation     Freeze the whole command: the output starts the\n"
+        "                       program with [args...], then its own arguments\n"
+        "  -d, --direct         Prefer direct-load mode (the default)\n"
+        "  -x, --extract        Force extraction mode instead of direct loading\n\n"
+        "Files:\n"
+        "  -I, --include <path> Embed a file, or everything in a directory,\n"
+        "                       whether used or not (repeatable)\n"
+        "  -t, --trace          Run the program with [args...] and embed the\n"
+        "                       libraries it loads (TTY preserved)\n"
+        "  -f, --include-used <glob>\n"
+        "                       Embed matching files which the traced run used\n"
+        "                       (requires -t, repeatable)\n"
+        "  --record <dir>       Save a trace in <dir> instead of packing\n"
+        "  --merge <dir>        Pack what a saved trace used (repeatable)\n\n"
+        "  -v, --verbose        Verbose\n"
+        "  -h, --help           Help\n\n"
         "Examples:\n"
-        "  %s /bin/ls\n"
         "  %s -o frozen_ls /bin/ls\n"
+        "  %s -a -I /usr/lib/python3 -o serve -- python3 -m http.server 8080\n"
         "  %s -t -o frozen_app -- myapp --load-plugins\n"
         "  %s -t -f '/usr/share/myapp/*' -- myapp --self-test\n"
         "  %s -t -f '/usr/share/myapp/*' --record run1 -- myapp --mode-a\n"
@@ -3892,180 +3900,631 @@ static int merge_record_dlopen_trace(const char *directory,
 }
 
 /* ------------------------------------------------------------------ */
-int main(int argc, char **argv)
+/* The directories being walked, to stop at links back into one of them. */
+struct include_parent {
+    const struct include_parent *next;
+    dev_t device;
+    ino_t inode;
+};
+
+struct include_context {
+    const char *exe_path;
+    const struct stat *output; /* an earlier output is left out, or NULL */
+    struct dep_list *deps;
+    struct data_file_list *files;
+    int libraries;
+    int unprepared; /* libraries which are only there to be read */
+    int verbose;
+};
+
+static int include_failed(const char *path)
 {
-    const char *out_path = NULL;
-    const char *record_path = NULL;
-    int do_trace = 0, verbose = 0, direct_load = 1;
-    int direct_option = 0, extraction_option = 0;
-    const char **file_patterns;
-    const char **merge_paths;
-    int nfile_patterns = 0;
-    int nmerge_paths = 0;
-    struct trace_record_blob record_trace = {0};
+    fprintf(stderr, "dlfreeze: cannot include %s: %s\n", path,
+            strerror(errno));
+    return -1;
+}
+
+static int include_file(struct include_context *context, const char *path,
+                        const struct stat *status)
+{
+    struct dep_file_snapshot snapshot;
+    char *source;
+    int library;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+
+    if (fd < 0)
+        return include_failed(path);
+    close(fd);
+    source = realpath(path, NULL);
+    if (!source)
+        return include_failed(path);
+
+    library = dep_add_included_library(context->deps, path);
+    if (library < 0) {
+        free(source);
+        errno = errno ? errno : EINVAL;
+        return include_failed(path);
+    }
+    context->libraries += library;
+    if (library == 0 && strstr(path, ".so") && elf_check(source)) {
+        context->unprepared++;
+        if (context->verbose)
+            printf("  not loadable without a trace of its use: %s\n", path);
+    }
+
+    data_file_list_forget_negative(context->files, path);
+    /* The loader already owns the bytes of what the program starts with. */
+    for (int i = 0; i < context->deps->count; i++) {
+        const struct resolved_lib *lib = &context->deps->libs[i];
+
+        if (!lib->from_dlopen && lib->device == status->st_dev &&
+            lib->inode == status->st_ino) {
+            data_file_list_add_virtual(context->files, path, DT_REG);
+            goto out;
+        }
+    }
+    if (strcmp(source, context->exe_path) == 0 ||
+        (context->deps->interp_path &&
+         strcmp(source, context->deps->interp_path) == 0)) {
+        data_file_list_add_virtual(context->files, path, DT_REG);
+        goto out;
+    }
+    resolved_snapshot_from_stat(&snapshot, status);
+    data_file_list_add(context->files, path, source, &snapshot);
+out:
+    free(source);
+    if (context->files->failed) {
+        fprintf(stderr, "dlfreeze: cannot include %s: it changed since it "
+                "was traced, or memory ran out\n", path);
+        return -1;
+    }
+    return 0;
+}
+
+static int include_path(struct include_context *context, const char *path,
+                        const struct include_parent *parents)
+{
+    struct include_parent self = { .next = parents };
+    struct dirent **names = NULL;
+    struct stat status;
+    int count;
+    int result = 0;
+
+    if (stat(path, &status) < 0) {
+        /* Only a link which leads nowhere is still an entry. */
+        if (lstat(path, &status) < 0 || !S_ISLNK(status.st_mode) || !parents)
+            return include_failed(path);
+        data_file_list_add_virtual(context->files, path, DT_LNK);
+        return context->files->failed ? -1 : 0;
+    }
+    if (context->output && status.st_dev == context->output->st_dev &&
+        status.st_ino == context->output->st_ino)
+        return 0;
+    if (S_ISREG(status.st_mode))
+        return include_file(context, path, &status);
+    if (!S_ISDIR(status.st_mode)) {
+        data_file_list_add_virtual(context->files, path,
+                                   (unsigned char)IFTODT(status.st_mode));
+        return context->files->failed ? -1 : 0;
+    }
+
+    self.device = status.st_dev;
+    self.inode = status.st_ino;
+    for (const struct include_parent *up = parents; up; up = up->next)
+        if (up->device == self.device && up->inode == self.inode) {
+            data_file_list_add_virtual(context->files, path, DT_LNK);
+            return context->files->failed ? -1 : 0;
+        }
+    data_file_list_forget_negative(context->files, path);
+    data_file_list_add_directory(context->files, path);
+    /* Sorted, so that the same tree always makes the same output. */
+    count = scandir(path, &names, NULL, alphasort);
+    if (count < 0)
+        return include_failed(path);
+    for (int i = 0; i < count; i++) {
+        const char *name = names[i]->d_name;
+        char child[PATH_MAX];
+        int length;
+
+        if (result == 0 && strcmp(name, ".") != 0 &&
+            strcmp(name, "..") != 0) {
+            length = snprintf(child, sizeof(child), "%s%s%s", path,
+                              path[1] ? "/" : "", name);
+            if (length < 0 || (size_t)length >= sizeof(child)) {
+                errno = ENAMETOOLONG;
+                result = include_failed(path);
+            } else {
+                result = include_path(context, child, &self);
+            }
+        }
+        free(names[i]);
+    }
+    free(names);
+    if (result == 0 && context->files->failed) {
+        fprintf(stderr, "dlfreeze: cannot include %s: conflicting "
+                "observations, or memory ran out\n", path);
+        result = -1;
+    }
+    return result;
+}
+
+/* PATH made absolute, without "." and ".." but with its symbolic links: the
+ * spelling which a program given PATH ends up using. */
+static int absolute_spelling(const char *path, char out[PATH_MAX])
+{
+    char joined[2 * PATH_MAX];
+    char directory[PATH_MAX];
+    size_t length = 0;
+    int size;
+
+    if (path[0] != '/' && !getcwd(directory, sizeof(directory)))
+        return -1;
+    size = snprintf(joined, sizeof(joined), "%s/%s",
+                    path[0] == '/' ? "" : directory, path);
+    if (size < 0 || (size_t)size >= sizeof(joined)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    for (char *part = strtok(joined, "/"); part; part = strtok(NULL, "/")) {
+        size_t part_length = strlen(part);
+
+        if (strcmp(part, ".") == 0)
+            continue;
+        if (strcmp(part, "..") == 0) {
+            /* Past a link this leads elsewhere, so let the system decide. */
+            return realpath(path, out) ? 0 : -1;
+        }
+        if (part_length + 2 > PATH_MAX - length) {
+            errno = ENAMETOOLONG;
+            return -1;
+        }
+        out[length++] = '/';
+        memcpy(out + length, part, part_length);
+        length += part_length;
+    }
+    if (length == 0)
+        out[length++] = '/';
+    out[length] = '\0';
+    return 0;
+}
+
+/* Embed PATH under the name given and, since programs often resolve links
+ * themselves, under its canonical one. */
+static int include_tree(struct include_context *context, const char *path)
+{
+    char spelling[PATH_MAX];
+    char canonical[PATH_MAX];
+
+    if (absolute_spelling(path, spelling) < 0 || !realpath(path, canonical))
+        return include_failed(path);
+    if (include_path(context, spelling, NULL) < 0)
+        return -1;
+    return strcmp(spelling, canonical) == 0
+        ? 0 : include_path(context, canonical, NULL);
+}
+
+/* Run the program and add the libraries it loads to DEPS. */
+static int trace_dlopen_calls(const char *exe_path, const char *requested_exe,
+                              int argc, char **argv, int first_argument,
+                              struct dep_list *deps, const char *preload,
+                              struct trace_record_blob *record_trace,
+                              int verbose)
+{
+    int trace_failed = 0;
+    char tracef[PATH_MAX];
+    int collector_fd = -1;
+    int tfd = make_trace_tempfile(tracef, sizeof(tracef),
+                                  "dlfreeze-trace", &collector_fd);
+    if (tfd < 0) {
+        perror("mkstemp");
+        trace_failed = 1;
+    } else if (prepare_trace_descriptor(tfd) < 0) {
+        perror("prepare trace descriptor");
+        close(tfd);
+        close(collector_fd);
+        trace_failed = 1;
+    } else {
+        printf("Tracing dlopen calls …\n");
+
+        sigset_t forward_set, old_mask;
+        build_trace_signal_set(&forward_set);
+        if (sigprocmask(SIG_BLOCK, &forward_set, &old_mask) < 0) {
+            perror("sigprocmask");
+            close(tfd);
+            close(collector_fd);
+            trace_failed = 1;
+        } else {
+            pid_t pid = fork();
+
+            if (pid == 0) {
+                if (sigprocmask(SIG_SETMASK, &old_mask, NULL) < 0)
+                    _exit(127);
+                /* Preserve foreground terminal ownership for traced
+                 * interactive programs; see capture_data_files(). */
+                if (prepend_ld_preload(preload) < 0 ||
+                    set_trace_owner_environment() < 0 ||
+                    set_trace_descriptor_environment(
+                        tfd, "DLFREEZE_TRACE_FD",
+                        "DLFREEZE_TRACE_IDENTITY") < 0 ||
+                    unsetenv("DLFREEZE_TRACE_FILE") < 0 ||
+                    unsetenv("DLFREEZE_FILE_TRACE_FILE") < 0 ||
+                    unsetenv("DLFREEZE_FILE_TRACE_FD") < 0 ||
+                    unsetenv("DLFREEZE_FILE_TRACE_IDENTITY") < 0)
+                    _exit(127);
+
+                int tstart = first_argument;
+                int nargs = 1 + (argc - tstart);
+                char **tav = calloc((size_t)nargs + 1,
+                                   sizeof(char *));
+                if (!tav)
+                    _exit(127);
+                tav[0] = (char *)requested_exe;
+                for (int i = tstart; i < argc; i++)
+                    tav[1 + i - tstart] = argv[i];
+                tav[nargs] = NULL;
+                execve(exe_path, tav, environ);
+                _exit(127);
+            }
+            if (pid < 0) {
+                sigprocmask(SIG_SETMASK, &old_mask, NULL);
+                perror("fork");
+                close(tfd);
+                close(collector_fd);
+                trace_failed = 1;
+            } else {
+                int st;
+
+                /* Drop the collector's copy of the helper OFD before
+                 * waiting, or a descendant-liveness lock could never
+                 * distinguish parent ownership from target ownership. */
+                close(tfd);
+                tfd = -1;
+                if (supervise_trace_child(pid, &forward_set,
+                                          &old_mask, &st,
+                                          NULL) < 0) {
+                    perror("waitpid");
+                    close(collector_fd);
+                    collector_fd = -1;
+                    trace_failed = 1;
+                } else {
+                    if (verbose)
+                        printf("trace exit status: %d\n",
+                               WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+                    if (verbose)
+                        dump_trace_fd(collector_fd, "traced:");
+                    if (!WIFEXITED(st) ||
+                        !trace_fd_has_header(
+                            collector_fd,
+                            "#DLFREEZE_DLOPEN_TRACE_V10")) {
+                        fprintf(
+                            stderr,
+                            "dlfreeze: preload trace helper is "
+                            "incompatible with the target runtime "
+                            "or produced no valid V10 readiness "
+                            "record\n");
+                        trace_failed = 1;
+                        close(collector_fd);
+                        collector_fd = -1;
+                    } else {
+                        int record_fd = -1;
+
+                        if (record_trace)
+                            record_fd = fcntl(
+                                collector_fd, F_DUPFD_CLOEXEC, 3);
+                        if (record_trace && record_fd < 0) {
+                            perror("dlfreeze: cannot retain dlopen "
+                                   "trace descriptor");
+                            close(collector_fd);
+                            trace_failed = 1;
+                        } else if (dep_add_dlopen_libs_fd(
+                                       deps, collector_fd) < 0) {
+                            if (record_fd >= 0)
+                                close(record_fd);
+                            trace_failed = 1;
+                        } else if (record_fd >= 0) {
+                            if (trace_record_blob_read_fd(
+                                    record_fd,
+                                    record_trace) < 0) {
+                                perror("dlfreeze: cannot retain "
+                                       "dlopen trace recording");
+                                trace_failed = 1;
+                            }
+                            close(record_fd);
+                        }
+                        collector_fd = -1;
+                    }
+                    if (verbose) {
+                        printf("libraries after trace: %d\n",
+                               deps->count);
+                        for (int i = 0; i < deps->count; i++)
+                            if (deps->libs[i].from_dlopen)
+                                printf("  (dlopen) %-30s → %s\n",
+                                       deps->libs[i].name,
+                                       deps->libs[i].path);
+                    }
+                }
+            }
+        }
+    }
+    return trace_failed ? -1 : 0;
+}
+
+struct options {
+    const char *output;
+    const char *record;
+    const char **patterns;  /* files to embed if used */
+    const char **includes;  /* files and directories to embed anyway */
+    const char **merges;
+    int npatterns;
+    int nincludes;
+    int nmerges;
+    int trace;
+    int invocation;
+    int extract;
+    int verbose;
+};
+
+/* Returns 0 to go on, or else one more than the status to exit with. */
+static int parse_options(int argc, char **argv, struct options *options)
+{
     enum {
         OPT_RECORD = 256,
         OPT_MERGE,
     };
     static const struct option long_options[] = {
+        { "output", required_argument, NULL, 'o' },
+        { "invocation", no_argument, NULL, 'a' },
+        { "direct", no_argument, NULL, 'd' },
+        { "extract", no_argument, NULL, 'x' },
+        { "include", required_argument, NULL, 'I' },
+        { "trace", no_argument, NULL, 't' },
+        { "include-used", required_argument, NULL, 'f' },
         { "record", required_argument, NULL, OPT_RECORD },
         { "merge", required_argument, NULL, OPT_MERGE },
+        { "verbose", no_argument, NULL, 'v' },
+        { "help", no_argument, NULL, 'h' },
         { NULL, 0, NULL, 0 },
     };
-
-    if (argc < 0 || (size_t)argc > SIZE_MAX / sizeof(*file_patterns)) {
-        fprintf(stderr, "dlfreeze: invalid argument vector size\n");
-        return 1;
-    }
-    file_patterns = calloc(argc > 0 ? (size_t)argc : 1,
-                           sizeof(*file_patterns));
-    merge_paths = calloc(argc > 0 ? (size_t)argc : 1,
-                         sizeof(*merge_paths));
-    if (!file_patterns || !merge_paths) {
-        fprintf(stderr, "dlfreeze: cannot allocate option storage\n");
-        free(file_patterns);
-        free(merge_paths);
-        return 1;
-    }
-
+    const char *problem = NULL;
+    int direct = 0;
     int opt;
-    while ((opt = getopt_long(argc, argv, "+o:f:dtxvh", long_options,
+
+    while ((opt = getopt_long(argc, argv, "+o:adxI:tf:vh", long_options,
                               NULL)) != -1) {
         switch (opt) {
-        case 'o': out_path = optarg;  break;
-        case 'd': direct_load = 1; direct_option = 1; break;
-        case 'x': direct_load = 0; extraction_option = 1; break;
-        case 't': do_trace = 1;      break;
-        case 'f':
-            file_patterns[nfile_patterns++] = optarg;
-            break;
+        case 'o': options->output = optarg;  break;
+        case 'a': options->invocation = 1;   break;
+        case 'd': direct = 1;                break;
+        case 'x': options->extract = 1;      break;
+        case 't': options->trace = 1;        break;
+        case 'v': options->verbose = 1;      break;
+        case 'I': options->includes[options->nincludes++] = optarg; break;
+        case 'f': options->patterns[options->npatterns++] = optarg; break;
+        case OPT_MERGE: options->merges[options->nmerges++] = optarg; break;
         case OPT_RECORD:
-            if (record_path) {
+            if (options->record) {
                 fprintf(stderr,
                         "dlfreeze: --record may be specified only once\n");
-                free(file_patterns);
-                free(merge_paths);
-                return 1;
+                return 2;
             }
-            record_path = optarg;
+            options->record = optarg;
             break;
-        case OPT_MERGE:
-            merge_paths[nmerge_paths++] = optarg;
-            break;
-        case 'v': verbose  = 1;      break;
         case 'h':
             usage(argv[0]);
-            free(file_patterns);
-            free(merge_paths);
-            return 0;
+            return 1;
         default:
             usage(argv[0]);
-            free(file_patterns);
-            free(merge_paths);
-            return 1;
+            return 2;
         }
     }
     if (optind >= argc) {
         fprintf(stderr, "dlfreeze: no executable specified\n");
         usage(argv[0]);
-        free(file_patterns);
-        free(merge_paths);
-        return 1;
+        return 2;
     }
-    if (direct_option && extraction_option) {
+
+    if (direct && options->extract)
+        problem = "-d and -x select incompatible runtime modes";
+    else if (options->record &&
+             (!options->trace || options->nmerges > 0 || options->output))
+        problem = "--record requires -t and is incompatible with --merge "
+                  "and -o";
+    else if (options->record && (options->invocation ||
+                                 options->nincludes > 0))
+        problem = "--record only saves a trace; give -a and -I when packing "
+                  "it with --merge";
+    else if (options->nmerges > 0 &&
+             (options->trace || options->npatterns > 0))
+        problem = "--merge consumes completed records and is incompatible "
+                  "with -t and -f";
+    else if (options->npatterns > 0 && !options->trace)
+        problem = "-f requires -t (tracing mode); -I embeds files whether "
+                  "used or not";
+    else if (options->npatterns > 0 && options->extract)
+        problem = "captured files are incompatible with forced extraction "
+                  "mode (-x)";
+    else if (options->nincludes > 0 && options->extract)
+        problem = "included files are incompatible with forced extraction "
+                  "mode (-x)";
+    if (problem) {
+        fprintf(stderr, "dlfreeze: %s\n", problem);
+        return 2;
+    }
+    if (optind + 1 < argc && !options->trace && !options->invocation)
         fprintf(stderr,
-                "dlfreeze: -d and -x select incompatible runtime modes\n");
-        free(file_patterns);
-        free(merge_paths);
-        return 1;
-    }
-    if (record_path && (!do_trace || nmerge_paths > 0 || out_path)) {
+                "dlfreeze: note: the arguments after %s are not frozen; "
+                "use -a to freeze the whole command\n", argv[optind]);
+    return 0;
+}
+
+/* Trace one run, with what it loaded and used added to DEPS and FILES. */
+static int trace_program(const char *self, const char *exe_path,
+                         const char *requested_exe, int argc, char **argv,
+                         const struct options *options, struct dep_list *deps,
+                         struct data_file_list *files,
+                         struct trace_record_blob *record_trace)
+{
+    const char *inherited_preload = getenv("LD_PRELOAD");
+    const char *inherited_audit = getenv("LD_AUDIT");
+    const char *reference;
+    char *preload;
+    int result;
+
+    /* A caller-supplied loader injection changes the target's initial
+     * namespace before the trace helper can observe every source (audit
+     * DSOs may live in a separate namespace).  Do not conflate those
+     * effects with the target's resolved startup graph. */
+    if ((inherited_preload && inherited_preload[0]) ||
+        (inherited_audit && inherited_audit[0])) {
         fprintf(stderr,
-                "dlfreeze: --record requires -t and is incompatible with "
-                "--merge and -o\n");
-        free(file_patterns);
-        free(merge_paths);
-        return 1;
+                "dlfreeze: -t does not admit inherited LD_PRELOAD or "
+                "LD_AUDIT injection\n");
+        return -1;
     }
-    if (nmerge_paths > 0 && (do_trace || nfile_patterns > 0)) {
+    reference = trace_exposes_dlopen(exe_path, deps);
+    if (reference) {
         fprintf(stderr,
-                "dlfreeze: --merge consumes completed records and is "
-                "incompatible with -t and -f\n");
-        free(file_patterns);
-        free(merge_paths);
-        return 1;
+                "dlfreeze: -t cannot trace this program faithfully: "
+                "%s checks for dlopen, which it would find only "
+                "while traced because libdl.so.2 is not loaded\n",
+                reference);
+        return -1;
     }
-    if (nfile_patterns > 0 && !do_trace) {
-        fprintf(stderr, "dlfreeze: -f requires -t (tracing mode)\n");
-        free(file_patterns);
-        free(merge_paths);
-        return 1;
-    }
-    if (nfile_patterns > 0 && !direct_load) {
+    preload = find_compatible_preload(self, deps, options->verbose);
+    if (!preload) {
         fprintf(stderr,
-                "dlfreeze: captured files are incompatible with forced "
-                "extraction mode (-x)\n");
-        free(file_patterns);
-        free(merge_paths);
-        return 1;
+                "dlfreeze: -t has no ABI-compatible preload helper; "
+                "syscall tracing cannot recover exact dlopen "
+                "requests\n");
+        return -1;
+    }
+
+    result = options->npatterns > 0
+        ? capture_data_files(exe_path, requested_exe, argc, argv, optind,
+                             options->patterns, options->npatterns, files,
+                             deps, options->verbose, preload, record_trace)
+        : trace_dlopen_calls(exe_path, requested_exe, argc, argv, optind + 1,
+                             deps, preload, record_trace, options->verbose);
+    free(preload);
+    if (result == 0 && files->failed) {
+        fprintf(stderr, "dlfreeze: cannot allocate captured-file manifest\n");
+        result = -1;
+    }
+    return result < 0 ? -1 : 0;
+}
+
+/* Add what every record holds, once all of them have proved complete. */
+static int merge_records(const struct options *options, const char *exe_path,
+                         struct dep_list *deps, struct data_file_list *files)
+{
+    for (int i = 0; i < options->nmerges; i++) {
+        if (merge_record_files(options->merges[i], exe_path,
+                               &deps->main_snapshot, deps, files, 0) < 0 ||
+            merge_record_dlopen_trace(options->merges[i], deps) < 0) {
+            fprintf(stderr, "dlfreeze: cannot merge trace record: %s: %s\n",
+                    options->merges[i], strerror(errno));
+            return -1;
+        }
+    }
+    for (int i = 0; i < options->nmerges; i++) {
+        if (merge_record_files(options->merges[i], exe_path,
+                               &deps->main_snapshot, deps, files, 1) < 0) {
+            fprintf(stderr, "dlfreeze: cannot merge resource record: "
+                    "%s: %s\n", options->merges[i], strerror(errno));
+            return -1;
+        }
+    }
+    if (files->failed) {
+        fprintf(stderr,
+                "dlfreeze: merged trace records contain conflicting "
+                "resource observations\n");
+        return -1;
+    }
+    if (files->count > 0 && options->extract) {
+        fprintf(stderr,
+                "dlfreeze: merged resource records are incompatible "
+                "with forced extraction mode (-x)\n");
+        return -1;
+    }
+    printf("Merged %d trace record%s\n", options->nmerges,
+           options->nmerges == 1 ? "" : "s");
+    finish_captured_paths(files, options->verbose);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    struct options options = {0};
+    struct trace_record_blob record_trace = {0};
+    struct dep_list deps = {0};
+    struct data_file_list data_files;
+    char self[PATH_MAX];
+    char outbuf[PATH_MAX];
+    const char *requested_exe;
+    char *exe_path = NULL;
+    char *bootstrap = NULL;
+    size_t slots = argc > 0 ? (size_t)argc : 1;
+    int exit_status = 1;
+    int parsed;
+
+    data_file_list_init(&data_files);
+    options.patterns = calloc(slots, sizeof(*options.patterns));
+    options.includes = calloc(slots, sizeof(*options.includes));
+    options.merges = calloc(slots, sizeof(*options.merges));
+    if (!options.patterns || !options.includes || !options.merges) {
+        fprintf(stderr, "dlfreeze: cannot allocate option storage\n");
+        goto out;
+    }
+    parsed = parse_options(argc, argv, &options);
+    if (parsed != 0) {
+        exit_status = parsed - 1;
+        goto out;
     }
 
     /* resolve target */
-    const char *requested_exe = argv[optind];
-    char *exe_path = resolve_exe(argv[optind]);
-    char *exe_name = strdup(requested_exe);
+    requested_exe = argv[optind];
+    exe_path = resolve_exe(requested_exe);
     if (!exe_path) {
-        fprintf(stderr, "dlfreeze: cannot find: %s\n", argv[optind]);
-        free(exe_name);
-        free(file_patterns);
-        free(merge_paths);
-        return 1;
-    }
-    if (!exe_name)
-        exe_name = strdup(exe_path);
-    if (!exe_name) {
-        fprintf(stderr, "dlfreeze: cannot allocate executable identity\n");
-        free(exe_path);
-        free(file_patterns);
-        free(merge_paths);
-        return 1;
+        fprintf(stderr, "dlfreeze: cannot find: %s\n", requested_exe);
+        goto out;
     }
     if (!elf_check(exe_path)) {
         fprintf(stderr, "dlfreeze: not an ELF: %s\n", exe_path);
-        free(exe_name); free(exe_path); free(file_patterns);
-        free(merge_paths); return 1;
+        goto out;
     }
 
     /* locate our helper binaries */
-    char self[PATH_MAX];
     if (resolve_running_executable(argv[0], self) < 0) {
         perror("dlfreeze: cannot resolve its executable path");
-        free(exe_name); free(exe_path); free(file_patterns);
-        free(merge_paths);
-        return 1;
+        goto out;
     }
-
-    char *bootstrap = find_sibling(self, "dlfreeze-bootstrap");
+    bootstrap = find_sibling(self, "dlfreeze-bootstrap");
     if (!bootstrap) {
         fprintf(stderr, "dlfreeze: cannot find dlfreeze-bootstrap\n");
-        free(exe_name); free(exe_path); free(file_patterns);
-        free(merge_paths); return 1;
+        goto out;
     }
-
-    if (verbose)
+    if (options.verbose)
         printf("target    : %s\nbootstrap : %s\n", exe_path, bootstrap);
+
+    /* output path */
+    if (!options.output && !options.record) {
+        const char *b = strrchr(exe_path, '/');
+        int out_len;
+
+        b = b ? b + 1 : exe_path;
+        out_len = snprintf(outbuf, sizeof(outbuf), "%s.frozen", b);
+        if (out_len < 0 || (size_t)out_len >= sizeof(outbuf)) {
+            fprintf(stderr, "dlfreeze: default output path is too long\n");
+            goto out;
+        }
+        options.output = outbuf;
+    }
 
     /* resolve dependencies */
     printf("Resolving dependencies for %s …\n", exe_path);
-    struct dep_list deps;
-    if (dep_resolve(exe_path, &deps) < 0) {
-        free(exe_name); free(exe_path); free(bootstrap);
-        free(file_patterns);
-        free(merge_paths);
-        return 1;
-    }
-
-    if (verbose) {
+    if (dep_resolve(exe_path, &deps) < 0)
+        goto out;
+    if (options.verbose) {
         printf("interpreter: %s\n", deps.interp_path ? deps.interp_path : "(none)");
         printf("libraries  : %d\n", deps.count);
         for (int i = 0; i < deps.count; i++)
@@ -4073,358 +4532,82 @@ int main(int argc, char **argv)
                    deps.libs[i].from_dlopen ? " (dlopen)" : "");
     }
 
-    /* optional tracing: dlopen + data-file capture in one run when possible */
-    struct data_file_list data_files;
-    data_file_list_init(&data_files);
-    if (do_trace) {
-        int trace_failed = 0;
-        const char *inherited_preload = getenv("LD_PRELOAD");
-        const char *inherited_audit = getenv("LD_AUDIT");
-        char *preload = NULL;
-
-        /* A caller-supplied loader injection changes the target's initial
-         * namespace before the trace helper can observe every source (audit
-         * DSOs may live in a separate namespace).  Do not conflate those
-         * effects with the target's resolved startup graph. */
-        if ((inherited_preload && inherited_preload[0]) ||
-            (inherited_audit && inherited_audit[0])) {
-            fprintf(stderr,
-                    "dlfreeze: -t does not admit inherited LD_PRELOAD or "
-                    "LD_AUDIT injection\n");
-            trace_failed = 1;
-        }
-        if (!trace_failed) {
-            const char *reference = trace_exposes_dlopen(exe_path, &deps);
-
-            if (reference) {
-                fprintf(stderr,
-                        "dlfreeze: -t cannot trace this program faithfully: "
-                        "%s checks for dlopen, which it would find only "
-                        "while traced because libdl.so.2 is not loaded\n",
-                        reference);
-                trace_failed = 1;
-            }
-        }
-        if (!trace_failed)
-            preload = find_compatible_preload(self, &deps, verbose);
-        if (!preload) {
-            if (!trace_failed)
-                fprintf(stderr,
-                        "dlfreeze: -t has no ABI-compatible preload helper; "
-                        "syscall tracing cannot recover exact dlopen "
-                        "requests\n");
-            trace_failed = 1;
-        }
-
-        if (!trace_failed && nfile_patterns > 0) {
-            int trace_rc;
-
-            trace_rc = capture_data_files(exe_path, exe_name, argc, argv,
-                                          optind, file_patterns, nfile_patterns,
-                                          &data_files, &deps, verbose, preload,
-                                          record_path ? &record_trace : NULL);
-            free(preload);
-            if (trace_rc < 0) {
-                data_file_list_free(&data_files);
-                dep_list_free(&deps);
-                free(exe_name);
-                free(exe_path);
-                free(bootstrap);
-                free(file_patterns);
-                free(merge_paths);
-                trace_record_blob_free(&record_trace);
-                return 1;
-            }
-            preload = NULL;
-        } else if (!trace_failed) {
-            /* dlopen-only tracing (no -f patterns, no strace needed) */
-            char tracef[PATH_MAX];
-            int collector_fd = -1;
-            int tfd = make_trace_tempfile(tracef, sizeof(tracef),
-                                          "dlfreeze-trace", &collector_fd);
-            if (tfd < 0) {
-                perror("mkstemp");
-                trace_failed = 1;
-            } else if (prepare_trace_descriptor(tfd) < 0) {
-                perror("prepare trace descriptor");
-                close(tfd);
-                close(collector_fd);
-                trace_failed = 1;
-            } else {
-                printf("Tracing dlopen calls …\n");
-
-                sigset_t forward_set, old_mask;
-                build_trace_signal_set(&forward_set);
-                if (sigprocmask(SIG_BLOCK, &forward_set, &old_mask) < 0) {
-                    perror("sigprocmask");
-                    close(tfd);
-                    close(collector_fd);
-                    trace_failed = 1;
-                } else {
-                    pid_t pid = fork();
-
-                    if (pid == 0) {
-                        if (sigprocmask(SIG_SETMASK, &old_mask, NULL) < 0)
-                            _exit(127);
-                        /* Preserve foreground terminal ownership for traced
-                         * interactive programs; see capture_data_files(). */
-                        if (prepend_ld_preload(preload) < 0 ||
-                            set_trace_owner_environment() < 0 ||
-                            set_trace_descriptor_environment(
-                                tfd, "DLFREEZE_TRACE_FD",
-                                "DLFREEZE_TRACE_IDENTITY") < 0 ||
-                            unsetenv("DLFREEZE_TRACE_FILE") < 0 ||
-                            unsetenv("DLFREEZE_FILE_TRACE_FILE") < 0 ||
-                            unsetenv("DLFREEZE_FILE_TRACE_FD") < 0 ||
-                            unsetenv("DLFREEZE_FILE_TRACE_IDENTITY") < 0)
-                            _exit(127);
-
-                        int tstart = optind + 1; /* args after executable */
-                        int nargs = 1 + (argc - tstart);
-                        char **tav = calloc((size_t)nargs + 1,
-                                           sizeof(char *));
-                        if (!tav)
-                            _exit(127);
-                        tav[0] = (char *)requested_exe;
-                        for (int i = tstart; i < argc; i++)
-                            tav[1 + i - tstart] = argv[i];
-                        tav[nargs] = NULL;
-                        execve(exe_path, tav, environ);
-                        _exit(127);
-                    }
-                    if (pid < 0) {
-                        sigprocmask(SIG_SETMASK, &old_mask, NULL);
-                        perror("fork");
-                        close(tfd);
-                        close(collector_fd);
-                        trace_failed = 1;
-                    } else {
-                        int st;
-
-                        /* Drop the collector's copy of the helper OFD before
-                         * waiting, or a descendant-liveness lock could never
-                         * distinguish parent ownership from target ownership. */
-                        close(tfd);
-                        tfd = -1;
-                        if (supervise_trace_child(pid, &forward_set,
-                                                  &old_mask, &st,
-                                                  NULL) < 0) {
-                            perror("waitpid");
-                            close(collector_fd);
-                            collector_fd = -1;
-                            trace_failed = 1;
-                        } else {
-                            if (verbose)
-                                printf("trace exit status: %d\n",
-                                       WIFEXITED(st) ? WEXITSTATUS(st) : -1);
-                            if (verbose)
-                                dump_trace_fd(collector_fd, "traced:");
-                            if (!WIFEXITED(st) ||
-                                !trace_fd_has_header(
-                                    collector_fd,
-                                    "#DLFREEZE_DLOPEN_TRACE_V10")) {
-                                fprintf(
-                                    stderr,
-                                    "dlfreeze: preload trace helper is "
-                                    "incompatible with the target runtime "
-                                    "or produced no valid V10 readiness "
-                                    "record\n");
-                                trace_failed = 1;
-                                close(collector_fd);
-                                collector_fd = -1;
-                            } else {
-                                int record_fd = -1;
-
-                                if (record_path)
-                                    record_fd = fcntl(
-                                        collector_fd, F_DUPFD_CLOEXEC, 3);
-                                if (record_path && record_fd < 0) {
-                                    perror("dlfreeze: cannot retain dlopen "
-                                           "trace descriptor");
-                                    close(collector_fd);
-                                    trace_failed = 1;
-                                } else if (dep_add_dlopen_libs_fd(
-                                               &deps, collector_fd) < 0) {
-                                    if (record_fd >= 0)
-                                        close(record_fd);
-                                    trace_failed = 1;
-                                } else if (record_fd >= 0) {
-                                    if (trace_record_blob_read_fd(
-                                            record_fd,
-                                            &record_trace) < 0) {
-                                        perror("dlfreeze: cannot retain "
-                                               "dlopen trace recording");
-                                        trace_failed = 1;
-                                    }
-                                    close(record_fd);
-                                }
-                                collector_fd = -1;
-                            }
-                            if (verbose) {
-                                printf("libraries after trace: %d\n",
-                                       deps.count);
-                                for (int i = 0; i < deps.count; i++)
-                                    if (deps.libs[i].from_dlopen)
-                                        printf("  (dlopen) %-30s → %s\n",
-                                               deps.libs[i].name,
-                                               deps.libs[i].path);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        free(preload);
-        if (trace_failed) {
-            data_file_list_free(&data_files);
-            dep_list_free(&deps);
-            free(exe_name);
-            free(exe_path);
-            free(bootstrap);
-            free(file_patterns);
-            free(merge_paths);
-            trace_record_blob_free(&record_trace);
-            return 1;
-        }
-        if (data_files.failed) {
-            fprintf(stderr,
-                    "dlfreeze: cannot allocate captured-file manifest\n");
-            data_file_list_free(&data_files);
-            dep_list_free(&deps);
-            free(exe_name);
-            free(exe_path);
-            free(bootstrap);
-            free(file_patterns);
-            free(merge_paths);
-            trace_record_blob_free(&record_trace);
-            return 1;
-        }
-    }
-
-    if (record_path) {
-        int record_result = write_trace_record(
-            record_path, exe_path, &deps, &data_files, &record_trace);
-
-        if (record_result < 0)
+    if (options.trace &&
+        trace_program(self, exe_path, requested_exe, argc, argv, &options,
+                      &deps, &data_files,
+                      options.record ? &record_trace : NULL) < 0)
+        goto out;
+    if (options.record) {
+        if (write_trace_record(options.record, exe_path, &deps, &data_files,
+                               &record_trace) < 0) {
             perror("dlfreeze: cannot write trace record");
-        else
-            printf("Trace record: %s\n", record_path);
-        trace_record_blob_free(&record_trace);
-        data_file_list_free(&data_files);
-        dep_list_free(&deps);
-        free(exe_name);
-        free(exe_path);
-        free(bootstrap);
-        free(file_patterns);
-        free(merge_paths);
-        return record_result < 0 ? 1 : 0;
+            goto out;
+        }
+        printf("Trace record: %s\n", options.record);
+        exit_status = 0;
+        goto out;
     }
+    if (options.nmerges > 0 &&
+        merge_records(&options, exe_path, &deps, &data_files) < 0)
+        goto out;
 
-    if (nmerge_paths > 0) {
-        int merge_failed = 0;
+    if (options.nincludes > 0) {
+        struct stat output;
+        struct include_context context = {
+            .exe_path = exe_path,
+            .output = stat(options.output, &output) == 0 ? &output : NULL,
+            .deps = &deps,
+            .files = &data_files,
+            .verbose = options.verbose,
+        };
+        int before = data_files.count;
 
-        for (int i = 0; i < nmerge_paths; i++) {
-            if (merge_record_files(merge_paths[i], exe_path,
-                                   &deps.main_snapshot, &deps,
-                                   &data_files, 0) < 0 ||
-                merge_record_dlopen_trace(merge_paths[i], &deps) < 0) {
-                fprintf(stderr, "dlfreeze: cannot merge trace record: %s: %s\n",
-                        merge_paths[i], strerror(errno));
-                merge_failed = 1;
-                break;
-            }
-        }
-        for (int i = 0; !merge_failed && i < nmerge_paths; i++) {
-            if (merge_record_files(merge_paths[i], exe_path,
-                                   &deps.main_snapshot, &deps,
-                                   &data_files, 1) < 0) {
-                fprintf(stderr, "dlfreeze: cannot merge resource record: "
-                        "%s: %s\n", merge_paths[i], strerror(errno));
-                merge_failed = 1;
-            }
-        }
-        if (!merge_failed && data_files.failed) {
-            fprintf(stderr,
-                    "dlfreeze: merged trace records contain conflicting "
-                    "resource observations\n");
-            merge_failed = 1;
-        }
-        if (!merge_failed && data_files.count > 0 && !direct_load) {
-            fprintf(stderr,
-                    "dlfreeze: merged resource records are incompatible "
-                    "with forced extraction mode (-x)\n");
-            merge_failed = 1;
-        }
-        if (merge_failed) {
-            data_file_list_free(&data_files);
-            dep_list_free(&deps);
-            free(exe_name);
-            free(exe_path);
-            free(bootstrap);
-            free(file_patterns);
-            free(merge_paths);
-            return 1;
-        }
-        printf("Merged %d trace record%s\n", nmerge_paths,
-               nmerge_paths == 1 ? "" : "s");
-        finish_captured_paths(&data_files, verbose);
-    }
-
-    /* output path */
-    char outbuf[PATH_MAX];
-    if (!out_path) {
-        const char *b = strrchr(exe_path, '/');
-        b = b ? b + 1 : exe_path;
-        int out_len = snprintf(outbuf, sizeof(outbuf), "%s.frozen", b);
-
-        if (out_len < 0 || (size_t)out_len >= sizeof(outbuf)) {
-            fprintf(stderr, "dlfreeze: default output path is too long\n");
-            data_file_list_free(&data_files);
-            dep_list_free(&deps);
-            free(exe_name);
-            free(exe_path);
-            free(bootstrap);
-            free(file_patterns);
-            free(merge_paths);
-            return 1;
-        }
-        out_path = outbuf;
+        for (int i = 0; i < options.nincludes; i++)
+            if (include_tree(&context, options.includes[i]) < 0)
+                goto out;
+        printf("  included   : %d more paths, %d loadable librar%s\n",
+               data_files.count - before, context.libraries,
+               context.libraries == 1 ? "y" : "ies");
+        if (context.unprepared > 0)
+            printf("  note       : %d more librar%s could not be prepared; "
+                   "trace their use with -t%s\n", context.unprepared,
+                   context.unprepared == 1 ? "y" : "ies",
+                   options.verbose ? "" : ", or list them with -v");
     }
 
     /* pack */
-    size_t nfiles = (size_t)deps.count + 1U +
-                    (deps.interp_path ? 1U : 0U) +
-                    (size_t)data_files.count;
-    printf("Packing %zu files into %s …\n", nfiles, out_path);
-    struct pack_options po = {
-        .exe_path       = exe_path,
-        .exe_name       = exe_name,
-        .output_path    = out_path,
-        .bootstrap_path = bootstrap,
-        .deps           = &deps,
-        .direct_load    = direct_load,
-        .data_files     = data_files.count > 0 ? &data_files : NULL,
-    };
-    if (fflush(stdout) != 0) {
-        perror("dlfreeze: cannot flush diagnostics");
-        data_file_list_free(&data_files);
-        dep_list_free(&deps);
-        free(exe_name);
-        free(exe_path);
-        free(bootstrap);
-        free(file_patterns);
-        free(merge_paths);
-        return 1;
-    }
-    int rc = pack_frozen(&po);
+    {
+        size_t nfiles = (size_t)deps.count + 1U +
+                        (deps.interp_path ? 1U : 0U) +
+                        (size_t)data_files.count;
+        struct pack_options po = {
+            .exe_path       = exe_path,
+            .exe_name       = requested_exe,
+            .output_path    = options.output,
+            .bootstrap_path = bootstrap,
+            .deps           = &deps,
+            .direct_load    = !options.extract,
+            .data_files     = data_files.count > 0 ? &data_files : NULL,
+            .invocation     = argv + optind,
+            .invocation_count = options.invocation ? argc - optind : 0,
+        };
 
+        printf("Packing %zu files into %s …\n", nfiles, options.output);
+        if (fflush(stdout) != 0) {
+            perror("dlfreeze: cannot flush diagnostics");
+            goto out;
+        }
+        exit_status = pack_frozen(&po) < 0 ? 1 : 0;
+    }
+
+out:
     data_file_list_free(&data_files);
     dep_list_free(&deps);
-    free(exe_name);
+    trace_record_blob_free(&record_trace);
     free(exe_path);
     free(bootstrap);
-    free(file_patterns);
-    free(merge_paths);
-    trace_record_blob_free(&record_trace);
-    return rc < 0 ? 1 : 0;
+    free(options.patterns);
+    free(options.includes);
+    free(options.merges);
+    return exit_status;
 }

@@ -1497,6 +1497,7 @@ static void (*g_target_free)(void *);
 static uintptr_t g_musl_tp_self_delta;
 static uintptr_t g_musl_libc_addr;
 static struct dlfrz_musl_facts g_musl_facts;
+static struct dlfrz_glibc_facts g_glibc_facts;
 static const struct dlfrz_musl_layout *g_musl_layout;
 typedef void (*musl_init_libc_fn)(char **, char *);
 static musl_init_libc_fn g_target_musl_init_libc;
@@ -3161,6 +3162,12 @@ static int g_glibc_vdso_by_name;
 static size_t g_glibc_pthread_size;
 static size_t g_glibc_pthread_tid_off;
 static size_t g_glibc_pthread_list_off;
+static size_t g_glibc_pthread_robust_off;
+static size_t g_glibc_pthread_stackblock_size_off;
+static size_t g_glibc_pthread_keys_off;
+static size_t g_glibc_pthread_key_block_off;
+static size_t g_glibc_pthread_user_stack_off;
+static uint8_t g_glibc_pthread_user_stack;
 enum glibc_clear_tid_protocol {
     GLIBC_CLEAR_TID_NONE,
     GLIBC_CLEAR_TID_IN_TID,
@@ -3180,7 +3187,6 @@ static int g_glibc_x86_pointer_guard_in_tcb;
 static size_t g_glibc_x86_private_rseq_off;
 #endif
 #if defined(__aarch64__)
-static size_t g_glibc_pthread_stackblock_size_off;
 enum glibc_aarch64_rseq_storage {
     GLIBC_AARCH64_RSEQ_NONE,
     GLIBC_AARCH64_RSEQ_PRIVATE_PTHREAD,
@@ -5090,10 +5096,15 @@ static int x86_cet_target_contract_valid(
         if (initial_feature != 0 || (control & UINT8_C(0xc0)) != 0 ||
             ((control >> 4) & 3U) == 3U)
             return 0;
-        if (x86_cet_active_consumer_scan(
-                elf, elf_size, &ehdr, active_ecx_vaddr, feature_vaddr,
-                setup_vaddr, 2048,
-                &contract.active_consumer_file_offset) != 1)
+        /* glibc's public query for this CPUID leaf names the same word. */
+        if (g_glibc_facts.version != 0
+                ? g_glibc_facts.glro_cpuid_7 +
+                          (X86_CPUF_ACTIVE_OFFSET + X86_CPUF_ECX_OFFSET) !=
+                      cpu_contract->cpu_features_offset + active_ecx_offset
+                : x86_cet_active_consumer_scan(
+                      elf, elf_size, &ehdr, active_ecx_vaddr, feature_vaddr,
+                      setup_vaddr, 2048,
+                      &contract.active_consumer_file_offset) != 1)
             return 0;
         contract.feature_1_offset =
             feature_vaddr - identity->global_vaddr;
@@ -5322,6 +5333,7 @@ static void publish_glibc_stack_fields(const struct glibc_ver_offsets *o)
      * posix_spawn map their stacks from it. */
     if (o->gl_stack_flags >= 0)
         *(int    *)(g_fake_rtld_global + o->gl_stack_flags) =
+            g_glibc_facts.version != 0 ? (int)g_glibc_facts.stack_flags :
             g_glibc_minor >= 43 ? PROT_READ | PROT_WRITE : PF_R | PF_W;
 
     /* Empty circular lists for stack tracking (glibc ≥ 2.34) */
@@ -5821,6 +5833,43 @@ static const struct glibc_ver_offsets *derive_glibc_callback_offsets(
     return o;
 }
 
+/* Whether the packer's observations describe these exact two objects, in
+ * values which the loader can use.  Each field is compared or bounded again
+ * where it is adopted. */
+static int observed_glibc_facts_match(uint64_t rtld_end, size_t glro_size,
+                                      size_t gl_size)
+{
+    const struct dlfrz_glibc_facts *facts = &g_glibc_facts;
+
+    return facts->version == DLFRZ_GLIBC_FACTS_VERSION &&
+           facts->rtld_end == rtld_end &&
+           facts->glro_size == glro_size && facts->gl_size == gl_size &&
+           facts->glro_pagesize == GLRO_DL_PAGESIZE_OFF &&
+           facts->glro_minsigstacksize == GLRO_DL_MINSIGSTKSZ_OFF &&
+           facts->glro_clktck == GLRO_DL_CLKTCK_OFF &&
+           facts->glro_auxv == GLRO_DL_AUXV_OFF &&
+#if defined(__x86_64__)
+           facts->glro_fpu_control == GLRO_DL_FPU_CONTROL_OFF &&
+           facts->fpu_control != 0 && facts->fpu_control <= UINT16_MAX &&
+#elif defined(__aarch64__)
+           /* No newer argument block than arch_invoke_ifunc() can fill. */
+           facts->ifunc_args_size >= 3 * sizeof(uint64_t) &&
+           facts->ifunc_args_size <= 5 * sizeof(uint64_t) &&
+           facts->ifunc_args_size % sizeof(uint64_t) == 0 &&
+#endif
+           (facts->stack_flags == (PF_R | PF_W) ||
+            facts->stack_flags == (PROT_READ | PROT_WRITE));
+}
+
+static int glibc_dlfcn_hook_consumed(const uint8_t *libc, size_t libc_size,
+                                     int offset)
+{
+    return g_glibc_facts.version != 0
+        ? offset >= 0 && (uint32_t)offset == g_glibc_facts.glro_dlfcn_hook
+        : dlfrz_glibc_dlfcn_hook_consumer_valid(
+              libc, libc_size, offset, NULL);
+}
+
 /* libc's public dlfcn functions all dispatch through GLRO(dl_dlfcn_hook).
  * Exactly one word after the callback block may satisfy that contract, and
  * its distance shows which optional words glibc placed before it. */
@@ -5834,8 +5883,7 @@ static int derive_glibc_hook_offsets(const uint8_t *libc, size_t libc_size)
     for (int offset = first; offset <= first + 4 * word; offset += word) {
         if (!glibc_private_field_fits(offset, sizeof(void *),
                                       g_glibc_rtld_global_ro_size) ||
-            !dlfrz_glibc_dlfcn_hook_consumer_valid(
-                libc, libc_size, offset, NULL))
+            !glibc_dlfcn_hook_consumed(libc, libc_size, offset))
             continue;
         if (hook >= 0)
             return 0;
@@ -5848,7 +5896,7 @@ static int derive_glibc_hook_offsets(const uint8_t *libc, size_t libc_size)
     /* 2.35 has a callback here which only ld.so uses.  From 2.42 the word is
      * _dl_readonly_area, which ld.so leaves to be filled at startup. */
     if (hook == first + 2 * word && !g_glibc_derived_extra_callback) {
-        if (g_glibc_minor < 42)
+        if (g_glibc_minor < (g_glibc_facts.version != 0 ? 41 : 42))
             return 0;
         g_glibc_readonly_area_offset = first + word;
     } else if (g_glibc_minor >= 42) {
@@ -5911,7 +5959,8 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
         return NULL;
     }
     if (development_release) {
-        release_minor = dlfrz_glibc_elf_snapshot_minor(elf, elf_size);
+        release_minor = dlfrz_glibc_elf_snapshot_minor(
+            elf, elf_size, g_glibc_facts.version != 0);
         if (release_minor < 0) {
             ldr_dbg("[loader] refusing glibc development snapshot\n");
             return NULL;
@@ -5924,6 +5973,14 @@ detect_glibc_offsets_from_interp(const uint8_t *mem, uint64_t mem_foff,
     if (!dlfrz_elf64_dyn_view_init(elf, elf_size, &view) ||
         !dlfrz_glibc_rtld_identity(elf, elf_size, &identity)) {
         ldr_dbg("[loader] missing structural glibc rtld identity\n");
+        return NULL;
+    }
+
+    if (g_glibc_facts.version != 0 &&
+        !observed_glibc_facts_match(metas[idx].vaddr_hi,
+                                    (size_t)identity.global_ro_size,
+                                    (size_t)identity.global_size)) {
+        ldr_dbg("[loader] observed glibc facts do not describe this ld.so\n");
         return NULL;
     }
 
@@ -6193,27 +6250,36 @@ static int embedded_glibc_libc_release_matches(
         if (development_release)
             libc_minor = g_glibc_layout_derived
                 ? dlfrz_glibc_elf_snapshot_minor(
-                      elf, (size_t)entry->data_size) : -1;
+                      elf, (size_t)entry->data_size,
+                      g_glibc_facts.version != 0) : -1;
         if (libc_minor != interpreter_minor ||
             (g_glibc_layout_derived &&
              !derive_glibc_hook_offsets(elf, (size_t)entry->data_size)) ||
             (g_glibc_dlfcn_hook_offset >= 0 &&
-             !dlfrz_glibc_dlfcn_hook_consumer_valid(
+             !glibc_dlfcn_hook_consumed(
                  elf, (size_t)entry->data_size,
-                 g_glibc_dlfcn_hook_offset, NULL))
-#if defined(__x86_64__)
-            || !dlfrz_glibc_x86_getauxval_contract_valid(
-                   elf, (size_t)entry->data_size,
-                   interp_identity.global_ro_size,
-                   &aux_contract, NULL)
-#elif defined(__aarch64__)
-            || !dlfrz_glibc_aarch64_getauxval_contract_valid(
-                   elf, (size_t)entry->data_size,
-                   interp_identity.global_ro_size,
-                   &aux_contract, NULL)
-#endif
-            )
+                 g_glibc_dlfcn_hook_offset)))
             return 0;
+        if (g_glibc_facts.version != 0) {
+            if (g_glibc_facts.libc_end != metas[i].vaddr_hi)
+                return 0;
+            aux_contract.hwcap_offset = g_glibc_facts.glro_hwcap;
+            aux_contract.hwcap2_offset = g_glibc_facts.glro_hwcap2;
+        } else if (
+#if defined(__x86_64__)
+            !dlfrz_glibc_x86_getauxval_contract_valid(
+                elf, (size_t)entry->data_size,
+                interp_identity.global_ro_size, &aux_contract, NULL)
+#elif defined(__aarch64__)
+            !dlfrz_glibc_aarch64_getauxval_contract_valid(
+                elf, (size_t)entry->data_size,
+                interp_identity.global_ro_size, &aux_contract, NULL)
+#else
+            1
+#endif
+            ) {
+            return 0;
+        }
         found = entry;
     }
 #if defined(__x86_64__)
@@ -6707,29 +6773,39 @@ static void glibc_aarch64_mark_rseq_unavailable(uintptr_t tp)
         GLIBC_RSEQ_CPU_ID_REGISTRATION_FAILED;
 }
 
-/* Native AArch64 glibc leaves the initial thread's stackblock NULL and stores
- * only __libc_stack_end in stackblock_size.  This preserves its intentional
+#endif
+
+/* Native glibc leaves the initial thread's stackblock NULL and stores only
+ * __libc_stack_end in stackblock_size.  This preserves its intentional
  * pthread_getattr_np /proc fallback and avoids inventing private guard or
- * stackblock fields.  The one written offset is decoded from the target's
- * __libc_alloca_cutoff consumer during thread-contract admission. */
-static void glibc_aarch64_set_main_stack_end(uintptr_t stack_end)
+ * stackblock fields. */
+static void glibc_set_main_stack_end(uintptr_t stack_end)
 {
+    uintptr_t self = arch_get_tp();
+
     if (g_is_musl_runtime || !stack_end || !g_glibc_thread_contract_valid)
         return;
-
-    uintptr_t self = glibc_aarch64_pthread_self_from_tp(arch_get_tp());
+#if defined(__aarch64__)
+    self = glibc_aarch64_pthread_self_from_tp(self);
+#else
+    if (g_glibc_split_pthread)
+        return;
+#endif
     *(size_t *)(self + g_glibc_pthread_stackblock_size_off) =
         (size_t)stack_end;
 }
-#endif
 
 /* The real rtld links the initial descriptor into dl_stack_user.  Direct
  * loading does not run that code, but fork's child-side reclaim_stacks still
  * removes THREAD_SELF->list.  Initialize the exact target-described list node
  * as a self-contained list; do not infer it from an adjacent private field. */
-static int init_glibc_main_thread_list(uintptr_t tp)
+/* ld.so prepares the initial thread before any constructor runs.  Without
+ * its place on the list of threads, set*id() called by another thread would
+ * leave this one privileged. */
+static int init_glibc_main_thread(uintptr_t tp)
 {
     uintptr_t self;
+    uintptr_t *list, *head, *robust;
 
     if (!g_glibc_thread_contract_valid)
         return -1;
@@ -6745,10 +6821,32 @@ static int init_glibc_main_thread_list(uintptr_t tp)
             g_glibc_pthread_size - g_glibc_pthread_list_off)
         return -1;
 
-    *(uintptr_t *)(self + g_glibc_pthread_list_off) =
-        self + g_glibc_pthread_list_off;
-    *(uintptr_t *)(self + g_glibc_pthread_list_off + sizeof(uintptr_t)) =
-        self + g_glibc_pthread_list_off;
+    list = (uintptr_t *)(self + g_glibc_pthread_list_off);
+    list[0] = list[1] = (uintptr_t)list;
+    /* Through 2.33 libpthread's own constructor does the rest. */
+    if (g_glibc_split_pthread)
+        return 0;
+    if (!g_glibc_off || g_glibc_off->gl_stack_user < 0)
+        return -1;
+    head = (uintptr_t *)(g_fake_rtld_global + g_glibc_off->gl_stack_user);
+    if (head[0] != (uintptr_t)head || head[1] != (uintptr_t)head)
+        return -1;
+    list[0] = list[1] = (uintptr_t)head;
+    head[0] = head[1] = (uintptr_t)list;
+
+    /* struct robust_list_head, after glibc's pointer back into it.  A mutex
+     * is found from its list entry, 32 bytes past its lock word. */
+    robust = (uintptr_t *)(self + g_glibc_pthread_robust_off);
+    robust[-1] = robust[0] = (uintptr_t)robust;
+    robust[1] = (uintptr_t)-32;
+    robust[2] = 0;
+    (void)arch_raw_syscall2(SYS_set_robust_list, (long)robust,
+                            3 * sizeof(uintptr_t));
+    *(uintptr_t *)(self + g_glibc_pthread_keys_off) =
+        self + g_glibc_pthread_key_block_off;
+    /* Joining this thread must not free the stack it was started on. */
+    *(uint8_t *)(self + g_glibc_pthread_user_stack_off) =
+        g_glibc_pthread_user_stack;
     return 0;
 }
 
@@ -18299,10 +18397,20 @@ static int vfs_init_dirs(void)
                 vfs_is_directory_entry(&g_vfs_table[i])) < 0)
             goto fail;
     }
-    /* File capture owns these directory views.  ELF-only parents added below
-     * remain overlays so tracing libraries alone does not hide host data. */
-    for (size_t i = 0; i < g_vfs_dir_count; i++)
-        g_vfs_dirs[i].captured_data = 1;
+    /* A captured directory's view is complete.  Mere parents of what was
+     * captured remain overlays, so that embedding one file or library does
+     * not hide the host's others next to it. */
+    for (size_t i = 0; i < g_vfs_table_size; i++) {
+        size_t index;
+
+        if (!g_vfs_table[i].path || !vfs_is_directory_entry(&g_vfs_table[i]))
+            continue;
+        index = vfs_dir_lookup_index_n(g_vfs_table[i].path,
+                                       g_vfs_table[i].path_length);
+        if (index == SIZE_MAX)
+            goto fail;
+        g_vfs_dirs[index].captured_data = 1;
+    }
     /* Also derive parent directories from frozen DLOPEN entries so that
     * directories whose only contents are dlopen-served .so files
     * report as existing.  Otherwise vfs_path_is_sealed_miss can make
@@ -18574,6 +18682,11 @@ struct vfs_dirfd_map {
     mode_t placeholder_type;
     struct timespec placeholder_ctime;
     const struct vfs_dir_entry *entry;
+    /* Where a listing through the descriptor itself has got to, once the
+     * host's own entries have come to an end at that file offset. */
+    int    host_done;
+    off_t  host_end;
+    size_t overlay_next;
     char   path[PATH_MAX];
 };
 
@@ -19036,6 +19149,7 @@ static int remember_vfs_dirfd_locked(int fd, const char *path,
         placeholder_status.st_mode & S_IFMT;
     g_vfs_dirfd_maps[slot].placeholder_ctime = placeholder_status.st_ctim;
     g_vfs_dirfd_maps[slot].entry = directory_entry;
+    g_vfs_dirfd_maps[slot].host_done = 0;
     memcpy(g_vfs_dirfd_maps[slot].path, path, path_len + 1);
     if (inserted)
         vfs_fd_hint_add_locked(fd);
@@ -19411,12 +19525,99 @@ static int vfs_relative_path_is_canonical(const char *path)
     }
 }
 
+static int vfs_path_is_embedded(const char *path)
+{
+    return vfs_lookup(path) != NULL || vfs_dir_exists(path) ||
+           frozen_elf_find(path) >= 0;
+}
+
+/* Embedded files are found by name, under the spelling "/a/b".  Return that
+ * spelling of PATH, in BUFFER, if it names one of them; otherwise PATH, whose
+ * meaning is the kernel's to decide.  BUFFER may hold PATH already. */
+static const char *vfs_embedded_spelling(const char *path, char *buffer,
+                                         size_t size)
+{
+    char spelling[PATH_MAX];
+    size_t used = 0;
+    size_t i;
+    const struct vfs_entry *entry;
+    int directory = 0;
+
+    if (!path || path[0] != '/')
+        return path;
+    for (i = 0; path[i]; i++)
+        if (path[i] == '/' &&
+            (path[i + 1] == '/' || path[i + 1] == '.' || !path[i + 1]))
+            break;
+    if (!path[i] || !path[1])
+        return path;
+
+    for (i = 0; path[i];) {
+        size_t length = 0;
+
+        while (path[i] == '/')
+            i++;
+        while (path[i + length] && path[i + length] != '/')
+            length++;
+        directory = path[i + length] == '/' || length == 0;
+        if (length == 1 && path[i] == '.') {
+            directory = 1;
+        } else if (length == 2 && path[i] == '.' && path[i + 1] == '.') {
+            struct stat status;
+            const struct vfs_dir_entry *left;
+
+            /* A symbolic link's parent is not the directory it is in. */
+            spelling[used] = '\0';
+            left = vfs_dir_lookup(used ? spelling : "/");
+            if (!left)
+                return path;
+            if (!left->captured_data && used &&
+                VFS_SYSCALL(SYS_newfstatat, AT_FDCWD, spelling, &status,
+                            AT_SYMLINK_NOFOLLOW) == 0 &&
+                S_ISLNK(status.st_mode))
+                return path;
+            while (used && spelling[--used] != '/')
+                ;
+            directory = 1;
+        } else if (length) {
+            if (length + 2 > sizeof(spelling) - used)
+                return path;
+            spelling[used++] = '/';
+            ldr_memcpy(spelling + used, path + i, length);
+            used += length;
+        }
+        i += length;
+    }
+    if (used == 0)
+        spelling[used++] = '/';
+    spelling[used] = '\0';
+    if (used >= size || !vfs_path_is_embedded(spelling))
+        return path;
+    /* "file/" names nothing. */
+    entry = vfs_lookup(spelling);
+    if (directory && (vfs_is_regular_entry(entry) ||
+                      (!entry && !vfs_dir_exists(spelling))))
+        return path;
+    ldr_memcpy(buffer, spelling, used + 1);
+    return buffer;
+}
+
 static int vfs_join_mapped_path(char *resolved, size_t resolved_size,
                                 const char *directory, const char *path)
 {
     size_t position = 0;
     size_t directory_length;
 
+    /* Another spelling is accepted only for what is certainly embedded. */
+    if (resolved && directory && path && path[0] && path[0] != '/' &&
+        !vfs_relative_path_is_canonical(path) &&
+        loader_join_path(resolved, resolved_size, directory, path)) {
+        const char *spelling = vfs_embedded_spelling(resolved, resolved,
+                                                     resolved_size);
+
+        if (vfs_path_is_embedded(spelling))
+            return VFS_PATH_MAPPED_DIRFD;
+    }
     if (!resolved || !directory || !path || resolved_size == 0 ||
         !vfs_relative_path_is_canonical(path)) {
         set_loader_errno(path && path[0] ? EINVAL : ENOENT);
@@ -19513,11 +19714,11 @@ static const char *resolve_vfs_path_from_cwd(const char *path,
             AT_FDCWD, path, resolved, resolved_sz);
 
         if (resolution > 0)
-            return resolved;
+            path = resolved;
         if (resolution == VFS_PATH_REFUSED)
             return NULL;
     }
-    return path;
+    return vfs_embedded_spelling(path, resolved, resolved_sz);
 }
 
 static void *vfs_opendir(const char *path)
@@ -19553,13 +19754,14 @@ static void *vfs_opendir(const char *path)
 
     vfs_dbg_op("opendir", lookup_path, "enter");
 
-    /* ELF-only overlays still need uncaptured host data.  Directories
-     * represented by file capture enumerate the frozen tree without probing
-     * the original path. */
-    if (has_vfs && !vfs_directory->captured_data) {
+    /* Overlays still need uncaptured host data.  A captured directory
+     * enumerates the frozen tree without probing the original path. */
+    if (!has_vfs || !vfs_directory->captured_data) {
         fd = (int)VFS_SYSCALL(
-            SYS_openat, AT_FDCWD, lookup_path,
+            SYS_openat, AT_FDCWD, has_vfs ? lookup_path : path,
             O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK, 0);
+        if (fd < 0 && !has_vfs)
+            return NULL;
     }
 
     h = vfs_alloc_dir_handle();
@@ -19588,9 +19790,13 @@ static void *vfs_opendir(const char *path)
             vfs_initialize_real_dir_position(h);
         vfs_dbg_op("opendir", lookup_path,
                    h->real_directory ? "merged" : "virtual");
+    } else {
+        h->real_directory = 1;
+        h->phase = -1;
+        vfs_initialize_real_dir_position(h);
     }
     lock_token = vfs_dirfd_lock();
-    if (fd >= 0 && remember_vfs_dirfd_locked(fd, lookup_path, 0) < 0) {
+    if (has_vfs && fd >= 0 && remember_vfs_dirfd_locked(fd, lookup_path, 0) < 0) {
         int saved_errno = loader_errno_value();
 
         (void)VFS_SYSCALL(SYS_close, fd);
@@ -19805,21 +20011,149 @@ static int vfs_real_dirent_next(struct vfs_dir_handle *handle)
     }
 }
 
-static int vfs_real_dirent_is_shadowed(
-    const struct vfs_dir_handle *handle, const char *name)
+static int vfs_real_name_is_shadowed(const char *directory,
+                                     const char *name)
 {
     char path[PATH_MAX];
 
-    if (!handle || !handle->vfs_path || !name || !name[0] ||
+    if (!directory || !name || !name[0] ||
         strcmp(name, ".") == 0 || strcmp(name, "..") == 0 ||
-        !loader_join_gnu_search_path(
-            path, sizeof(path), handle->vfs_path, name))
+        !loader_join_gnu_search_path(path, sizeof(path), directory, name))
         return 0;
     /* Immutable captured identities take overlay precedence.  This includes
      * negative records: a host file created after the trace must not appear
      * in readdir while open/stat consistently report that captured miss. */
     return vfs_lookup(path) != NULL || vfs_dir_exists(path) ||
            frozen_elf_find(path) >= 0;
+}
+
+static int vfs_real_dirent_is_shadowed(
+    const struct vfs_dir_handle *handle, const char *name)
+{
+    return handle && vfs_real_name_is_shadowed(handle->vfs_path, name);
+}
+
+/* Drop the records of BUFFER which embedded paths take precedence over. */
+static long vfs_filter_host_dirents(const char *directory,
+                                    unsigned char *buffer, size_t length)
+{
+    size_t kept = 0;
+    size_t position = 0;
+
+    while (position < length) {
+        const size_t name_offset =
+            offsetof(struct ldr_linux_dirent64, d_name);
+        unsigned char *record = buffer + position;
+        uint16_t size;
+
+        if (length - position <= name_offset)
+            break;
+        ldr_memcpy(&size, record + offsetof(struct ldr_linux_dirent64,
+                                            d_reclen), sizeof(size));
+        if (size <= name_offset || size > length - position)
+            break;
+        if (!vfs_real_name_is_shadowed(
+                directory, (const char *)record + name_offset)) {
+            for (size_t i = 0; kept != position && i < size; i++)
+                buffer[kept + i] = record[i];
+            kept += size;
+        }
+        position += size;
+    }
+    return (long)kept;
+}
+
+/* libc's own directory walkers (scandir, glob, nftw, fts) list what they
+ * opened with this instead of the public readdir.  The descriptor's file
+ * offset is the position in an embedded listing, so that seeking and
+ * duplicating the descriptor behave as for any other. */
+static ssize_t vfs_getdents64(int fd, void *buffer, size_t size)
+{
+    const size_t name_offset = offsetof(struct ldr_linux_dirent64, d_name);
+    struct vfs_dirfd_map *mapping = NULL;
+    const struct vfs_dir_entry *directory;
+    unsigned char *out = buffer;
+    runtime_loader_lock_token lock_token;
+    long position;
+    long result;
+    size_t next;
+    size_t count;
+    size_t used = 0;
+
+    if (!vfs_fd_hint_maybe_mapped(fd))
+        return VFS_SYSCALL(SYS_getdents64, fd, buffer, size);
+    lock_token = vfs_dirfd_lock();
+    mapping = (struct vfs_dirfd_map *)lookup_vfs_dirfd_mapping_locked(fd);
+    if (!mapping) {
+        vfs_dirfd_unlock(lock_token);
+        return VFS_SYSCALL(SYS_getdents64, fd, buffer, size);
+    }
+    result = -1;
+    position = VFS_SYSCALL(SYS_lseek, fd, 0, SEEK_CUR);
+    if (position < 0)
+        goto out;
+    directory = mapping->entry;
+    next = (size_t)position;
+    if (mapping->path_backing) {
+        if (mapping->host_done && mapping->host_end != (off_t)position)
+            mapping->host_done = 0;
+        while (!mapping->host_done) {
+            result = VFS_SYSCALL(SYS_getdents64, fd, buffer, size);
+            if (result < 0)
+                goto out;
+            if (result == 0) {
+                mapping->host_done = 1;
+                mapping->overlay_next = 0;
+                position = VFS_SYSCALL(SYS_lseek, fd, 0, SEEK_CUR);
+                mapping->host_end = (off_t)position;
+                break;
+            }
+            result = vfs_filter_host_dirents(mapping->path, out,
+                                             (size_t)result);
+            if (result != 0)
+                goto out;
+        }
+        next = mapping->overlay_next;
+    }
+
+    count = directory->child_end - directory->child_begin;
+    while (next < count) {
+        const struct vfs_dir_child *child =
+            &g_vfs_dir_children[directory->child_begin + next];
+        size_t record = (name_offset + child->name_length + 1 + 7) &
+                        ~(size_t)7;
+        struct ldr_linux_dirent64 header;
+
+        if (record > UINT16_MAX || record > size - used)
+            break;
+        next++;
+        header.d_ino = child->inode;
+        header.d_off = mapping->path_backing ? (int64_t)mapping->host_end
+                                             : (int64_t)next;
+        header.d_reclen = (uint16_t)record;
+        header.d_type = child->type;
+        ldr_memset(out + used, 0, record);
+        ldr_memcpy(out + used, &header, name_offset);
+        ldr_memcpy(out + used + name_offset, child->name,
+                   child->name_length);
+        used += record;
+    }
+    if (used == 0 && next < count) {
+        set_loader_errno(EINVAL);
+        result = -1;
+        goto out;
+    }
+    if (mapping->path_backing)
+        mapping->overlay_next = next;
+    else if (used != 0 &&
+             VFS_SYSCALL(SYS_lseek, fd, (off_t)next, SEEK_SET) < 0) {
+        result = -1;
+        goto out;
+    }
+    result = (long)used;
+out:
+    vfs_dirfd_unlock(lock_token);
+    return result;
 }
 
 /* Return the direct-child component of path below directory.  Root already
@@ -21070,7 +21404,7 @@ static int vfs_open_directory_placeholder(const char *lookup_path, int flags,
         return -1;
     }
 #endif
-    /* ELF-only overlays retain uncaptured host data without requiring -f. */
+    /* Overlays retain uncaptured host data. */
     if (directory && !directory->captured_data) {
         fd = (int)VFS_SYSCALL(
             SYS_openat, AT_FDCWD, lookup_path, flags, mode);
@@ -21178,6 +21512,8 @@ static int vfs_openat(int dirfd, const char *path, int flags, int mode)
         }
     }
 
+    lookup_path = vfs_embedded_spelling(
+        lookup_path, resolved, sizeof(resolved));
     if (lookup_path && lookup_path[0] == '/') {
         const struct vfs_entry *ve = vfs_lookup(lookup_path);
 
@@ -21665,6 +22001,8 @@ static int vfs_fstatat(int dirfd, const char *path, struct stat *buf, int flag)
         }
     }
 
+    lookup_path = vfs_embedded_spelling(
+        lookup_path, resolved, sizeof(resolved));
     if (lookup_path && lookup_path[0] == '/') {
         const struct vfs_entry *ve = vfs_lookup(lookup_path);
         if (ve && vfs_is_negative_entry(ve)) {
@@ -21826,6 +22164,8 @@ static int vfs_faccessat(int dirfd, const char *path, int amode, int flag)
         }
     }
 
+    lookup_path = vfs_embedded_spelling(
+        lookup_path, resolved, sizeof(resolved));
     if (lookup_path && lookup_path[0] == '/') {
         const struct vfs_entry *ve = vfs_lookup(lookup_path);
         if (ve && vfs_is_negative_entry(ve)) {
@@ -21926,6 +22266,8 @@ static int vfs_statx(int dirfd, const char *path, int flags,
         }
     }
 
+    lookup_path = vfs_embedded_spelling(
+        lookup_path, resolved, sizeof(resolved));
     if (lookup_path && lookup_path[0] == '/') {
         const struct vfs_entry *entry = vfs_lookup(lookup_path);
 
@@ -22121,6 +22463,8 @@ static ssize_t vfs_readlinkat(int dirfd, const char *path,
         }
     }
 
+    lookup_path = vfs_embedded_spelling(
+        lookup_path, resolved, sizeof(resolved));
     if (lookup_path && lookup_path[0] == '/') {
         const struct vfs_entry *entry = vfs_lookup(lookup_path);
 
@@ -25368,9 +25712,9 @@ static const char *libc_function_resolution_detail(
     return "unknown resolution failure";
 }
 
-static void *vfs_libc_function_resolve(
+static void *vfs_libc_code_resolve(
     const struct loaded_obj *libc_obj, const char *name, const char *alias,
-    enum libc_function_resolution *resolution_out)
+    enum libc_function_resolution *resolution_out, int *is_ifunc)
 {
     const ElfW(Sym) *sym = NULL;
     void *address = NULL;
@@ -25394,13 +25738,15 @@ static void *vfs_libc_function_resolve(
     /* These pointers are called directly, not through an ELF relocation.
      * Accept only an ordinary, bounded function definition whose complete
      * symbol range belongs to the file-backed part of one executable PT_LOAD.
-     * In particular, never save an IFUNC resolver, zero-sized/out-of-range
+     * Save an IFUNC resolver only for a caller which asks to be told, and
+     * never a zero-sized/out-of-range
      * symbol, executable zero-fill, or data object as a callable service. */
     if (symbol_status == UNIQUE_DEFAULT_SYMBOL_ABSENT)
         return NULL;
     if (symbol_status != UNIQUE_DEFAULT_SYMBOL_FOUND || !sym ||
         sym->st_shndx == SHN_UNDEF || sym->st_shndx >= SHN_LORESERVE ||
-        ELFW(ST_TYPE)(sym->st_info) != STT_FUNC ||
+        (ELFW(ST_TYPE)(sym->st_info) != STT_FUNC &&
+         !(is_ifunc && ELFW(ST_TYPE)(sym->st_info) == STT_GNU_IFUNC)) ||
         sym->st_size == 0 || sym->st_size > SIZE_MAX) {
         if (resolution_out)
             *resolution_out = LIBC_FUNCTION_WRONG_TYPE_OR_VERSION;
@@ -25420,9 +25766,18 @@ static void *vfs_libc_function_resolve(
             *resolution_out = LIBC_FUNCTION_OUTSIDE_EXECUTABLE_LOAD;
         return NULL;
     }
+    if (is_ifunc)
+        *is_ifunc = ELFW(ST_TYPE)(sym->st_info) == STT_GNU_IFUNC;
     if (resolution_out)
         *resolution_out = LIBC_FUNCTION_RESOLVED;
     return address;
+}
+
+static void *vfs_libc_function_resolve(
+    const struct loaded_obj *libc_obj, const char *name, const char *alias,
+    enum libc_function_resolution *resolution_out)
+{
+    return vfs_libc_code_resolve(libc_obj, name, alias, resolution_out, NULL);
 }
 
 static void *vfs_libc_function(const struct loaded_obj *libc_obj,
@@ -25445,40 +25800,15 @@ static void *vfs_libc_function(const struct loaded_obj *libc_obj,
  * proven to belong to one file-backed executable PT_LOAD.  Target code has
  * not started and no other target thread exists, so each page can make a
  * W^X-preserving RX -> RW -> RX transition without racing execution. */
-static int vfs_patch_libc_open_gateway(const struct loaded_obj *libc_obj,
-                                       const char *name, void *target,
-                                       uintptr_t *patched,
-                                       size_t *patched_count,
-                                       size_t patched_capacity)
+static int vfs_patch_libc_code(void *address, size_t size, void *target,
+                               uintptr_t *patched, size_t *patched_count,
+                               size_t patched_capacity)
 {
-    const ElfW(Sym) *symbol = NULL;
-    void *address = NULL;
-    void *file_address = NULL;
     uintptr_t page_start;
     uintptr_t page_end;
     size_t gateway_size;
-    int symbol_status;
     unsigned char gateway[32];
 
-    if (!libc_obj || !name || !target || !patched || !patched_count ||
-        !g_page_size || (g_page_size & (g_page_size - 1U)) != 0)
-        return -1;
-    symbol_status = unique_default_exported_symbol(
-        libc_obj, name, &symbol);
-    if (symbol_status == UNIQUE_DEFAULT_SYMBOL_ABSENT)
-        return 0;
-    if (symbol_status != UNIQUE_DEFAULT_SYMBOL_FOUND || !symbol ||
-        symbol->st_shndx == SHN_UNDEF ||
-        symbol->st_shndx >= SHN_LORESERVE ||
-        ELFW(ST_TYPE)(symbol->st_info) != STT_FUNC ||
-        symbol->st_size == 0 || symbol->st_size > SIZE_MAX ||
-        !loaded_obj_vaddr_pointer(
-            libc_obj, symbol->st_value, (size_t)symbol->st_size,
-            PF_R | PF_X, &address) || !address ||
-        !loaded_obj_file_vaddr_pointer(
-            libc_obj, symbol->st_value, (size_t)symbol->st_size,
-            &file_address) || file_address != address)
-        return -1;
     for (size_t i = 0; i < *patched_count; i++)
         if (patched[i] == (uintptr_t)address)
             return 1;
@@ -25525,7 +25855,7 @@ static int vfs_patch_libc_open_gateway(const struct loaded_obj *libc_obj,
 #else
     return -1;
 #endif
-    if ((size_t)symbol->st_size < gateway_size ||
+    if (size < gateway_size ||
         (uintptr_t)address > UINTPTR_MAX - gateway_size)
         return -1;
     page_start = (uintptr_t)address & ~(uintptr_t)(g_page_size - 1U);
@@ -25551,7 +25881,295 @@ static int vfs_patch_libc_open_gateway(const struct loaded_obj *libc_obj,
     return 1;
 }
 
-static int install_vfs_libc_open_gateways(struct loaded_obj *objs, int nobj)
+static int vfs_patch_libc_gateway(const struct loaded_obj *libc_obj,
+                                       const char *name, void *target,
+                                       uintptr_t *patched,
+                                       size_t *patched_count,
+                                       size_t patched_capacity)
+{
+    const ElfW(Sym) *symbol = NULL;
+    void *address = NULL;
+    void *file_address = NULL;
+    int symbol_status;
+
+    if (!libc_obj || !name || !target || !patched || !patched_count ||
+        !g_page_size || (g_page_size & (g_page_size - 1U)) != 0)
+        return -1;
+    symbol_status = unique_default_exported_symbol(
+        libc_obj, name, &symbol);
+    if (symbol_status == UNIQUE_DEFAULT_SYMBOL_ABSENT)
+        return 0;
+    if (symbol_status != UNIQUE_DEFAULT_SYMBOL_FOUND || !symbol ||
+        symbol->st_shndx == SHN_UNDEF ||
+        symbol->st_shndx >= SHN_LORESERVE ||
+        ELFW(ST_TYPE)(symbol->st_info) != STT_FUNC ||
+        symbol->st_size == 0 || symbol->st_size > SIZE_MAX ||
+        !loaded_obj_vaddr_pointer(
+            libc_obj, symbol->st_value, (size_t)symbol->st_size,
+            PF_R | PF_X, &address) || !address ||
+        !loaded_obj_file_vaddr_pointer(
+            libc_obj, symbol->st_value, (size_t)symbol->st_size,
+            &file_address) || file_address != address)
+        return -1;
+    return vfs_patch_libc_code(address, (size_t)symbol->st_size, target,
+                               patched, patched_count, patched_capacity);
+}
+
+/* Whether NAME can be replaced.  Unlike open, the services below are only
+ * ever missing or too short because this libc is built differently. */
+static int vfs_libc_gateway_fits(const struct loaded_obj *libc_obj,
+                                 const char *name)
+{
+    const ElfW(Sym) *symbol = NULL;
+
+    return unique_default_exported_symbol(libc_obj, name, &symbol) ==
+               UNIQUE_DEFAULT_SYMBOL_FOUND && symbol &&
+           ELFW(ST_TYPE)(symbol->st_info) == STT_FUNC &&
+           symbol->st_shndx != SHN_UNDEF &&
+           symbol->st_shndx < SHN_LORESERVE && symbol->st_size >= 24;
+}
+
+/* The target of a direct call at OFFSET of CODE, if there is one. */
+static const uint8_t *vfs_direct_call_target(
+    const struct loaded_obj *libc_obj, const uint8_t *code, size_t length,
+    size_t offset, size_t target_length)
+{
+    uint64_t target;
+    void *address = NULL;
+
+#if defined(__x86_64__)
+    if (length < 5 || offset > length - 5 || code[offset] != 0xe8)
+        return NULL;
+    target = (uint64_t)(uintptr_t)(code + offset + 5) +
+             (uint64_t)(int64_t)(int32_t)read_u32_le(code + offset + 1);
+#elif defined(__aarch64__)
+    uint32_t instruction;
+
+    if (offset % 4 != 0 || length < 4 || offset > length - 4)
+        return NULL;
+    instruction = read_u32_le(code + offset);
+    if (instruction >> 26 != 0x25U)
+        return NULL;
+    instruction = (instruction & UINT32_C(0x03ffffff)) << 2;
+    target = (uint64_t)(uintptr_t)(code + offset) +
+             (instruction ^ UINT64_C(0x08000000)) - UINT64_C(0x08000000);
+#else
+    (void)code; (void)length; (void)offset;
+    return NULL;
+#endif
+    return loaded_obj_vaddr_pointer(libc_obj, target - libc_obj->base,
+                                    target_length, PF_R | PF_X, &address)
+        ? address : NULL;
+}
+
+/* Whether CODE begins a function which makes system call NUMBER and has room
+ * for a gateway: the call, or where its failure is handled, comes later. */
+static int vfs_code_makes_syscall(const uint8_t *code, size_t length,
+                                  uint32_t number)
+{
+#if defined(__x86_64__)
+    for (size_t i = 0; i + 5 <= length && code[i] != 0xc3; i++) {
+        if (code[i] != 0xb8 || read_u32_le(code + i + 1) != number)
+            continue;
+        for (size_t j = i + 5; j + 10 <= length && j < i + 40; j++) {
+            if (code[j] != 0x0f || code[j + 1] != 0x05)
+                continue;
+            /* cmp $-4096, %rax; ja */
+            return j >= 22 ||
+                   (code[j + 2] == 0x48 && code[j + 3] == 0x3d &&
+                    code[j + 8] == 0x77 && code[j + 9] < 0x80 &&
+                    j + 10 + code[j + 9] >= 22);
+        }
+        return 0;
+    }
+#elif defined(__aarch64__)
+    for (size_t i = 0; i + 4 <= length; i += 4) {
+        if (read_u32_le(code + i) == UINT32_C(0xd65f03c0)) /* ret */
+            return 0;
+        /* mov x8, number */
+        if (read_u32_le(code + i) != (UINT32_C(0xd2800008) | number << 5))
+            continue;
+        for (size_t j = i + 4; j + 12 <= length && j < i + 40; j += 4) {
+            uint32_t branch;
+
+            if (read_u32_le(code + j) != UINT32_C(0xd4000001)) /* svc 0 */
+                continue;
+            branch = read_u32_le(code + j + 8); /* after cmn: b.hi */
+            return j >= 20 ||
+                   ((branch & UINT32_C(0xff80001f)) ==
+                        UINT32_C(0x54000008) &&
+                    j + 8 + ((branch >> 5) & 0x3ffffU) * 4 >= 20);
+        }
+        return 0;
+    }
+#else
+    (void)code; (void)length; (void)number;
+#endif
+    return 0;
+}
+
+static int glibc_target_function_view(
+    const struct loaded_obj *libc_obj, const char *name,
+    size_t minimum, size_t maximum, const uint8_t **code_out,
+    size_t *length_out);
+
+/* Before 2.30 only libc's own functions could reach its directory reader. */
+static uint8_t *vfs_glibc_private_getdents(const struct loaded_obj *libc_obj)
+{
+    enum { BODY = 64 };
+    const uint8_t *code;
+    const uint8_t *found = NULL;
+    size_t length;
+
+    if (!glibc_target_function_view(libc_obj, "readdir64", 32, 4096, &code,
+                                    &length))
+        return NULL;
+    for (size_t i = 0; i < length; i++) {
+        const uint8_t *target = vfs_direct_call_target(
+            libc_obj, code, length, i, BODY);
+
+        if (!target || target == found ||
+            !vfs_code_makes_syscall(target, BODY, SYS_getdents64))
+            continue;
+        if (found)
+            return NULL;
+        found = target;
+    }
+    return (uint8_t *)(uintptr_t)found;
+}
+
+/* Gnu libc opens a directory relative to another through a function it does
+ * not export.  scandirat calls opendirat, which calls it.  Functions which
+ * are redirected already are not it: opendir often follows opendirat. */
+static uint8_t *vfs_glibc_private_openat(const struct loaded_obj *libc_obj,
+                                         const uintptr_t *patched,
+                                         size_t patched_count)
+{
+    enum { WINDOW = 96, BODY = 200 };
+    const uint8_t *scan;
+    const uint8_t *found = NULL;
+    size_t length;
+
+    if (!glibc_target_function_view(libc_obj, "scandirat64", 16, 4096, &scan,
+                                    &length))
+        return NULL;
+    if (length > WINDOW)
+        length = WINDOW;
+    for (size_t i = 0; i < length; i++) {
+        const uint8_t *open_directory = vfs_direct_call_target(
+            libc_obj, scan, length, i, WINDOW);
+
+        for (size_t j = 0; open_directory && j < WINDOW; j++) {
+            const uint8_t *open_file = vfs_direct_call_target(
+                libc_obj, open_directory, WINDOW, j, BODY);
+
+            for (size_t k = 0; open_file && k < patched_count; k++)
+                if (patched[k] == (uintptr_t)open_file)
+                    open_file = NULL;
+            if (!open_file || open_file == found ||
+                !vfs_code_makes_syscall(open_file, BODY, SYS_openat))
+                continue;
+            if (found)
+                return NULL;
+            found = open_file;
+        }
+    }
+    return (uint8_t *)(uintptr_t)found;
+}
+
+/* Let the directory walkers inside libc see embedded files.  Gnu libc's
+ * read every directory with getdents64 and musl's use the public functions;
+ * both look at files with the public stat functions. */
+static int install_vfs_libc_walker_gateways(
+    const struct loaded_obj *libc_obj, uintptr_t *patched,
+    size_t *patched_count, size_t patched_capacity)
+{
+    static const struct {
+        const char *name;
+        void *target;
+    } status[] = {
+        { "fstatat64",    (void *)vfs_fstatat  },
+        { "fstatat",      (void *)vfs_fstatat  },
+        { "__fxstatat64", (void *)vfs_fxstatat },
+        { "__fxstatat",   (void *)vfs_fxstatat },
+        { "stat64",       (void *)vfs_stat     },
+        { "stat",         (void *)vfs_stat     },
+        { "lstat64",      (void *)vfs_lstat    },
+        { "lstat",        (void *)vfs_lstat    },
+        { "fstat64",      (void *)vfs_fstat    },
+        { "fstat",        (void *)vfs_fstat    },
+        { "__xstat64",    (void *)vfs_xstat    },
+        { "__xstat",      (void *)vfs_xstat    },
+        { "__lxstat64",   (void *)vfs_lxstat   },
+        { "__lxstat",     (void *)vfs_lxstat   },
+        { "__fxstat64",   (void *)vfs_fxstat   },
+        { "__fxstat",     (void *)vfs_fxstat   },
+    }, streams[] = {
+        { "opendir",      (void *)vfs_opendir   },
+        { "fdopendir",    (void *)vfs_fdopendir },
+        { "readdir",      (void *)vfs_readdir   },
+        { "closedir",     (void *)vfs_closedir  },
+    };
+    const size_t nstreams = sizeof(streams) / sizeof(streams[0]);
+
+    if (!g_is_musl_runtime) {
+        uint8_t *reader = NULL;
+
+        if (!vfs_libc_gateway_fits(libc_obj, "getdents64") &&
+            !(reader = vfs_glibc_private_getdents(libc_obj)))
+            goto unavailable;
+        if ((reader
+                 ? vfs_patch_libc_code(reader, 24, (void *)vfs_getdents64,
+                                       patched, patched_count,
+                                       patched_capacity)
+                 : vfs_patch_libc_gateway(
+                       libc_obj, "getdents64", (void *)vfs_getdents64,
+                       patched, patched_count, patched_capacity)) < 0)
+            return -1;
+        uint8_t *private_openat = vfs_glibc_private_openat(
+            libc_obj, patched, *patched_count);
+
+        if (private_openat &&
+            vfs_patch_libc_code(private_openat, 24, (void *)vfs_openat,
+                                patched, patched_count,
+                                patched_capacity) < 0)
+            return -1;
+        if (!private_openat && g_debug)
+            ldr_dbg("[loader] vfs: libc's private openat was not found\n");
+    } else {
+        for (size_t i = 0; i < nstreams; i++)
+            if (!vfs_libc_gateway_fits(libc_obj, streams[i].name))
+                goto unavailable;
+        for (size_t i = 0; i < nstreams; i++)
+            if (vfs_patch_libc_gateway(
+                    libc_obj, streams[i].name, streams[i].target, patched,
+                    patched_count, patched_capacity) < 0)
+                return -1;
+        /* What these led to now leads back: every stream is ours. */
+        g_real_opendir = NULL;
+        g_real_fdopendir = NULL;
+        g_real_readdir = NULL;
+        g_real_closedir = NULL;
+        g_real_dirfd = NULL;
+        g_real_rewinddir = NULL;
+        g_real_telldir = NULL;
+        g_real_seekdir = NULL;
+    }
+    for (size_t i = 0; i < sizeof(status) / sizeof(status[0]); i++)
+        if (vfs_libc_gateway_fits(libc_obj, status[i].name) &&
+            vfs_patch_libc_gateway(
+                libc_obj, status[i].name, status[i].target, patched,
+                patched_count, patched_capacity) < 0)
+            return -1;
+    return 0;
+
+unavailable:
+    if (g_debug)
+        ldr_dbg("[loader] vfs: libc's walkers are not redirected\n");
+    return 0;
+}
+
+static int install_vfs_libc_gateways(struct loaded_obj *objs, int nobj)
 {
     static const struct {
         const char *name;
@@ -25567,7 +26185,7 @@ static int install_vfs_libc_open_gateways(struct loaded_obj *objs, int nobj)
         { "openat",            (void *)vfs_openat },
     };
     const struct loaded_obj *libc_obj;
-    uintptr_t patched[sizeof(candidates) / sizeof(candidates[0])];
+    uintptr_t patched[32];
     size_t patched_count = 0;
     int have_path_gateway = 0;
     int have_at_gateway = 0;
@@ -25578,7 +26196,7 @@ static int install_vfs_libc_open_gateways(struct loaded_obj *objs, int nobj)
     if (!libc_obj)
         return -1;
     for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
-        int result = vfs_patch_libc_open_gateway(
+        int result = vfs_patch_libc_gateway(
             libc_obj, candidates[i].name, candidates[i].target,
             patched, &patched_count,
             sizeof(patched) / sizeof(patched[0]));
@@ -25595,7 +26213,11 @@ static int install_vfs_libc_open_gateways(struct loaded_obj *objs, int nobj)
     /* At least one entry for each Linux open calling convention is required.
      * Unknown libc symbol topology fails closed instead of silently restoring
      * host-path leakage for an ostensibly captured VFS. */
-    return have_path_gateway && have_at_gateway ? 0 : -1;
+    if (!have_path_gateway || !have_at_gateway)
+        return -1;
+    return install_vfs_libc_walker_gateways(
+        libc_obj, patched, &patched_count,
+        sizeof(patched) / sizeof(patched[0]));
 }
 
 static void *required_libc_function(const struct loaded_obj *libc_obj,
@@ -25720,6 +26342,51 @@ static void target_object_initialized(const struct loaded_obj *obj)
         install_glibc_rtld_lock_callbacks(g_glibc_off);
 }
 
+/* A libc may choose its allocator for the processor.  Its resolvers can run
+ * only once it is relocated; until then these hold the resolvers. */
+static uint8_t g_target_malloc_unresolved;
+static uint8_t g_target_free_unresolved;
+
+static void *target_allocator_function(const struct loaded_obj *libc_obj,
+                                       const char *name, uint8_t *unresolved)
+{
+    int is_ifunc = 0;
+    void *address = vfs_libc_code_resolve(libc_obj, name, NULL, NULL,
+                                          &is_ifunc);
+
+    *unresolved = address && is_ifunc;
+    return address;
+}
+
+static uint64_t arch_invoke_ifunc(uintptr_t resolver);
+
+static int resolve_target_allocator(const struct loaded_obj *libc_obj)
+{
+    void *address;
+
+    if (g_target_malloc_unresolved) {
+        uint64_t target = arch_invoke_ifunc((uintptr_t)g_target_malloc);
+
+        if (!loaded_obj_vaddr_pointer(libc_obj, target - libc_obj->base, 4,
+                                      PF_X, &address))
+            return -1;
+        if (g_real_malloc)
+            g_real_malloc = (malloc_fn)address;
+        g_target_malloc = (void *(*)(size_t))address;
+        g_target_malloc_unresolved = 0;
+    }
+    if (g_target_free_unresolved) {
+        uint64_t target = arch_invoke_ifunc((uintptr_t)g_target_free);
+
+        if (!loaded_obj_vaddr_pointer(libc_obj, target - libc_obj->base, 4,
+                                      PF_X, &address))
+            return -1;
+        g_target_free = (void (*)(void *))address;
+        g_target_free_unresolved = 0;
+    }
+    return 0;
+}
+
 static int initialize_target_libc_helpers(struct loaded_obj *objs, int nobj)
 {
     const struct loaded_obj *libc_obj;
@@ -25792,12 +26459,12 @@ static int initialize_target_libc_helpers(struct loaded_obj *objs, int nobj)
          * internally.  Resolve the matching generation-specific allocator
          * and free from the admitted libc object itself, never through an
          * interposable executable/global scope. */
-        g_target_free = (void (*)(void *))required_libc_function(
-            libc_obj, "free");
+        g_target_free = (void (*)(void *))target_allocator_function(
+            libc_obj, "free", &g_target_free_unresolved);
         if (!glibc_dtv_uses_to_free())
             return -1;
-        g_target_malloc = (void *(*)(size_t))required_libc_function(
-            libc_obj, "malloc");
+        g_target_malloc = (void *(*)(size_t))target_allocator_function(
+            libc_obj, "malloc", &g_target_malloc_unresolved);
         if (!g_target_tunable_get_val || !g_target_glibc_start_main ||
             (!g_glibc_2_31 && !g_target_libc_early_init) ||
             !g_target_free ||
@@ -25816,7 +26483,9 @@ static int initialize_target_libc_helpers(struct loaded_obj *objs, int nobj)
         libc_obj, "fdopendir", NULL);
     g_real_readdir = (readdir_fn)vfs_libc_function(
         libc_obj, "readdir", "readdir64");
-    g_real_malloc = (malloc_fn)vfs_libc_function(libc_obj, "malloc", NULL);
+    g_real_malloc = g_is_musl_runtime
+        ? (malloc_fn)vfs_libc_function(libc_obj, "malloc", NULL)
+        : (malloc_fn)g_target_malloc;
     g_real_realpath = (realpath_fn)vfs_libc_function(libc_obj, "realpath", NULL);
     g_real_realpath_chk = (realpath_chk_fn)vfs_libc_function(
         libc_obj, "__realpath_chk", NULL);
@@ -25871,8 +26540,9 @@ static uint64_t arch_invoke_ifunc(uintptr_t resolver)
 
             return ((legacy_ifunc_t)resolver)(g_kernel_hwcap);
         }
-        args.size = g_glibc_minor >= 42 ? sizeof(args)
-                                        : 3 * sizeof(uint64_t);
+        args.size = g_glibc_facts.version != 0
+            ? g_glibc_facts.ifunc_args_size
+            : g_glibc_minor >= 42 ? sizeof(args) : 3 * sizeof(uint64_t);
         args.hwcap = g_kernel_hwcap;
         args.hwcap2 = g_kernel_hwcap2;
         args.hwcap3 = g_kernel_hwcap3;
@@ -28251,6 +28921,28 @@ static int initialize_glibc_aarch64_private_contract(
         if (g_debug)
             ldr_dbg("[loader] target AArch64 libc object is absent\n");
         return -1;
+    }
+    if (g_glibc_facts.version != 0) {
+        const struct dlfrz_glibc_facts *facts = &g_glibc_facts;
+
+        if (facts->thread_stack_size % sizeof(size_t) != 0 ||
+            facts->thread_stack_size > pthread_size - sizeof(size_t) ||
+            (facts->rseq_storage == DLFRZ_GLIBC_FACT_RSEQ_NONE &&
+             g_glibc_abi_minor >= 35))
+            return -1;
+        if (facts->rseq_storage == DLFRZ_GLIBC_FACT_RSEQ_PRIVATE) {
+            if (facts->thread_rseq % 32 != 0 ||
+                facts->thread_rseq > pthread_size - 32)
+                return -1;
+            rseq_storage = GLIBC_AARCH64_RSEQ_PRIVATE_PTHREAD;
+            private_rseq_off = facts->thread_rseq;
+        } else if (facts->rseq_storage == DLFRZ_GLIBC_FACT_RSEQ_PUBLIC) {
+            rseq_storage = GLIBC_AARCH64_RSEQ_PUBLIC_OFFSET;
+        }
+        g_glibc_pthread_stackblock_size_off = facts->thread_stack_size;
+        g_glibc_aarch64_rseq_storage = rseq_storage;
+        g_glibc_aarch64_private_rseq_off = private_rseq_off;
+        return 0;
     }
     if (!glibc_aarch64_alloca_contract(
             libc_obj, &decoded_size, &stackblock_size_off)) {
@@ -30856,7 +31548,11 @@ static int glibc_main_thread_lifetime_contract(
     if (!objs || nobj <= 0 || !thread_contract || !protocol_out ||
         !clear_tid_offset_out || !initial_state_out)
         return 0;
-    for (int i = 0; i < nobj; i++) {
+    if (g_glibc_facts.version != 0) {
+        completion_offset = g_glibc_facts.thread_clear_tid;
+        completion_matches = 1;
+    }
+    for (int i = 0; g_glibc_facts.version == 0 && i < nobj; i++) {
         size_t candidate;
 
         if (!glibc_thread_contract_object(&objs[i]) ||
@@ -30887,6 +31583,12 @@ static int glibc_main_thread_lifetime_contract(
 
     *clear_tid_offset_out = completion_offset;
     *initial_state_out = 0;
+    if (g_glibc_facts.version != 0 &&
+        completion_offset != thread_contract->tid_off) {
+        *initial_state_out = g_glibc_facts.initial_state;
+        *protocol_out = GLIBC_CLEAR_TID_IN_STATE;
+        return *initial_state_out != 0;
+    }
     if (completion_offset == thread_contract->tid_off) {
         *protocol_out = GLIBC_CLEAR_TID_IN_TID;
         return 1;
@@ -31430,7 +32132,8 @@ static int derive_glibc_stack_and_tls_offsets(
     if (used < 9 * sizeof(void *) || used > g_glibc_rtld_global_size ||
         thread_contract->rtld_stack_user_off != used + 2 * sizeof(void *))
         return 0;
-    for (int offset = 0; offset < o->glro_debug_printf;
+    for (int offset = 0;
+         g_glibc_facts.version == 0 && offset < o->glro_debug_printf;
          offset += (int)sizeof(size_t)) {
         if (!glibc_target_rtld_word_pair_access(
                 libc_obj, "__libc_early_init", 64, 512,
@@ -31440,6 +32143,9 @@ static int derive_glibc_stack_and_tls_offsets(
             return 0;
         tls = offset;
     }
+    if (g_glibc_facts.version != 0)
+        tls = g_glibc_facts.glro_tls_static_size <= INT_MAX
+            ? (int)g_glibc_facts.glro_tls_static_size : -1;
     if (tls < 0)
         return 0;
     o->glro_tls_static_size = tls;
@@ -31487,6 +32193,31 @@ static int glibc_private_rtld_contract(
         !glibc_target_rtld_got_slot(
             libc_obj, "_rtld_global", &unused_global_got))
         return 0;
+
+    if (g_glibc_facts.version != 0) {
+        const struct dlfrz_glibc_facts *facts = &g_glibc_facts;
+
+        /* The rest was compared by observed_glibc_facts_match(). */
+        GLIBC_RTLD_REQUIRE(
+            facts->pthread_size == thread_contract->pthread_size &&
+            facts->thread_list == thread_contract->list_off &&
+            facts->glro_tls_static_size ==
+                (uint32_t)o->glro_tls_static_size &&
+            facts->glro_tls_static_align ==
+                (uint32_t)o->glro_tls_static_align &&
+            facts->gl_stack_flags == (uint32_t)o->gl_stack_flags &&
+            facts->gl_stack_used == (uint32_t)o->gl_stack_used &&
+            facts->gl_stack_user == (uint32_t)o->gl_stack_user &&
+            facts->gl_stack_cache == (uint32_t)o->gl_stack_cache &&
+            facts->glro_find_object ==
+                (uint32_t)g_glibc_find_object_offset,
+            "observed fields");
+        glibc_vdso_clock_contract(libc_obj);
+#if defined(__x86_64__)
+        g_glibc_target_fpu_control = (uint16_t)facts->fpu_control;
+#endif
+        return 1;
+    }
 
     /* Fixed-prefix GLRO state is tied to stable exported libc consumers.
      * __libc_early_init supplies a second page-size witness and reads the
@@ -32424,6 +33155,147 @@ static int glibc_late_libpthread_admitted(const struct loaded_obj *obj)
                obj, (size_t)g_glibc_off->gl_stack_flags, sizeof(int));
 }
 
+/* Whether CODE computes the address of a struct pthread member at OFFSET. */
+static int glibc_code_names_thread_member(
+    const uint8_t *code, size_t length, size_t offset, size_t pthread_size)
+{
+#if defined(__x86_64__)
+    (void)pthread_size;
+    /* The displacement of an lea or of an indexed %fs access. */
+    for (size_t i = 0; i + 4 <= length; i++)
+        if (read_u32_le(code + i) == offset)
+            return 1;
+#elif defined(__aarch64__)
+    int from_start = 0, scaled = 0;
+
+    for (size_t i = 0; i + 4 <= length; i += 4) {
+        uint32_t instruction = read_u32_le(code + i);
+        size_t immediate = (instruction >> 10) & 0xfffU;
+
+        /* sub Xd, Xn, #immediate: from the thread pointer, just past struct
+         * pthread, either to the member, to two words before it with the
+         * index still to come, or to the start of the structure. */
+        if ((instruction & UINT32_C(0xffc00000)) == UINT32_C(0xd1000000)) {
+            if (immediate == pthread_size - offset ||
+                immediate == pthread_size - offset + 16)
+                return 1;
+            from_start |= immediate == pthread_size;
+        }
+        /* add Xd, Xn, #immediate, in bytes or in words */
+        if ((instruction & UINT32_C(0x7fc00000)) == UINT32_C(0x11000000))
+            scaled |= immediate == offset ||
+                      immediate == offset / sizeof(uintptr_t);
+    }
+    return from_start && scaled;
+#else
+    (void)code; (void)length; (void)offset; (void)pthread_size;
+#endif
+    return 0;
+}
+
+/* pthread_create marks a stack which the program supplied: with a flag, or
+ * since 2.42 with the last of three modes. */
+static int glibc_user_stack_mark(const uint8_t *code, size_t length,
+                                 size_t flag, size_t mode)
+{
+    int flags = 0, modes = 0;
+
+#if defined(__x86_64__)
+    for (size_t i = 0; i + 10 <= length; i++) {
+        /* mov $immediate, displacement(%register) */
+        if ((code[i + 1] & 0xf8U) != 0x80U || code[i + 1] == 0x84U)
+            continue;
+        flags |= code[i] == 0xc6U && read_u32_le(code + i + 2) == flag &&
+                 code[i + 6] == 1;
+        modes |= code[i] == 0xc7U && read_u32_le(code + i + 2) == mode &&
+                 read_u32_le(code + i + 6) == 2;
+    }
+#elif defined(__aarch64__)
+    for (size_t i = 0; i + 4 <= length; i += 4) {
+        uint32_t instruction = read_u32_le(code + i);
+        size_t immediate = (instruction >> 10) & 0xfffU;
+
+        /* strb, and str of a 32-bit register */
+        flags |= (instruction & UINT32_C(0xffc00000)) ==
+                     UINT32_C(0x39000000) && immediate == flag;
+        modes |= (instruction & UINT32_C(0xffc00000)) ==
+                     UINT32_C(0xb9000000) && immediate * 4 == mode;
+    }
+#else
+    (void)code; (void)length; (void)flag; (void)mode;
+#endif
+    /* The mode's place held another word while there was a flag. */
+    return flags ? 1 : modes ? 2 : 0;
+}
+
+/* The members which ld.so sets up in the initial thread.  They have kept
+ * their distance from the thread ID; require libc's own use of each. */
+static int glibc_initial_thread_contract(
+    const struct loaded_obj *libc_obj,
+    const struct glibc_thread_contract *contract)
+{
+    const uint8_t *code;
+    size_t length;
+    size_t robust = contract->tid_off + 2 * sizeof(uintptr_t);
+    size_t block = robust + 6 * sizeof(uintptr_t);
+    size_t keys = block + 32 * 2 * sizeof(uintptr_t);
+    size_t stack_size = keys + 32 * sizeof(uintptr_t) + 0x88;
+    size_t user_stack = keys + 32 * sizeof(uintptr_t) + 2;
+    uint32_t mark = 1;
+    size_t end;
+
+    if (g_glibc_facts.version != 0) {
+        user_stack = g_glibc_facts.thread_user_stack;
+        mark = g_glibc_facts.user_stack;
+        stack_size = g_glibc_facts.thread_stack_size;
+        robust = g_glibc_facts.thread_robust_head;
+        block = g_glibc_facts.thread_key_block;
+        keys = g_glibc_facts.thread_keys;
+    }
+    end = contract->pthread_size - 32 * 2 * sizeof(uintptr_t);
+    if (contract->pthread_size > g_page_size ||
+        contract->pthread_size < 32 * 2 * sizeof(uintptr_t) ||
+        robust < sizeof(uintptr_t) || robust > end || block > end ||
+        keys > end || user_stack >= contract->pthread_size ||
+        stack_size > contract->pthread_size - sizeof(uintptr_t) ||
+        stack_size % sizeof(uintptr_t) != 0 || mark < 1 || mark > 2 ||
+        robust % sizeof(uintptr_t) != 0 ||
+        block % sizeof(uintptr_t) != 0 || keys % sizeof(uintptr_t) != 0)
+        return 0;
+    if (g_glibc_facts.version == 0 && !g_glibc_split_pthread &&
+        (!glibc_target_function_view(libc_obj, "_Fork", 32, 2048, &code,
+                                     &length) ||
+         !glibc_code_names_thread_member(code, length, robust,
+                                         contract->pthread_size) ||
+         !glibc_target_function_view(libc_obj, "pthread_getspecific", 16,
+                                     1024, &code, &length) ||
+         !glibc_code_names_thread_member(code, length, keys,
+                                         contract->pthread_size) ||
+#if defined(__x86_64__)
+         /* AArch64 proves this one with the rest of its contract. */
+         !glibc_target_function_view(libc_obj, "__libc_alloca_cutoff", 16,
+                                     256, &code, &length) ||
+         !glibc_code_names_thread_member(code, length, stack_size,
+                                         contract->pthread_size) ||
+#endif
+         !glibc_target_function_view(libc_obj, "pthread_create", 256, 16384,
+                                     &code, &length) ||
+         (mark = (uint32_t)glibc_user_stack_mark(
+              code, length, user_stack, user_stack + 2)) == 0))
+        return 0;
+    if (g_glibc_facts.version == 0 && mark == 2)
+        user_stack += 2;
+#if defined(__x86_64__)
+    g_glibc_pthread_stackblock_size_off = stack_size;
+#endif
+    g_glibc_pthread_user_stack_off = user_stack;
+    g_glibc_pthread_user_stack = (uint8_t)mark;
+    g_glibc_pthread_robust_off = robust;
+    g_glibc_pthread_key_block_off = block;
+    g_glibc_pthread_keys_off = keys;
+    return 1;
+}
+
 static int initialize_glibc_thread_contract(struct loaded_obj *objs, int nobj)
 {
     struct glibc_thread_contract selected = {0};
@@ -32508,15 +33380,31 @@ static int initialize_glibc_thread_contract(struct loaded_obj *objs, int nobj)
             ldr_dbg("[loader] target initial-thread lifetime witness failed\n");
         return -1;
     }
+    if (!glibc_initial_thread_contract(libc_obj, &selected)) {
+        if (g_debug)
+            ldr_dbg("[loader] target initial-thread members were not "
+                    "found\n");
+        return -1;
+    }
 #if defined(__x86_64__)
-    if (!glibc_x86_tcb_contract(libc_obj) ||
+    if (g_glibc_facts.version != 0) {
+        const struct dlfrz_glibc_facts *facts = &g_glibc_facts;
+
+        pointer_guard_in_tcb = facts->guard_in_tcb != 0;
+        if (facts->rseq_storage == DLFRZ_GLIBC_FACT_RSEQ_PRIVATE)
+            private_rseq_off = facts->thread_rseq;
+        if ((facts->rseq_storage == DLFRZ_GLIBC_FACT_RSEQ_NONE &&
+             g_glibc_abi_minor >= 35) || private_rseq_off % 32 != 0 ||
+            private_rseq_off > selected.pthread_size - 32)
+            return -1;
+    } else if (!glibc_x86_tcb_contract(libc_obj) ||
         !glibc_x86_pointer_guard_contract(
             libc_obj, &pointer_guard_in_tcb)) {
         if (g_debug)
             ldr_dbg("[loader] target x86 TCB witnesses failed\n");
         return -1;
     }
-    if (g_glibc_abi_minor >= 35 &&
+    if (g_glibc_facts.version == 0 && g_glibc_abi_minor >= 35 &&
         !glibc_x86_rseq_contract(
             libc_obj, selected.pthread_size, &private_rseq_off)) {
         if (g_debug)
@@ -32524,8 +33412,11 @@ static int initialize_glibc_thread_contract(struct loaded_obj *objs, int nobj)
         return -1;
     }
 #endif
-    if (g_glibc_minor >= 18 &&
-        !glibc_tls_dtor_counter_from_target(libc_obj, &tls_dtor_offset)) {
+    if (g_glibc_facts.version != 0) {
+        tls_dtor_offset = g_glibc_facts.map_tls_dtor_count;
+    } else if (g_glibc_minor >= 18 &&
+               !glibc_tls_dtor_counter_from_target(
+                   libc_obj, &tls_dtor_offset)) {
         if (g_debug)
             ldr_dbg("[loader] target TLS-dtor counter witnesses disagree\n");
         return -1;
@@ -32688,6 +33579,7 @@ static const struct stub_sym g_vfs_overrides[] = {
     { "telldir",         (void *)vfs_telldir        },
     { "seekdir",         (void *)vfs_seekdir        },
     { "closedir",        (void *)vfs_closedir       },
+    { "getdents64",      (void *)vfs_getdents64     },
     { "fopen",           (void *)vfs_fopen          },
     { "fopen64",         (void *)vfs_fopen          },
     { "readlink",        (void *)vfs_readlink       },
@@ -40889,6 +41781,11 @@ static int init_libc_process_state(struct loaded_obj *objs, int nobj,
     }
     *(void **)address = (void *)(uintptr_t)arch_raw_syscall1(SYS_brk, 0);
 
+    if (resolve_target_allocator(libc_obj) < 0) {
+        ldr_err("target allocator could not be selected", NULL);
+        return -1;
+    }
+
     /* initialize_target_libc_helpers already required and bound this exact
      * function from the ABI-identified libc before installing target TLS. */
     if (g_glibc_2_31)
@@ -41771,9 +42668,10 @@ static int target_tunable_service_function(
             obj, symbol->st_value, (size_t)symbol->st_size,
             &file_address) ||
         file_address != address ||
-        !target_tunable_accessor_control_flow_safe(
-            obj, (const unsigned char *)address,
-            (size_t)symbol->st_size))
+        (!(g_glibc_facts.version != 0 && g_glibc_facts.tunables_called) &&
+         !target_tunable_accessor_control_flow_safe(
+             obj, (const unsigned char *)address,
+             (size_t)symbol->st_size)))
         return -1;
     *address_out = address;
     return 1;
@@ -52526,7 +53424,7 @@ static uintptr_t setup_tls(struct loaded_obj *objs, int nobj,
             *(int32_t *)((intptr_t)tp + g_rseq_offset + 4) =
                 GLIBC_RSEQ_CPU_ID_REGISTRATION_FAILED;
 #endif
-        if (init_glibc_main_thread_list(tp) < 0) {
+        if (init_glibc_main_thread(tp) < 0) {
             ldr_err("unsupported glibc pthread list layout", NULL);
             return 0;
         }
@@ -53034,6 +53932,8 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
     g_glibc_start_main_interposed = 0;
     g_target_malloc = NULL;
     g_target_free = NULL;
+    g_target_malloc_unresolved = 0;
+    g_target_free_unresolved = 0;
     g_target_pthread_key_create = NULL;
     g_target_strerror = NULL;
     g_target_dcgettext = NULL;
@@ -53767,10 +54667,8 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
      * allocator, stdio, signal, locale, or resource API may run.  Until
      * relocation completes, errors remain in g_loader_errno because even a
      * resolved target __errno_location address is not callable yet. */
-#if defined(__aarch64__)
     if (!is_musl_runtime)
-        glibc_aarch64_set_main_stack_end((uintptr_t)initial_sp);
-#endif
+        glibc_set_main_stack_end((uintptr_t)initial_sp);
 
     /* 5. Apply relocations for all objects.
      *    Two-pass: first apply all non-IRELATIVE relocations across all
@@ -53961,7 +54859,7 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
      * loader failures may safely publish errno through its TLS accessor. */
     g_target_errno_ready = 1;
 
-    if (install_vfs_libc_open_gateways(objs, nobj) < 0) {
+    if (install_vfs_libc_gateways(objs, nobj) < 0) {
         ldr_err("target libc cannot route private opens through captured VFS",
                 NULL);
         _exit(127);
@@ -54228,9 +55126,11 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
     /* NOTREACHED */
 }
 
-void loader_set_musl_facts(const struct dlfrz_musl_facts *facts)
+void loader_set_observed_facts(const struct dlfrz_musl_facts *musl,
+                               const struct dlfrz_glibc_facts *glibc)
 {
-    ldr_memcpy(&g_musl_facts, facts, sizeof(g_musl_facts));
+    ldr_memcpy(&g_musl_facts, musl, sizeof(g_musl_facts));
+    ldr_memcpy(&g_glibc_facts, glibc, sizeof(g_glibc_facts));
 }
 
 int loader_run(const uint8_t *mem, uint64_t mem_foff, int srcfd,

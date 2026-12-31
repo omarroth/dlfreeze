@@ -54,7 +54,7 @@ int main(int argc, char **argv)
     if (argc == 3) {
         int saved = open(argv[2], O_RDONLY);
 
-        CHECK(saved >= 0 && read_observed_facts(saved, &facts));
+        CHECK(saved >= 0 && read_observed_facts(saved, &facts, sizeof(facts)));
         CHECK(probe_image_meta(&image, &meta) == 0);
         facts.image_end = meta.vaddr_hi;
         memset(&meta, 0, sizeof(meta));

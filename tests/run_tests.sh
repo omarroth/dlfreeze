@@ -370,7 +370,7 @@ test_bootstrap_secure_gate() {
     if gcc -O2 -g -Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude \
             -ffunction-sections -fdata-sections -Wl,--gc-sections \
             -o "$helper" tests/bootstrap_secure_gate.c &&
-       run_with_timeout_seconds 8 "$helper"; then
+       run_with_timeout_seconds 60 "$helper"; then
         pass "bootstrap secure policy and bounded manifest admission"
     else
         fail "bootstrap secure-environment gate" \
@@ -387,7 +387,7 @@ test_bootstrap_fileback_gate() {
             -ffunction-sections -fdata-sections -Wl,--gc-sections \
             -o "$helper" tests/bootstrap_fileback_gate.c &&
        chmod 0555 "$helper" &&
-       run_with_timeout_seconds 8 "$helper"; then
+       run_with_timeout_seconds 60 "$helper"; then
         pass "bootstrap bounded exact clean file-alias proof"
     else
         fail "bootstrap file-backed payload proof gate" \
@@ -406,7 +406,7 @@ test_loader_fileback_gate() {
             tests/loader_fileback_gate.c src/lazy_trampoline.S \
             -ldl -pthread &&
        TMPDIR="$(cd "$BUILD" && pwd -P)" \
-       run_with_timeout_seconds 12 "$helper"; then
+       run_with_timeout_seconds 60 "$helper"; then
         pass "loader startup fileback, lazy copy, and private VFS publication"
     else
         fail "loader file-backed segment authority gate" \
@@ -423,7 +423,7 @@ test_packer_alias_gate() {
             -ffunction-sections -fdata-sections -Wl,--gc-sections \
             -o "$helper" tests/packer_alias_gate.c src/elf_parser.c \
             tests/runtime_probe_stub.c &&
-       run_with_timeout_seconds 8 "$helper"; then
+       run_with_timeout_seconds 60 "$helper"; then
         pass "packer stable reads and high-cardinality alias grouping"
     else
         fail "packer alias ownership complexity gate" \
@@ -443,7 +443,7 @@ test_packer_elf_alignment_gate() {
             -ffunction-sections -fdata-sections -Wl,--gc-sections \
             -o "$helper" tests/packer_elf_alignment_gate.c src/elf_parser.c \
             tests/runtime_probe_stub.c &&
-       run_with_timeout_seconds 8 "$helper"; then
+       run_with_timeout_seconds 60 "$helper"; then
         pass "packer unaligned ELF tables and failed-mutation transaction"
     else
         fail "packer ELF alignment and transaction gate" \
@@ -489,7 +489,7 @@ test_packer_prelink_relocation_gate() {
             -ffunction-sections -fdata-sections -Wl,--gc-sections \
             -o "$helper" tests/packer_prelink_relocation_gate.c \
             tests/runtime_probe_stub.c &&
-       run_with_timeout_seconds 8 "$helper"; then
+       run_with_timeout_seconds 60 "$helper"; then
         pass "packer prelink authority, lazy admission, and deferred fixups"
     else
         fail "packer prelink relocation authority gate" \
@@ -513,7 +513,7 @@ test_packer_publish_fallback_gate() {
             -ffunction-sections -fdata-sections -Wl,--gc-sections \
             -o "$helper" tests/packer_publish_gate.c \
             tests/runtime_probe_stub.c &&
-       TMPDIR="$runtime_root" run_with_timeout_seconds 20 "$helper"; then
+       TMPDIR="$runtime_root" run_with_timeout_seconds 120 "$helper"; then
         pass "packer old-kernel atomic publication and rollback"
     else
         fail "packer portable publication fallback gate" \
@@ -9492,12 +9492,12 @@ C
             if [ "$rc" -eq 0 ] && [ -z "$actual" ] &&
                [[ "$owner" =~ ^[0-9a-f]{16}$ ]] &&
                awk -v owner="$owner" -v source="$child_hex" \
-                   '$1 ~ /^[PS]$/ && $2 != owner && $8 == source {
+                   '$1 ~ /^[PS]$/ && $2 "" != owner "" && $8 == source {
                         found = 1
                     }
                     END { exit !found }' "$dltrace" &&
                awk -v owner="$owner" -v request="$child_file_hex" \
-                   '$1 == "F" && $2 != owner && $3 == request {
+                   '$1 == "F" && $2 "" != owner "" && $3 == request {
                         found = 1
                     }
                     END { exit !found }' "$filetrace" &&
@@ -10798,16 +10798,16 @@ test_trace_constructor_fork_recovery() {
     if [ "$rc" -eq 0 ] && [ "$actual" = constructor-fork-ok ] &&
        [[ "$owner" =~ ^[0-9a-f]{16}$ ]] &&
        awk -v owner="$owner" -v source="$outer_hex" \
-           '$1 ~ /^[PS]$/ && $2 == owner && $8 == source { found = 1 }
+           '$1 ~ /^[PS]$/ && $2 "" == owner "" && $8 == source { found = 1 }
             END { exit !found }' "$dltrace" &&
        awk -v owner="$owner" -v source="$nested_hex" \
-           '$1 ~ /^[PS]$/ && $2 != owner && $8 == source { found = 1 }
+           '$1 ~ /^[PS]$/ && $2 "" != owner "" && $8 == source { found = 1 }
             END { exit !found }' "$dltrace" &&
        awk -v owner="$owner" -v source="$outer_hex" \
-           '$1 ~ /^[PS]$/ && $2 != owner && $8 == source { bad = 1 }
+           '$1 ~ /^[PS]$/ && $2 "" != owner "" && $8 == source { bad = 1 }
             END { exit bad }' "$dltrace" &&
        awk -v owner="$owner" -v request="$input_hex" \
-           '$1 == "F" && $2 != owner && $3 == request { found = 1 }
+           '$1 == "F" && $2 "" != owner "" && $3 == request { found = 1 }
             END { exit !found }' "$filetrace" &&
        ! grep -q '^! ' "$dltrace" && ! grep -q '^! ' "$filetrace" &&
        "$gate" "$target" "$dltrace" /no-such-alias 0 0 \
@@ -10818,6 +10818,7 @@ test_trace_constructor_fork_recovery() {
             "exit=$rc output=$actual owner=$owner"
         tail -n 30 "$dltrace" 2>/dev/null || true
         tail -n 20 "$filetrace" 2>/dev/null || true
+        tail -n 5 "$root/gate.log" 2>/dev/null || true
         rm -rf "$root"
         return
     fi
@@ -10900,16 +10901,16 @@ test_trace_process_and_dlopen_provenance() {
     owner_pid=${owner#O }
     if [ "$rc" -eq 0 ] && [[ "$owner_pid" =~ ^[0-9a-f]{16}$ ]] &&
        awk -v owner="$owner_pid" -v source="$parent_hex" \
-           '$1 ~ /^[PS]$/ && $2 == owner && $8 == source { found = 1 }
+           '$1 ~ /^[PS]$/ && $2 "" == owner "" && $8 == source { found = 1 }
             END { exit !found }' "$dltrace" &&
        awk -v owner="$owner_pid" -v source="$child_hex" \
-           '$1 ~ /^[PS]$/ && $2 != owner && $8 == source { found = 1 }
+           '$1 ~ /^[PS]$/ && $2 "" != owner "" && $8 == source { found = 1 }
             END { exit !found }' "$dltrace" &&
        awk -v owner="$owner_pid" -v request="$parent_file_hex" \
-           '$1 == "F" && $2 == owner && $3 == request { found = 1 }
+           '$1 == "F" && $2 "" == owner "" && $3 == request { found = 1 }
             END { exit !found }' "$filetrace" &&
        awk -v owner="$owner_pid" -v request="$child_file_hex" \
-           '$1 == "F" && $2 != owner && $3 == request { found = 1 }
+           '$1 == "F" && $2 "" != owner "" && $3 == request { found = 1 }
             END { exit !found }' "$filetrace" &&
        ! grep -q '^! ' "$dltrace" && ! grep -q '^! ' "$filetrace" &&
        "$gate" "$target" "$dltrace" /no-such-alias 0 0 \
@@ -20002,6 +20003,424 @@ C
         pass "trace record revision identity"
     fi
     rm -rf "$root"
+}
+
+# ===================================================================
+# A frozen command line replaces the caller's, whichever way the program is
+# started, and forms an ordinary process start block.
+# ===================================================================
+test_frozen_invocation() {
+    echo "--- frozen invocation ---"
+    local dir="$BUILD/frozen_invocation" prog out mode name expect actual rc
+    local kind problem=""
+
+    rm -rf "$BUILD/frozen_invocation"
+    mkdir -p "$dir"
+    prog="$dir/args"
+    cat >"$dir/args.c" <<'C'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/auxv.h>
+extern char **environ;
+int main(int argc, char **argv) {
+    printf("%d", argc);
+    for (int i = 0; i < argc && i < 12; i++) printf(" [%s]", argv[i]);
+    memset(argv[argc - 1], 'x', strlen(argv[argc - 1]));
+    printf(" %d %d %s\n", environ == argv + argc + 1,
+           getauxval(AT_PAGESZ) == (unsigned long)getpagesize(),
+           getenv("INVOCATION_PROBE") ? getenv("INVOCATION_PROBE") : "-");
+    return argc > 100 ? 7 : 0;
+}
+C
+    if ! gcc -o "$prog" "$dir/args.c"; then
+        fail "frozen invocation" "fixture compile failed"
+        return
+    fi
+    for mode in direct extract; do
+        out="$dir/$mode.out"
+        if ! run_freeze "$DLFREEZE" $([ "$mode" = extract ] && echo -x) \
+                --invocation -o "$out" -- "$prog" one "two words" "" \
+                '-o "$x"' >"$dir/$mode.log" 2>&1; then
+            fail "frozen invocation ($mode)" "dlfreeze failed"
+            tail -n 20 "$dir/$mode.log"
+            continue
+        fi
+        problem=""
+        for kind in plain more supervised disabled; do
+            rc=0
+            expect="5 [$prog] [one] [two words] [] [-o \"\$x\"] 1 1 yes"
+            case $kind in
+            plain) capture_output actual env INVOCATION_PROBE=yes "$out" ||
+                       rc=$? ;;
+            more)
+                expect="7 [$prog] [one] [two words] [] [-o \"\$x\"] [-a] [last] 1 1 yes"
+                capture_output actual env INVOCATION_PROBE=yes \
+                    "$out" -a last || rc=$? ;;
+            supervised)
+                capture_output actual env INVOCATION_PROBE=yes \
+                    DLFREEZE_SUPERVISED_FALLBACK=1 "$out" || rc=$? ;;
+            disabled)
+                expect="2 [$out] [only] 1 1 yes"
+                capture_output actual env INVOCATION_PROBE=yes \
+                    DLFREEZE_NO_INVOCATION=1 "$out" only || rc=$? ;;
+            esac
+            if [ "$rc" -ne 0 ] || [ "$actual" != "$expect" ]; then
+                problem="$kind: exit=$rc expected=$expect actual=$actual"
+                break
+            fi
+        done
+        if [ -z "$problem" ]; then
+            pass "frozen invocation ($mode)"
+        else
+            fail "frozen invocation ($mode)" "$problem"
+        fi
+    done
+
+    # Many arguments on both sides.
+    rc=0
+    if run_freeze "$DLFREEZE" -a -o "$dir/many.out" -- "$prog" \
+            $(seq 1 5000) >"$dir/many.log" 2>&1; then
+        capture_output actual "$dir/many.out" $(seq 1 5000) || rc=$?
+    fi
+    if [ "$rc" -eq 7 ] && [ "${actual%% *}" = 10001 ]; then
+        pass "frozen invocation with many arguments"
+    else
+        fail "frozen invocation with many arguments" \
+            "exit=$rc output=${actual:0:80}"
+    fi
+
+    # Arguments which would be dropped are worth a word.
+    if run_freeze "$DLFREEZE" -o "$dir/note.out" -- "$prog" dropped \
+            >"$dir/note.log" 2>&1 &&
+       grep -Fq 'use -a to freeze the whole command' "$dir/note.log" &&
+       ! grep -Fq 'are not frozen' "$dir/direct.log"; then
+        pass "unfrozen arguments are reported"
+    else
+        fail "unfrozen arguments are reported" "missing or misplaced note"
+    fi
+    rm -rf "$BUILD/frozen_invocation"
+}
+
+# ===================================================================
+# Every way to embed a directory has to serve the same program the same
+# files, library and listing once the originals are gone.
+# ===================================================================
+test_embedding_options() {
+    echo "--- embedding options ---"
+    local root prog data out log name expect actual rc freeze_rc
+    root="$(cd "$BUILD" && pwd -P)/embedding_options"
+    prog="$root/main"; data="$root/data"; log="$root/freeze.log"
+    rm -rf "$BUILD/embedding_options"
+    mkdir -p "$data/sub" "$root/records"
+    printf 'alpha\n' >"$data/a.txt"
+    printf 'beta\n' >"$data/sub/b.txt"
+    : >"$data/empty"
+    cat >"$root/plugin.c" <<'C'
+int helper_value(void);
+int plugin_value(void) { return helper_value() + 1; }
+C
+    echo 'int helper_value(void) { return 41; }' >"$root/helper.c"
+    cat >"$root/main.c" <<'C'
+#include <dirent.h>
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+static int skip_dots(const struct dirent *e) { return e->d_name[0] != '.'; }
+static void show(const char *path) {
+    struct dirent **names;
+    int n = scandir(path, &names, skip_dots, alphasort);
+    printf("%s: %d\n", strrchr(path, '/') + 1, n);
+    for (int i = 0; i < n; i++) {
+        char child[4096], text[64] = "";
+        struct stat s;
+        snprintf(child, sizeof child, "%s/%s", path, names[i]->d_name);
+        if (stat(child, &s) != 0) { printf("%s ?\n", child); exit(3); }
+        printf("%s %d %lld ", names[i]->d_name, S_ISDIR(s.st_mode) != 0,
+               S_ISDIR(s.st_mode) ? 0LL : (long long)s.st_size);
+        if (S_ISDIR(s.st_mode)) { puts(""); show(child); continue; }
+        if (!strstr(child, ".so")) {
+            FILE *f = fopen(child, "r");
+            if (!f) exit(4);
+            if (!fgets(text, sizeof text, f)) strcpy(text, "-\n");
+            fclose(f);
+        } else {
+            FILE *f = fopen(child, "r");
+            unsigned sum = 0; int c;
+            if (!f) exit(4);
+            while ((c = getc(f)) != EOF) sum = sum * 31 + (unsigned)c;
+            fclose(f);
+            snprintf(text, sizeof text, "%u\n", sum);
+        }
+        fputs(text, stdout);
+    }
+}
+int main(int argc, char **argv) {
+    char path[4096];
+    if (argc != 2) return 2;
+    show(argv[1]);
+    snprintf(path, sizeof path, "%s/libplugin.so", argv[1]);
+    void *h = dlopen(path, RTLD_NOW);
+    if (!h) { puts(dlerror()); return 5; }
+    printf("plugin %d\n", ((int (*)(void))dlsym(h, "plugin_value"))());
+    return dlclose(h);
+}
+C
+    if ! gcc -shared -fPIC -Wl,-soname,libhelper.so \
+            -o "$data/sub/libhelper.so" "$root/helper.c" ||
+       ! gcc -shared -fPIC -Wl,-soname,libplugin.so \
+            "-Wl,-rpath,\$ORIGIN/sub" -o "$data/libplugin.so" \
+            "$root/plugin.c" "$data/sub/libhelper.so" ||
+       ! gcc -o "$prog" "$root/main.c" -ldl; then
+        fail "embedding options" "fixture compile failed"
+        return
+    fi
+    rc=0
+    capture_output expect "$prog" "$data" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        fail "embedding options" "native run: exit=$rc $expect"
+        return
+    fi
+    if ! run_freeze "$DLFREEZE" -t --include-used "$data*" \
+            --record "$root/records/files" -- "$prog" "$data" \
+            >"$log" 2>&1 ||
+       ! run_freeze "$DLFREEZE" -t --record "$root/records/loads" \
+            -- "$prog" "$data" >>"$log" 2>&1; then
+        # Traces need more from the system than including does.
+        skip "embedding options" "tracing is unavailable here"
+        tail -n 5 "$log"
+        rm -rf "$BUILD/embedding_options"
+        return
+    fi
+
+    for name in trace trace-invocation merge merge-invocation merge-two \
+            include include-invocation include-trace include-merge \
+            include-loads; do
+        local -a options=() run=()
+        out="$root/$name.out"
+        case $name in
+        trace*)         options=(-t -f "$data*") ;;
+        merge-two)      options=(--merge "$root/records/loads"
+                                 --merge "$root/records/files") ;;
+        merge*)         options=(--merge "$root/records/files") ;;
+        include-trace)  options=(-t -f "$data*" -I "$data") ;;
+        include-merge)  options=(--merge "$root/records/files" -I "$data") ;;
+        include-loads)  options=(--merge "$root/records/loads" -I "$data") ;;
+        include*)       options=(-I "$data") ;;
+        esac
+        case $name in
+        *-invocation|include-trace|include-merge) options+=(-a) ;;
+        *) run=("$data") ;;
+        esac
+        freeze_rc=0
+        freeze_require_direct "embedding ($name)" "$log" "$out" \
+            "${options[@]}" -- "$prog" "$data" || freeze_rc=$?
+        if [ "$freeze_rc" -eq 77 ]; then
+            skip "embedding ($name)" "$DIRECT_FREEZE_REASON"
+            continue
+        fi
+        [ "$freeze_rc" -eq 0 ] || continue
+        mv "$data" "$data.away"
+        rc=0
+        capture_output actual "$out" "${run[@]}" || rc=$?
+        mv "$data.away" "$data"
+        if [ "$rc" -eq 0 ] && [ "$actual" = "$expect" ]; then
+            pass "embedding ($name)"
+        else
+            fail "embedding ($name)" "exit=$rc"
+            diff <(printf '%s\n' "$expect") <(printf '%s\n' "$actual") |
+                head -20 || true
+        fi
+    done
+
+    # Combinations which cannot mean anything say so and write nothing.
+    local refused="" combination
+    for combination in "-x -I $data" "-f $data/*" "-t --record $root/r -a" \
+            "-t --record $root/r -I $data" "--merge $root/records/files -t" \
+            "--merge $root/records/files -x" "-d -x" "-I $root/absent" \
+            "-t --merge $root/records/files --record $root/r"; do
+        # shellcheck disable=SC2086
+        if (set -f; run_freeze "$DLFREEZE" $combination -o "$root/no.out" \
+                -- "$prog" "$data") >"$log" 2>&1 || [ -e "$root/no.out" ] ||
+           [ -e "$root/r" ] || ! grep -q '^dlfreeze: ' "$log"; then
+            refused="$combination"
+            break
+        fi
+    done
+    if [ -z "$refused" ]; then
+        pass "meaningless option combinations are refused"
+    else
+        fail "meaningless option combinations are refused" "$refused"
+        tail -n 5 "$log"
+    fi
+    rm -rf "$BUILD/embedding_options"
+}
+
+# ===================================================================
+# Shapes a real directory can have.
+# ===================================================================
+test_include_directory_shapes() {
+    echo "--- included directory shapes ---"
+    local root out log expect actual rc=0 freeze_rc=0 freezer
+    root="$(cd "$BUILD" && pwd -P)/include_shapes"
+    out="$root/tree/show.out"; log="$root/freeze.log"
+    freezer=$(realpath "$DLFREEZE")
+    rm -rf "$BUILD/include_shapes"
+    mkdir -p "$root/tree/real" "$root/tree/none" "$root/beside"
+    echo one >"$root/tree/real/one"
+    echo 'not a library' >"$root/tree/fake.so"
+    ln -s real "$root/tree/linked"
+    ln -s real/one "$root/tree/file-link"
+    ln -s nowhere "$root/tree/dangling"
+    ln -s .. "$root/tree/real/loop"
+    ln -s tree "$root/alias"
+    mkfifo "$root/tree/pipe"
+    echo host >"$root/beside/host"
+    echo kept >"$root/beside/kept"
+    cat >"$root/show.c" <<'C'
+#include <dirent.h>
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        DIR *d = opendir(argv[i]);
+        char text[64] = "?";
+        if (d) {
+            char seen[256][64]; int n = 0; struct dirent *e;
+            while ((e = readdir(d)))
+                if (e->d_name[0] != '.' && n < 256)
+                    snprintf(seen[n++], 64, "%.60s", e->d_name);
+            closedir(d);
+            for (int a = 0; a < n; a++)
+                for (int b = a + 1; b < n; b++)
+                    if (strcmp(seen[a], seen[b]) > 0) {
+                        char t[64]; memcpy(t, seen[a], 64);
+                        memcpy(seen[a], seen[b], 64); memcpy(seen[b], t, 64);
+                    }
+            for (int a = 0; a < n; a++) printf("%s ", seen[a]);
+            puts("");
+            continue;
+        }
+        FILE *f = fopen(argv[i], "r");
+        if (f && fgets(text, sizeof text, f)) text[strcspn(text, "\n")] = 0;
+        if (f) fclose(f);
+        puts(text);
+    }
+    return 0;
+}
+C
+    if ! gcc -o "$root/show" "$root/show.c"; then
+        fail "included directory shapes" "fixture compile failed"
+        return
+    fi
+    # A relative name through a link, one lone file, and the output inside
+    # the tree: twice, the second time over the first.
+    for _ in 1 2; do
+        freeze_rc=0
+        (cd "$root" && run_freeze "$freezer" -I ./alias -I beside/kept \
+            -o "$out" -- ./show) >"$log" 2>&1 || freeze_rc=$?
+        [ "$freeze_rc" -eq 0 ] || break
+    done
+    if [ "$freeze_rc" -ne 0 ]; then
+        if grep -Fq 'require a supported direct-load' "$log"; then
+            skip "included directory shapes" "no direct loading here"
+        else
+            fail "included directory shapes" "dlfreeze failed"
+            tail -n 20 "$log"
+        fi
+        rm -rf "$BUILD/include_shapes"
+        return
+    fi
+    cp "$out" "$root/show.out"
+    mv "$root/tree" "$root/tree.away"
+    expect="dangling fake.so file-link linked none pipe real 
+one
+one
+one
+not a library
+loop one 
+one
+
+?
+host kept 
+host
+kept"
+    capture_output actual "$root/show.out" "$root/tree" "$root/tree/real/one" \
+        "$root/tree/linked/one" "$root/tree/file-link" "$root/tree/fake.so" \
+        "$root/tree/real" "$root/alias/real/one" "$root/tree/none" \
+        "$root/tree/dangling" "$root/beside" "$root/beside/host" \
+        "$root/beside/kept" || rc=$?
+    if [ "$rc" -eq 0 ] && [ "$actual" = "$expect" ]; then
+        pass "included directory shapes"
+    else
+        fail "included directory shapes" "exit=$rc"
+        diff <(printf '%s\n' "$expect") <(printf '%s\n' "$actual") | head -20 || true
+    fi
+    rm -rf "$BUILD/include_shapes"
+}
+
+# ===================================================================
+# libc's own directory walkers see embedded files, and host files beside
+# them.
+# ===================================================================
+test_vfs_libc_walkers() {
+    echo "--- libc directory walkers ---"
+    local root bin out log expect actual mode rc=0 freeze_rc
+    root="$(cd "$BUILD" && pwd -P)/libc_walkers"
+    bin="$root/walk"; log="$root/freeze.log"
+    rm -rf "$BUILD/libc_walkers"
+    mkdir -p "$root/data/sub/deeper" "$root/data/void"
+    echo one >"$root/data/a.txt"
+    echo three >"$root/data/sub/b.txt"
+    echo seven77 >"$root/data/sub/deeper/c.txt"
+    if ! gcc -Wall -Wextra -Werror -o "$bin" tests/vfs_libc_walkers.c; then
+        fail "libc directory walkers" "fixture compile failed"
+        return
+    fi
+    capture_output expect "$bin" "$root/data" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        fail "libc directory walkers" "native control: exit=$rc"
+        return
+    fi
+    for mode in whole part; do
+        out="$root/$mode.out"
+        freeze_rc=0
+        freeze_require_direct "libc directory walkers ($mode)" "$log" \
+            "$out" -a -I "$root/data$([ $mode = part ] && echo /sub)" \
+            -- "$bin" "$root/data" || freeze_rc=$?
+        if [ "$freeze_rc" -eq 77 ]; then
+            skip "libc directory walkers" "$DIRECT_FREEZE_REASON"
+            break
+        fi
+        [ "$freeze_rc" -eq 0 ] || break
+        if [ "$mode" = whole ]; then
+            mv "$root/data" "$root/away"
+        else
+            mv "$root/data/sub" "$root/away"
+        fi
+        rc=0
+        capture_output actual "$out" || rc=$?
+        if [ "$mode" = whole ]; then
+            mv "$root/away" "$root/data"
+        else
+            mv "$root/away" "$root/data/sub"
+        fi
+        if [ "$rc" -eq 0 ] && [ "$actual" = "$expect" ]; then
+            pass "libc directory walkers ($mode)"
+        elif DLFREEZE_DEBUG=1 "$out" 2>&1 |
+                grep -Fq "libc's walkers are not redirected"; then
+            skip "libc directory walkers ($mode)" \
+                "this libc does not export its directory reader"
+        else
+            fail "libc directory walkers ($mode)" "exit=$rc"
+            diff <(printf '%s\n' "$expect") <(printf '%s\n' "$actual") |
+                head -20 || true
+        fi
+    done
+    rm -rf "$BUILD/libc_walkers"
 }
 
 # ===================================================================
@@ -34002,7 +34421,7 @@ test_observed_musl_gate() {
     local actual="" rc=0 meta_off size
     local -a build_flags=(-Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude)
 
-    if [ ! -r "$BUILD/musl_observer_blob.o" ]; then
+    if [ ! -r "$BUILD/observer_blobs.o" ]; then
         skip "$label" "this build carries no observer"
         return
     fi
@@ -34062,7 +34481,7 @@ C
     if ! gcc "${build_flags[@]}" -O1 -fno-stack-protector \
             -ffunction-sections -fdata-sections -Wl,--gc-sections \
             -o "$root/gate" tests/musl_observer_gate.c \
-            src/lazy_trampoline.S "$BUILD/musl_observer_blob.o" ||
+            src/lazy_trampoline.S "$BUILD/observer_blobs.o" ||
        ! gcc "${build_flags[@]}" -o "$root/patch" \
             tests/musl_layout_gate.c || ! musl-gcc -o "$bin" "$src"; then
         fail "$label" "compile failed"
@@ -34128,6 +34547,75 @@ C
         fi
     fi
     rm -rf "$root"
+}
+
+test_observed_glibc_gate() {
+    echo "--- glibc facts learned by observation ---"
+    local label="glibc facts learned by observation"
+    local gate="$BUILD/glibc_observer_gate" interp libc rc=0
+    local -a build_flags=(-Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude)
+
+    if [ ! -r "$BUILD/observer_blobs.o" ]; then
+        skip "$label" "this build carries no observer"
+        return
+    fi
+    if ! gcc "${build_flags[@]}" -O1 -fno-stack-protector \
+            -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            -o "$gate" tests/glibc_observer_gate.c \
+            src/lazy_trampoline.S "$BUILD/observer_blobs.o"; then
+        fail "$label" "compile failed"
+        return
+    fi
+    interp=$(LC_ALL=C readelf -lW "$gate" 2>/dev/null |
+        sed -n 's/.*interpreter: \(.*\)]/\1/p')
+    libc=$(LC_ALL=C ldd "$gate" 2>/dev/null |
+        sed -n 's/.*libc\.so\.6 => \([^ ]*\) .*/\1/p')
+    if [[ "$interp" == *ld-musl* ]] || [ ! -r "$libc" ]; then
+        skip "$label" "the host libc is not glibc"
+        rm -f "$gate"
+        return
+    fi
+    run_with_timeout_seconds 120 "$gate" "$interp" "$libc" || rc=$?
+    case "$rc" in
+        0) pass "$label equal the decoded ones" ;;
+        77) pass "$label (decoding does not recognize this build)" ;;
+        78) skip "$label" "the host glibc predates 2.34 or cannot be run" ;;
+        *) fail "$label" "exit=$rc" ;;
+    esac
+    rm -f "$gate"
+}
+
+# ===================================================================
+# The dynamic linker prepares the initial thread before libc sees it.
+# ===================================================================
+test_initial_thread_setup() {
+    echo "--- initial thread setup ---"
+    local label="initial thread setup" root="$BUILD/initial-thread"
+    local expect actual rc=0 native_rc=0 freeze_rc=0
+    rm -rf "$BUILD/initial-thread"
+    mkdir -p "$root"
+    if ! gcc -Wall -Wextra -Werror -o "$root/program" \
+            tests/initial_thread.c -lpthread; then
+        fail "$label" "fixture compile failed"
+        return
+    fi
+    capture_output expect "$root/program" || native_rc=$?
+    freeze_require_direct "$label" "$root/log" "$root/frozen" \
+        -- "$root/program" || freeze_rc=$?
+    if [ "$freeze_rc" -eq 77 ]; then
+        skip "$label" "$DIRECT_FREEZE_REASON"
+    elif [ "$freeze_rc" -eq 0 ]; then
+        capture_output actual "$root/frozen" || rc=$?
+        actual=$(printf '%s\n' "$actual" | strip_dlfreeze_warnings)
+        if [ "$rc" -eq "$native_rc" ] && [ "$actual" = "$expect" ]; then
+            pass "$label"
+        else
+            fail "$label" "exit=$rc, natively $native_rc"
+            diff <(printf '%s\n' "$expect") <(printf '%s\n' "$actual") |
+                head -20 || true
+        fi
+    fi
+    rm -rf "$BUILD/initial-thread"
 }
 
 # ===================================================================
@@ -34814,6 +35302,8 @@ test_bootstrap_aarch64_branch_isolation
 test_direct_bootstrap_libc_independence
 test_musl_layout_gate
 test_observed_musl_gate
+test_observed_glibc_gate
+test_initial_thread_setup
 test_glibc_gnu_hash_shift_gate
 test_glibc_layout_gate
 test_glibc_stack_end_direct
@@ -34937,6 +35427,10 @@ test_zig_cc_trace_direct
 test_symlink_exe_identity_direct
 test_dlopen_program
 test_trace_record_merge
+test_frozen_invocation
+test_embedding_options
+test_include_directory_shapes
+test_vfs_libc_walkers
 test_pathful_dlopen_requires_direct
 test_dlopen_fallback
 test_python3

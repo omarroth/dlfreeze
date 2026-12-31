@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 
+#include "glibc_facts.h"
 #include "musl_facts.h"
 
 #define DLFRZ_MAGIC    "DLFREEZ"   /* 7 chars + NUL = 8 bytes */
@@ -180,8 +181,13 @@ struct dlfrz_loader_info {
     uint64_t payload_vaddr;    /* VA where the payload is mapped      */
     uint64_t payload_filesz;   /* bytes from payload start to EOF     */
     uint64_t payload_foff;     /* file-offset where payload starts    */
-    /* Set only when the packer had to observe this artifact's musl. */
+    /* The frozen command line, argv[0] included: this many consecutive
+     * strings of the string table.  Zero to start with the caller's own. */
+    uint32_t invocation_offset;
+    uint32_t invocation_count;
+    /* Set only when the packer had to observe this artifact's libc. */
     struct dlfrz_musl_facts musl_facts;
+    struct dlfrz_glibc_facts glibc_facts;
 };
 
 /*

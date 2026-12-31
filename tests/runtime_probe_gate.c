@@ -27,9 +27,10 @@
 /* This gate is about the validators, which must not have needed help. */
 static int probe(const struct dlfrz_runtime_image *images, size_t count)
 {
-    struct dlfrz_musl_facts facts;
+    struct dlfrz_observed_facts facts;
 
-    return dlfrz_runtime_probe(images, count, &facts) && facts.version == 0;
+    return dlfrz_runtime_probe(images, count, &facts) &&
+           facts.musl.version == 0 && facts.glibc.version == 0;
 }
 
 static int read_image(const char *path, struct dlfrz_runtime_image *image)

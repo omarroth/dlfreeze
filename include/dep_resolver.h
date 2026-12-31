@@ -105,6 +105,12 @@ int dep_add_dlopen_libs(struct dep_list *deps, const char *trace_file);
 /* Descriptor-bound variant; consumes trace_fd on every return path. */
 int dep_add_dlopen_libs_fd(struct dep_list *deps, int trace_fd);
 
+/* Make the library which dlopen(REQUEST) would load available, with its
+ * dependencies, without knowing whether the program will ask for it.
+ * Returns 1 when it is, 0 when it is no library for this program or cannot
+ * be prepared without a trace, and -1 on failure. */
+int dep_add_included_library(struct dep_list *deps, const char *request);
+
 /* Mark traced dlopen closures that require startup static-TLS placement.
  * Returns 1 when two such direct roots share a dormant closure member and
  * therefore require native-loader scope semantics, 0 when representable,

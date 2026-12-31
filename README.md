@@ -53,6 +53,14 @@ record per invocation and merge them when packing:
 ./build/dlfreeze --merge trace-a --merge trace-b -o myapp.frozen -- myapp
 ```
 
+Freeze a whole command, so that the result needs no arguments:
+
+```bash
+./build/dlfreeze -a -I /usr/lib/python3.13 -o serve -- python3 -m http.server 8080
+./serve                       # python3 -m http.server 8080
+./serve --bind 127.0.0.1      # further arguments are added at the end
+```
+
 `--record` is record-only and does not produce a frozen executable. Each
 record retains dlfreeze's descriptor-bound file observations and complete
 `dlopen` transactions; it is intentionally not a wrapper around `strace`.
@@ -89,17 +97,22 @@ The release number does not decide this. A musl build is judged by its code
 alone, and if a different compiler or different options made that code
 unfamiliar, the packer learns the same facts by running the musl instead. It
 starts a small built-in program under that musl's own dynamic linker and
-watches what the thread and startup functions do. That process gets an empty
-environment, no input, and none of the packer's open files, but it is not a
-sandbox. Set `DLFREEZE_NO_OBSERVE=1` when packing a libc you do not trust, and
-such a build uses extraction. The pack log says when a musl was run.
+watches what the thread and startup functions do.
 
 The private layouts of many glibc 2.34+ builds are recorded, and one which is
 not has its offsets worked out from the target's own symbols,
 relocations and code. If any piece of that evidence is missing or ambiguous,
-the artifact uses extraction. These checks cover what the loader relies on, not
-every change a future release could make, so test the frozen program when its
-libc is newer than the distributions listed below.
+the packer runs that glibc in the same way. If this does not explain the build
+either, the artifact uses extraction.
+
+The process which runs an unfamiliar libc gets an empty environment, no input,
+and none of the packer's open files, but it is not a sandbox. Set
+`DLFREEZE_NO_OBSERVE=1` when packing a libc you do not trust, and such a build
+uses extraction. The pack log says when a libc was run.
+
+These checks cover what the loader relies on, not every change a future release
+could make, so test the frozen program when its libc is newer than the
+distributions listed below.
 
 The bootstrap and direct loader are copied into each frozen executable when it
 is packed. Rebuilding `dlfreeze` does not update existing artifacts; regenerate
@@ -127,18 +140,15 @@ arm64. CI runs the test suite on many of them, not all:
 |---|---|
 | Debian, Ubuntu | Debian 11–13 and testing; Ubuntu 20.04, 22.04, 24.04, 25.04 and 25.10 |
 | RHEL | AlmaLinux 8–10; Rocky Linux and Oracle Linux 8–9 |
-| Fedora, Amazon | Fedora 40–43; Amazon Linux 2023 and 2027 |
+| Fedora, Amazon | Fedora 40–43 and Rawhide; Amazon Linux 2023 and 2027 |
 | SUSE | openSUSE Leap 15.3, 15.5, 15.6, 16.0 and Tumbleweed; SLES 16.0 |
 | openEuler, Anolis | openEuler 22.03 and 24.03; current Anolis OS 8 and 23 |
 | Alpine | 3.13, 3.14, 3.16, 3.18–3.22 and edge |
 | Rolling and others | Arch Linux, CachyOS, Manjaro, Void (glibc and musl), Wolfi, Azure Linux 3 |
 
-These use extraction instead:
-
-- Ubuntu 18.04, CentOS 7, and Amazon Linux 2, whose glibc is too old. Below
-  2.34, only 2.31 and the RHEL 8 family's 2.28 are supported.
-- Fedora Rawhide, whose glibc snapshot reads its tunables through code which is
-  not validated yet.
+Ubuntu 18.04, CentOS 7, and Amazon Linux 2 use extraction instead, because their
+glibc is too old. Below 2.34, only 2.31 and the RHEL 8 family's 2.28 are
+supported.
 
 The result depends on the C runtime rather than the distribution's name, so an
 update can change it.
@@ -157,16 +167,56 @@ anything that needs direct loading, such as captured data files or a traced
 dlfreeze [options] [--] <executable> [args...]
 
 Options:
-  -o <path>   Output file  (default: <name>.frozen)
-  -d          Prefer direct-load mode (the default)
-  -x          Force extraction mode instead of direct loading
-  -t          Trace runtime loading by running the program (TTY preserved)
-  -f <glob>   Embed data files matching glob (requires -t, repeatable)
-  --record <dir>  Trace one invocation into a reusable record directory
-  --merge <dir>   Merge a trace record when packing (repeatable)
-  -v          Verbose
-  -h          Help
+  -o, --output <path>  Output file  (default: <name>.frozen)
+  -a, --invocation     Freeze the whole command: the output starts the
+                       program with [args...], then its own arguments
+  -d, --direct         Prefer direct-load mode (the default)
+  -x, --extract        Force extraction mode instead of direct loading
+
+  -I, --include <path> Embed a file, or everything in a directory,
+                       whether used or not (repeatable)
+  -t, --trace          Run the program with [args...] and embed the
+                       libraries it loads (TTY preserved)
+  -f, --include-used <glob>
+                       Embed matching files which the traced run used
+                       (requires -t, repeatable)
+  --record <dir>       Save a trace in <dir> instead of packing
+  --merge <dir>        Pack what a saved trace used (repeatable)
+
+  -v, --verbose        Verbose
+  -h, --help           Help
 ```
+
+### Freezing a command
+
+With `-a`, the arguments become part of the artifact, which starts the program
+with them and then adds its own. Without it they are used only by `-t`. Start
+the artifact with `DLFREEZE_NO_INVOCATION=1` to pass only your own arguments.
+The working directory and environment are never recorded, so use absolute paths
+for files named in a frozen command.
+
+### Choosing files
+
+- `-I <path>` embeds a file, or a directory with everything below it, without
+  running the program. Shared libraries found there can also be loaded with
+  `dlopen`, and the libraries they need are embedded too; dlfreeze reports how
+  many could not be prepared.
+- `-t -f <glob>` embeds only the matching files which the traced run used. This
+  gives a smaller result, but a file which the run did not touch is missing.
+
+They can be combined with each other, with `--merge` and with `-a`. `-I` cannot
+be combined with `--record`: give it when packing the record.
+
+Embedded files keep their absolute paths. The program sees the embedded version
+of a file even if the host has another one there. A directory given to `-I` is
+complete: files the host adds to it are not seen. Its parent directories show
+the host's files as well as the embedded ones. Embedded files are read-only,
+and a program cannot make an embedded directory its working directory unless the
+host has one there too.
+
+Embedded files need direct loading, so `-x` refuses both options. Including a
+large tree, such as a system-wide `site-packages`, embeds all of it; point `-I`
+at a virtual environment or application directory instead.
 
 When `-t` is used, `[args...]` are passed to the traced run so the program
 exercises the code paths that trigger `dlopen()` and resource access. The
@@ -183,9 +233,9 @@ Tracing belongs to one executable image. A command runner that replaces
 itself with another program, such as `uvx`, cannot be frozen by naming the
 runner: dlfreeze rejects the incomplete first-image trace. Prepare a stable
 environment first, then name its final ELF interpreter or executable and
-pass the script or module arguments directly. Trace-time arguments and
-environment variables are not baked into the artifact; provide them again
-when running it. This rule also applies to shell launchers and other wrappers,
+pass the script or module arguments directly. Trace-time arguments are kept
+only with `-a`, and environment variables never; provide them again when
+running it. This rule also applies to shell launchers and other wrappers,
 including `bash -c '...'`, which replaces itself with the last command.
 
 dlfreeze's own code needs only a baseline x86-64 CPU. Some distributions build
@@ -207,7 +257,7 @@ program which tests whether `dlopen` exists without loading `libdl`, because
 the shim would change the answer.
 
 `--record <dir>` requires `-t` and cannot be combined with `-o` or
-`--merge`. `--merge <dir>` is repeatable and consumes completed records
+`--merge`, `-a` or `-I`. `--merge <dir>` is repeatable and consumes completed records
 without rerunning their commands; it cannot be combined with `-t` or `-f`.
 All records in one merge must describe the exact executable revision being
 packed. Regular source files are revision-checked again during the merge,

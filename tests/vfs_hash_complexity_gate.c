@@ -553,8 +553,8 @@ static int sparse_directory_child_gate(void)
         goto out;
     const struct vfs_dir_entry *elf_only = vfs_dir_lookup("/elf-only");
     const struct vfs_dir_entry *root = vfs_dir_lookup("/");
-    if (!focus->captured_data || !explicit_directory->captured_data ||
-        !nested_directory->captured_data || !root || !root->captured_data ||
+    if (focus->captured_data || !explicit_directory->captured_data ||
+        nested_directory->captured_data || !root || root->captured_data ||
         !elf_only || elf_only->captured_data)
         goto out;
     elf_inode = g_frozen_elf_inodes[ELF_INDEX];

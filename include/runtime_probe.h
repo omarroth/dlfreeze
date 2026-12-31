@@ -8,7 +8,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "glibc_facts.h"
 #include "musl_facts.h"
+
+/* At most one has a nonzero version. */
+struct dlfrz_observed_facts {
+    struct dlfrz_musl_facts musl;
+    struct dlfrz_glibc_facts glibc;
+};
 
 struct dlfrz_runtime_image {
     const uint8_t *bytes;
@@ -27,16 +34,16 @@ struct dlfrz_runtime_image {
  * keep process-global state and inspect target-controlled ELF metadata.
  *
  * They recognize a build by its machine code, which varies with the compiler.
- * A musl they do not recognize is run instead, as the dynamic linker of
- * src/musl_observer.c, in a process of its own.  If that establishes every
+ * A libc they do not recognize is run instead, under src/musl_observer.c or
+ * src/glibc_observer.c, in a process of its own.  If that establishes every
  * fact the loader needs they are returned in facts, which the artifact must
- * then carry; otherwise facts->version is zero.  DLFREEZE_NO_OBSERVE=1 stops
+ * then carry; otherwise both versions are zero.  DLFREEZE_NO_OBSERVE=1 stops
  * the packer from running target code.
  *
  * Every other outcome, including failure to run the probe, returns 0 so that
  * the caller can select extraction.
  */
 int dlfrz_runtime_probe(const struct dlfrz_runtime_image *images,
-                        size_t count, struct dlfrz_musl_facts *facts);
+                        size_t count, struct dlfrz_observed_facts *facts);
 
 #endif /* DLFREEZE_RUNTIME_PROBE_H */

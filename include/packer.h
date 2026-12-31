@@ -20,6 +20,8 @@ struct data_file_list {
     int    count;
     int    capacity;
     int    failed;     /* allocation/size failure while collecting paths */
+    int   *index;      /* hash table over paths: position plus one, or 0 */
+    size_t index_size; /* a power of two, or 0 */
 };
 
 void data_file_list_init(struct data_file_list *dl);
@@ -30,6 +32,9 @@ void data_file_list_add_virtual(struct data_file_list *dl, const char *path,
                                 unsigned char dirent_type);
 void data_file_list_add_negative(struct data_file_list *dl, const char *path);
 void data_file_list_add_directory(struct data_file_list *dl, const char *path);
+/* Forget that PATH was once absent, before adding what is there now. */
+void data_file_list_forget_negative(struct data_file_list *dl,
+                                    const char *path);
 void data_file_list_free(struct data_file_list *dl);
 
 struct pack_options {
@@ -40,6 +45,8 @@ struct pack_options {
     struct dep_list *deps;            /* resolved dependencies         */
     int              direct_load;     /* 1 = embed loader metadata     */
     struct data_file_list *data_files; /* non-ELF files to embed       */
+    char *const     *invocation;      /* command line to always start with */
+    int              invocation_count; /* its length, or 0 for none     */
 };
 
 /* Create a frozen ELF binary with direct or extraction runtime metadata. */

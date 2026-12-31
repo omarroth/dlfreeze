@@ -530,17 +530,22 @@ static int check_readlink_contract(const struct worker_args *args)
         if (strcmp(target, "/dev/null") != 0)
             goto out;
 
-        errno = 0;
         probe = openat(descriptor, "./first.txt", O_RDONLY | O_CLOEXEC);
-        if (probe >= 0 || errno != EINVAL)
+        if (probe < 0)
             goto out;
+        close(probe);
+        probe = -1;
+        if (fstatat(descriptor, "other/../first.txt", &status, 0) != 0 ||
+            faccessat(descriptor, "other//third.txt", F_OK, 0) != 0)
+            goto out;
+        /* Never looked up below the descriptor's empty stand-in. */
         errno = 0;
-        if (fstatat(descriptor, "other/../first.txt", &status, 0) != -1 ||
+        if (fstatat(descriptor, "./uncaptured", &status, 0) != -1 ||
             errno != EINVAL)
             goto out;
         errno = 0;
-        if (faccessat(descriptor, "other//third.txt", F_OK, 0) != -1 ||
-            errno != EINVAL)
+        if (fstatat(descriptor, "uncaptured/../first.txt", &status, 0) !=
+                -1 || errno != EINVAL)
             goto out;
     }
     ok = 1;

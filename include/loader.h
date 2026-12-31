@@ -11,11 +11,13 @@
 /* Forward declarations — full definitions in common.h */
 struct dlfrz_lib_meta;
 struct dlfrz_entry;
+struct dlfrz_glibc_facts;
 struct dlfrz_musl_facts;
 
-/* Use these facts about the artifact's musl instead of decoding its code.
+/* Use these facts about the artifact's libc instead of decoding its code.
  * Call before loader_run(); a zero version selects decoding. */
-void loader_set_musl_facts(const struct dlfrz_musl_facts *facts);
+void loader_set_observed_facts(const struct dlfrz_musl_facts *musl,
+                               const struct dlfrz_glibc_facts *glibc);
 
 #define DLFRZ_HANDOFF_APPLICATION_STARTED '1'
 #define DLFRZ_HANDOFF_TERMINAL_REFUSAL     'R'

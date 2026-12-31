@@ -73,7 +73,7 @@ BUILD_STAMP_FILE := $(BUILD)/.build-stamp-$(BUILD_STAMP_KEY)
 HAVE_LOADER := $(filter x86_64 aarch64,$(STATIC_CC_ARCH))
 LOADER_SRCS := $(if $(HAVE_LOADER),$(SRC)/loader.c $(SRC)/lazy_trampoline.S,$(SRC)/loader_unsupported.c)
 TOOL_SRCS = $(SRC)/main.c $(SRC)/elf_parser.c $(SRC)/dep_resolver.c $(SRC)/packer.c $(if $(HAVE_LOADER),$(SRC)/runtime_probe.c,$(SRC)/loader_unsupported.c)
-TOOL_OBJS = $(patsubst $(SRC)/%.c,$(BUILD)/%.o,$(TOOL_SRCS)) $(if $(HAVE_LOADER),$(BUILD)/lazy_trampoline.o $(BUILD)/musl_observer_blob.o)
+TOOL_OBJS = $(patsubst $(SRC)/%.c,$(BUILD)/%.o,$(TOOL_SRCS)) $(if $(HAVE_LOADER),$(BUILD)/lazy_trampoline.o $(BUILD)/observer_blobs.o)
 # Files and archives exceed 2 GiB; 32-bit C libraries need to be told.
 LARGEFILE_CPPFLAGS := $(if $(filter i386,$(STATIC_CC_ARCH)),-D_FILE_OFFSET_BITS=64)
 
@@ -165,7 +165,7 @@ $(BUILD)/runtime_probe.o: $(SRC)/runtime_probe.c $(BUILD_STAMP_FILE)
 $(BUILD)/lazy_trampoline.o: $(SRC)/lazy_trampoline.S $(BUILD_STAMP_FILE)
 	$(TOOL_CC) -c -o $@ $<
 
-$(BOOTSTRAP): $(SRC)/bootstrap.c $(LOADER_SRCS) $(INC)/common.h $(INC)/musl_facts.h $(INC)/dynamic_semantics.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/loader.h $(BUILD_STAMP_FILE)
+$(BOOTSTRAP): $(SRC)/bootstrap.c $(LOADER_SRCS) $(INC)/common.h $(INC)/musl_facts.h $(INC)/glibc_facts.h $(INC)/dynamic_semantics.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/loader.h $(BUILD_STAMP_FILE)
 	@if [ -z "$(STATIC_IMAGE_BASE_LDFLAG)" ]; then \
 		echo "dlfreeze-bootstrap: static linker cannot place the ET_EXEC image at 0x40000000" >&2; \
 		exit 1; \
@@ -245,18 +245,28 @@ $(PRELOAD): $(SRC)/dlopen_preload.c $(INC)/dynamic_semantics.h $(INC)/elf_arch.h
 $(PRELOAD_STATIC): $(SRC)/dlopen_preload.c $(INC)/dynamic_semantics.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/linux_syscalls.h $(BUILD_STAMP_FILE)
 	$(STATIC_CC) $(CFLAGS) $(ERROR_CFLAGS) $(PRELOAD_STATIC_ARCH_CFLAGS) -U_FORTIFY_SOURCE -shared -fPIC -Wl,-z,defs -o $@ $< $(LDFLAGS)
 
-# ── musl observer ──────────────────────────────────────────────────
-# A program without startup files, for whichever musl is being packed.  The
-# stub only records the dependency on "libc.so", musl's name for itself.
+# ── observers ──────────────────────────────────────────────────────
+# Programs without startup files, for whichever libc is being packed.  Each
+# stub only records the dependency: "libc.so" is musl's name for itself, and
+# the packer passes glibc's libc.so.6 as an open file.
 MUSL_OBSERVER = $(BUILD)/musl_observer.so
+GLIBC_OBSERVER = $(BUILD)/glibc_observer.so
+$(MUSL_OBSERVER): OBSERVED_LIBC = libc.so
 $(MUSL_OBSERVER): $(SRC)/musl_observer.c $(INC)/musl_facts.h $(BUILD_STAMP_FILE)
-	$(STATIC_CC) -shared -nostdlib -Wl,-soname,libc.so -o $(BUILD)/musl_observer_stub.so -x c /dev/null
-	$(STATIC_CC) -Wall -Wextra $(ERROR_CFLAGS) $(PRELOAD_STATIC_ARCH_CFLAGS) -O2 -D_GNU_SOURCE -Iinclude \
+$(GLIBC_OBSERVER): OBSERVED_LIBC = /proc/self/fd/5
+$(GLIBC_OBSERVER): $(SRC)/glibc_observer.c $(INC)/glibc_facts.h $(BUILD_STAMP_FILE)
+$(MUSL_OBSERVER) $(GLIBC_OBSERVER):
+	$(OBSERVER_CC) -shared -nostdlib -Wl,-soname,$(OBSERVED_LIBC) -o $@.stub -x c /dev/null
+	$(OBSERVER_CC) -Wall -Wextra $(ERROR_CFLAGS) $(OBSERVER_ARCH_CFLAGS) -O2 -D_GNU_SOURCE -Iinclude \
 	    -U_FORTIFY_SOURCE -fPIC -fno-stack-protector -shared -nostdlib \
-	    -Wl,-e,_start -Wl,-z,noexecstack -Wl,--no-as-needed -o $@ $< $(BUILD)/musl_observer_stub.so
+	    -Wl,-e,_start -Wl,-z,noexecstack -Wl,--no-as-needed -o $@ $< $@.stub
+$(MUSL_OBSERVER): OBSERVER_CC = $(STATIC_CC)
+$(MUSL_OBSERVER): OBSERVER_ARCH_CFLAGS = $(PRELOAD_STATIC_ARCH_CFLAGS)
+$(GLIBC_OBSERVER): OBSERVER_CC = $(CC)
+$(GLIBC_OBSERVER): OBSERVER_ARCH_CFLAGS = $(PRELOAD_ARCH_CFLAGS)
 
-$(BUILD)/musl_observer_blob.o: $(SRC)/musl_observer_blob.S $(MUSL_OBSERVER)
-	$(TOOL_CC) '-DDLFRZ_MUSL_OBSERVER_PATH="$(MUSL_OBSERVER)"' -c -o $@ $<
+$(BUILD)/observer_blobs.o: $(SRC)/observer_blobs.S $(MUSL_OBSERVER) $(GLIBC_OBSERVER)
+	$(TOOL_CC) '-DDLFRZ_MUSL_OBSERVER_PATH=$(MUSL_OBSERVER)' '-DDLFRZ_GLIBC_OBSERVER_PATH=$(GLIBC_OBSERVER)' -c -o $@ $<
 
 # Keep the private helpers relative to the installed executable (see
 # find_sibling in main.c), so the same tree also works under DESTDIR.
@@ -309,5 +319,5 @@ clean:
 $(BUILD)/main.o:         $(SRC)/main.c $(INC)/elf_parser.h $(INC)/dep_resolver.h $(INC)/packer.h
 $(BUILD)/elf_parser.o:   $(SRC)/elf_parser.c $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/elf_parser.h $(INC)/load_segments.h
 $(BUILD)/dep_resolver.o: $(SRC)/dep_resolver.c $(INC)/dep_resolver.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/elf_parser.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h
-$(BUILD)/packer.o:       $(SRC)/packer.c $(INC)/packer.h $(INC)/common.h $(INC)/musl_facts.h $(INC)/dynamic_semantics.h $(INC)/elf_sections.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/dep_resolver.h $(INC)/runtime_probe.h
-$(BUILD)/runtime_probe.o: $(SRC)/loader.c $(INC)/runtime_probe.h $(INC)/common.h $(INC)/musl_facts.h $(INC)/dynamic_semantics.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/loader.h
+$(BUILD)/packer.o:       $(SRC)/packer.c $(INC)/packer.h $(INC)/common.h $(INC)/musl_facts.h $(INC)/glibc_facts.h $(INC)/dynamic_semantics.h $(INC)/elf_sections.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/dep_resolver.h $(INC)/runtime_probe.h
+$(BUILD)/runtime_probe.o: $(SRC)/loader.c $(INC)/runtime_probe.h $(INC)/common.h $(INC)/musl_facts.h $(INC)/glibc_facts.h $(INC)/dynamic_semantics.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/loader.h

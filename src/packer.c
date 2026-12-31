@@ -177,6 +177,48 @@ void data_file_list_init(struct data_file_list *dl)
     dl->count      = 0;
     dl->capacity   = 0;
     dl->failed     = 0;
+    dl->index      = NULL;
+    dl->index_size = 0;
+}
+
+/* The index slot which holds PATH, or the empty one where it belongs. */
+static int *data_file_list_slot(const struct data_file_list *dl,
+                                const char *path)
+{
+    uint64_t hash = UINT64_C(14695981039346656037);
+    size_t slot;
+
+    for (const char *c = path; *c; c++)
+        hash = (hash ^ (unsigned char)*c) * UINT64_C(1099511628211);
+    slot = (size_t)hash & (dl->index_size - 1);
+    while (dl->index[slot] != 0 &&
+           strcmp(dl->paths[dl->index[slot] - 1], path) != 0)
+        slot = (slot + 1) & (dl->index_size - 1);
+    return &dl->index[slot];
+}
+
+/* Leave the index at least half empty with one more path in it. */
+static int data_file_list_reindex(struct data_file_list *dl)
+{
+    size_t size = dl->index_size ? dl->index_size : 128;
+    int *index;
+
+    while (size / 2 <= (size_t)dl->count) {
+        if (size > SIZE_MAX / 2 / sizeof(*index))
+            return -1;
+        size *= 2;
+    }
+    if (size == dl->index_size)
+        return 0;
+    index = calloc(size, sizeof(*index));
+    if (!index)
+        return -1;
+    free(dl->index);
+    dl->index = index;
+    dl->index_size = size;
+    for (int i = 0; i < dl->count; i++)
+        *data_file_list_slot(dl, dl->paths[i]) = i + 1;
+    return 0;
 }
 
 static void data_file_list_add_ex(struct data_file_list *dl, const char *path,
@@ -204,9 +246,13 @@ static void data_file_list_add_ex(struct data_file_list *dl, const char *path,
     /* An exact request identity may occur many times, but it must never
      * silently change kind or source during one trace.  Different request
      * aliases are deliberately allowed to name the same canonical source. */
-    for (int i = 0; i < dl->count; i++) {
-        if (strcmp(dl->paths[i], path) != 0)
-            continue;
+    if (data_file_list_reindex(dl) < 0) {
+        dl->failed = 1;
+        return;
+    }
+    if (*data_file_list_slot(dl, path) != 0) {
+        int i = *data_file_list_slot(dl, path) - 1;
+
         /* Directory enumeration creates metadata-only entries before a
          * later traced stat/open may provide stronger identity.  Upgrade in
          * either record order; never let a placeholder mask captured bytes
@@ -328,6 +374,7 @@ static void data_file_list_add_ex(struct data_file_list *dl, const char *path,
     dl->dirent_types[dl->count] = dirent_type;
     if (snapshot)
         dl->snapshots[dl->count] = *snapshot;
+    *data_file_list_slot(dl, path) = dl->count + 1;
     dl->count++;
 }
 
@@ -356,6 +403,17 @@ void data_file_list_add_directory(struct data_file_list *dl, const char *path)
     data_file_list_add_ex(dl, path, NULL, DATA_FILE_KIND_DIRECTORY, 0, NULL);
 }
 
+void data_file_list_forget_negative(struct data_file_list *dl,
+                                    const char *path)
+{
+    int position = dl->index_size ? *data_file_list_slot(dl, path) : 0;
+
+    /* A placeholder gives way to whatever is added next. */
+    if (position != 0 &&
+        dl->kinds[position - 1] == DATA_FILE_KIND_NEGATIVE)
+        dl->kinds[position - 1] = DATA_FILE_KIND_VIRTUAL;
+}
+
 void data_file_list_free(struct data_file_list *dl)
 {
     for (int i = 0; i < dl->count; i++) {
@@ -367,6 +425,9 @@ void data_file_list_free(struct data_file_list *dl)
     free(dl->kinds);
     free(dl->dirent_types);
     free(dl->snapshots);
+    free(dl->index);
+    dl->index = NULL;
+    dl->index_size = 0;
     dl->paths = NULL;
     dl->source_paths = NULL;
     dl->kinds = NULL;
@@ -6992,7 +7053,11 @@ static int phdr_has_payload_note(int fd, size_t image_size,
 }
 
 /* What admission had to learn by running this artifact's musl, if anything. */
-static struct dlfrz_musl_facts g_observed_musl_facts;
+static struct dlfrz_observed_facts g_observed_facts;
+
+/* Where the artifact's string table holds its frozen command line. */
+static uint32_t g_invocation_offset;
+static uint32_t g_invocation_count;
 
 /* Only writable file-backed LOAD bytes can host the live descriptor.
  * Keep enough overlap for a descriptor straddling two read windows. */
@@ -7264,7 +7329,10 @@ static int patch_elf_for_mapped_payload_inplace(
         .payload_vaddr = payload_vaddr,
         .payload_filesz = payload_filesz,
         .payload_foff = payload_off,
-        .musl_facts = g_observed_musl_facts,
+        .invocation_offset = g_invocation_offset,
+        .invocation_count = g_invocation_count,
+        .musl_facts = g_observed_facts.musl,
+        .glibc_facts = g_observed_facts.glibc,
     };
     memcpy(info.magic, DLFRZ_LOADER_MAGIC, sizeof(info.magic));
     if (packer_stream_seek(f, 0) < 0 ||
@@ -9106,9 +9174,11 @@ static int packed_runtime_passes_loader_validation(
         images[i].bytes = files[i].bytes;
         images[i].size = files[i].size;
     }
-    supported = dlfrz_runtime_probe(images, count, &g_observed_musl_facts);
-    if (supported && g_observed_musl_facts.version != 0)
+    supported = dlfrz_runtime_probe(images, count, &g_observed_facts);
+    if (supported && g_observed_facts.musl.version != 0)
         printf("  libc       : musl layout learned by running it\n");
+    if (supported && g_observed_facts.glibc.version != 0)
+        printf("  libc       : glibc layout learned by running it\n");
 
 out:
     for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++)
@@ -9846,6 +9916,11 @@ int pack_frozen(const struct pack_options *opts)
     for (int i = 0; i < nprobe; i++)
         if (string_table_size_add(&strsz, opts->deps->loader_probes[i].request, 1) < 0)
             goto fail2;
+    for (int i = 0; i < opts->invocation_count; i++)
+        if (string_table_size_add(&strsz, opts->invocation[i], 1) < 0) {
+            fprintf(stderr, "dlfreeze: manifest string table is too large\n");
+            goto fail2;
+        }
 
     strtab = calloc(1, strsz);
     if (!strtab)
@@ -10226,6 +10301,13 @@ int pack_frozen(const struct pack_options *opts)
             }
             goto fail2;
         }
+    }
+
+    g_invocation_offset = (uint32_t)stroff;
+    g_invocation_count = (uint32_t)opts->invocation_count;
+    for (int i = 0; i < opts->invocation_count; i++) {
+        strcpy(strtab + stroff, opts->invocation[i]);
+        stroff += strlen(opts->invocation[i]) + 1;
     }
 
     /* 5. string table ---------------------------------------------- */
