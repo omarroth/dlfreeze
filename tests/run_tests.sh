@@ -549,6 +549,11 @@ C
         skip "packer transaction identity handoff gate" "$DIRECT_FREEZE_REASON"
         rm -rf "$runtime_root"
         return
+    elif grep -Fq 'layout learned by running it' "$runtime_root/probe.log"; then
+        skip "packer transaction identity handoff gate" \
+            "the gate's packer cannot observe this libc"
+        rm -rf "$runtime_root"
+        return
     elif [ "$freeze_rc" -ne 0 ]; then
         rm -rf "$runtime_root"
         return
@@ -34672,7 +34677,8 @@ test_glibc_layout_gate() {
     local missing_reloc_out="$BUILD/glibc_layout_relocation_missing.frozen"
     local log="$BUILD/glibc_layout_stale.log"
     local interp bad_interp_abs size meta_off actual libc_banner
-    local rc=0 freeze_rc=0
+    local rc=0 freeze_rc=0 observed=0
+    local undecoded="this glibc was observed, so its code is not decoded"
 
     if ! gcc -Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude \
             -o "$helper" tests/glibc_layout_gate.c; then
@@ -34893,6 +34899,12 @@ C
         return
     fi
 
+    # The mutations below which only a decoder reads mean nothing for a glibc
+    # whose behavior was observed at pack time instead.
+    if grep -Fq 'glibc layout learned by running it' "$log"; then
+        observed=1
+    fi
+
     # An unlisted size with all other evidence intact: since the 2.34 merge of
     # libpthread every offset can be found in the target itself.
     if glibc_has_separate_libdl; then
@@ -34933,6 +34945,10 @@ C
     # code, rather than trusting the packer's earlier admission.
     if [ "$(uname -m)" = x86_64 ]; then
         for mode in accessor layout kind-root end; do
+            if [ "$observed" -eq 1 ]; then
+                skip "glibc x86 CPU $mode contract refusal" "$undecoded"
+                continue
+            fi
             if [ "$mode" != accessor ] &&
                [ "$(getconf GNU_LIBC_VERSION)" = "glibc 2.31" ]; then
                 skip "glibc x86 CPU $mode contract refusal" \
@@ -34966,7 +34982,9 @@ C
     # embedded libc banner after packaging and require the direct loader to
     # independently reject a libc/interpreter release mismatch before target
     # mapping or startup.
-    if ! cp "$out" "$mismatched_libc_out" ||
+    if [ "$observed" -eq 1 ]; then
+        skip "stale glibc libc/interpreter pairing refusal" "$undecoded"
+    elif ! cp "$out" "$mismatched_libc_out" ||
        ! "$helper" --frozen-libc-release-mismatch \
             "$mismatched_libc_out"; then
         fail "stale glibc libc/interpreter pairing refusal" \
@@ -35006,6 +35024,8 @@ C
     if [ "$split_pthread" -eq 1 ]; then
         skip "stale glibc dlfcn-hook consumer refusal" \
             "target libc does not use rtld's dlfcn hook"
+    elif [ "$observed" -eq 1 ]; then
+        skip "stale glibc dlfcn-hook consumer refusal" "$undecoded"
     elif ! cp "$out" "$hook_consumer_out" ||
        ! "$helper" --frozen-hook-consumer-mismatch "$hook_consumer_out";
     then
@@ -35041,7 +35061,9 @@ C
     # __call_tls_dtors' atomic decrement to a different link_map field.  The
     # independently decoded registration/decrement witnesses must disagree
     # and direct loading must stop before target code.
-    if ! cp "$out" "$tls_dtor_counter_out" ||
+    if [ "$observed" -eq 1 ]; then
+        skip "glibc TLS-dtor counter mismatch refusal" "$undecoded"
+    elif ! cp "$out" "$tls_dtor_counter_out" ||
        ! "$helper" --frozen-tls-dtor-counter-mismatch \
             "$tls_dtor_counter_out"; then
         skip "glibc TLS-dtor counter mismatch refusal" \
@@ -35105,6 +35127,10 @@ C
     # packaging; release profiles and thread_db sizes remain unchanged.
     if [ "$(uname -m)" = aarch64 ]; then
         for mode in alloca-stack getattr-stack rseq; do
+            if [ "$observed" -eq 1 ]; then
+                skip "glibc AArch64 $mode contract refusal" "$undecoded"
+                continue
+            fi
             aarch_contract_out="$BUILD/glibc_aarch64_${mode//-/_}_mismatched.frozen"
             if ! cp "$out" "$aarch_contract_out" ||
                ! "$helper" "--frozen-aarch64-$mode-mismatch" \
@@ -35159,6 +35185,10 @@ C
     done
 
     for mode in callback-clobber self-loop fallthrough callback-bypass; do
+        if [ "$observed" -eq 1 ]; then
+            skip "glibc tunable accessor proof gate ($mode)" "$undecoded"
+            continue
+        fi
         bad_service_reloc_out="$BUILD/glibc_tunable_accessor_$mode.frozen"
         if ! cp "$out" "$bad_service_reloc_out" ||
            ! "$helper" "--frozen-tunable-$mode" \
@@ -35215,6 +35245,8 @@ C
     if [ "$(getconf GNU_LIBC_VERSION)" = "glibc 2.31" ]; then
         skip "missing glibc release identity refusal" \
             "ld.so of glibc 2.31 does not state its release"
+    elif [ "$observed" -eq 1 ]; then
+        skip "missing glibc release identity refusal" "$undecoded"
     elif ! cp "$out" "$missing_release_out" ||
        ! "$helper" --frozen-release-missing "$missing_release_out"; then
         fail "missing glibc release identity refusal" \

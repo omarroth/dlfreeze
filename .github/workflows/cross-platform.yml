@@ -82,7 +82,7 @@ jobs:
           - { env: debian-trixie,  image: "debian:trixie",           arch: amd64, direct: "1" }
           - { env: fedora-41,      image: "fedora:41",               arch: amd64, direct: "1" }
           - { env: fedora-43,      image: "fedora:43",               arch: amd64, direct: "1" }
-          - { env: fedora-rawhide, image: "fedora:rawhide",          arch: amd64 }
+          - { env: fedora-rawhide, image: "fedora:rawhide",          arch: amd64, direct: "1" }
           - { env: almalinux-8,    image: "almalinux:8",            arch: amd64, direct: "1" }
           - { env: almalinux-9,    image: "almalinux:9",            arch: amd64, direct: "1" }
           - { env: almalinux-10,   image: "almalinux:10",           arch: amd64, direct: "1" }
@@ -105,7 +105,7 @@ jobs:
           - { env: debian-trixie,  image: "debian:trixie",           arch: arm64, direct: "1" }
           - { env: fedora-41,      image: "fedora:41",               arch: arm64, direct: "1" }
           - { env: fedora-43,      image: "fedora:43",               arch: arm64, direct: "1" }
-          - { env: fedora-rawhide, image: "fedora:rawhide",          arch: arm64 }
+          - { env: fedora-rawhide, image: "fedora:rawhide",          arch: arm64, direct: "1" }
           - { env: almalinux-8,    image: "almalinux:8",            arch: arm64, direct: "1" }
           - { env: almalinux-9,    image: "almalinux:9",            arch: arm64, direct: "1" }
           - { env: almalinux-10,   image: "almalinux:10",           arch: arm64, direct: "1" }
@@ -195,7 +195,7 @@ jobs:
           - { env: debian-trixie,  image: "debian:trixie",           arch: amd64, direct: "1" }
           - { env: fedora-41,      image: "fedora:41",               arch: amd64, direct: "1" }
           - { env: fedora-43,      image: "fedora:43",               arch: amd64, direct: "1" }
-          - { env: fedora-rawhide, image: "fedora:rawhide",          arch: amd64 }
+          - { env: fedora-rawhide, image: "fedora:rawhide",          arch: amd64, direct: "1" }
           - { env: almalinux-8,    image: "almalinux:8",            arch: amd64, direct: "1" }
           - { env: almalinux-9,    image: "almalinux:9",            arch: amd64, direct: "1" }
           - { env: almalinux-10,   image: "almalinux:10",           arch: amd64, direct: "1" }
@@ -215,7 +215,7 @@ jobs:
           - { env: debian-trixie,  image: "debian:trixie",           arch: arm64, direct: "1" }
           - { env: fedora-41,      image: "fedora:41",               arch: arm64, direct: "1" }
           - { env: fedora-43,      image: "fedora:43",               arch: arm64, direct: "1" }
-          - { env: fedora-rawhide, image: "fedora:rawhide",          arch: arm64 }
+          - { env: fedora-rawhide, image: "fedora:rawhide",          arch: arm64, direct: "1" }
           - { env: almalinux-8,    image: "almalinux:8",            arch: arm64, direct: "1" }
           - { env: almalinux-9,    image: "almalinux:9",            arch: arm64, direct: "1" }
           - { env: almalinux-10,   image: "almalinux:10",           arch: arm64, direct: "1" }

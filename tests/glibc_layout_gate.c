@@ -505,13 +505,15 @@ static int patch_rtld_global_size(uint8_t *elf, size_t elf_size)
                  * unadmitted extent instead of assuming a fixed delta is
                  * unknown on every distribution build. Try shrinking too:
                  * the original object can fill its writable mapping exactly.
+                 * The object holds pointers, so its size is a multiple of one.
                  * Its original layout need not itself be supported. */
                 for (uint64_t delta = 1; delta <= UINT64_C(8192);
                      delta++) {
                     struct dlfrz_glibc_rtld_identity mutated_identity;
                     uint64_t candidate;
 
-                    uint64_t distance = (delta + 1) / 2;
+                    uint64_t distance = (delta + 1) / 2 *
+                                        sizeof(uint64_t);
                     if (delta & 1) {
                         if (original_size > UINT64_MAX - distance)
                             continue;
