@@ -1075,7 +1075,7 @@ static int indirect_target(void)
     return 1;
 }
 
-__attribute__((used))
+__attribute__((used, noinline))
 static int (*resolve_indirect(uint64_t hwcap, const uint64_t *args))(void)
 {
     if (hwcap & (UINT64_C(1) << 62))
@@ -1083,8 +1083,12 @@ static int (*resolve_indirect(uint64_t hwcap, const uint64_t *args))(void)
     return indirect_target;
 }
 
-__attribute__((visibility("hidden")))
-int indirect(void) __attribute__((ifunc("resolve_indirect")));
+/* Compilers for musl refuse the ifunc attribute. */
+__asm__(".hidden indirect\n"
+        ".globl indirect\n"
+        ".type indirect, %gnu_indirect_function\n"
+        ".set indirect, resolve_indirect\n");
+__attribute__((visibility("hidden"))) int indirect(void);
 #endif
 
 __attribute__((visibility("hidden"), used, noreturn))

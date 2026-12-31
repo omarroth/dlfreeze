@@ -34552,7 +34552,7 @@ C
 test_observed_glibc_gate() {
     echo "--- glibc facts learned by observation ---"
     local label="glibc facts learned by observation"
-    local gate="$BUILD/glibc_observer_gate" interp libc rc=0
+    local gate="$BUILD/glibc_observer_gate" interp libc minor rc=0
     local -a build_flags=(-Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude)
 
     if [ ! -r "$BUILD/observer_blobs.o" ]; then
@@ -34579,7 +34579,19 @@ test_observed_glibc_gate() {
     case "$rc" in
         0) pass "$label equal the decoded ones" ;;
         77) pass "$label (decoding does not recognize this build)" ;;
-        78) skip "$label" "the host glibc predates 2.34 or cannot be run" ;;
+        78)
+            minor=$(LC_ALL=C getconf GNU_LIBC_VERSION 2>/dev/null |
+                sed -n 's/^glibc 2\.\([0-9]*\).*/\1/p')
+            if [ -n "$minor" ] && [ "$minor" -lt 34 ]; then
+                skip "$label" "the host glibc predates 2.34"
+            else
+                fail "$label" "a supported glibc was not understood"
+                DLFREEZE_DEBUG=1 "$gate" "$interp" "$libc" 2>&1 |
+                    grep -a observer || true
+                uname -r
+                grep -m1 'model name' /proc/cpuinfo || true
+            fi
+            ;;
         *) fail "$label" "exit=$rc" ;;
     esac
     rm -f "$gate"

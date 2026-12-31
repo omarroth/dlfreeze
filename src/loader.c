@@ -33201,14 +33201,19 @@ static int glibc_user_stack_mark(const uint8_t *code, size_t length,
     int flags = 0, modes = 0;
 
 #if defined(__x86_64__)
-    for (size_t i = 0; i + 10 <= length; i++) {
+    for (size_t i = 0; i + 11 <= length; i++) {
+        const uint8_t *operands = code + i + 2;
+
         /* mov $immediate, displacement(%register) */
-        if ((code[i + 1] & 0xf8U) != 0x80U || code[i + 1] == 0x84U)
+        if ((code[i + 1] & 0xf8U) != 0x80U)
             continue;
-        flags |= code[i] == 0xc6U && read_u32_le(code + i + 2) == flag &&
-                 code[i + 6] == 1;
-        modes |= code[i] == 0xc7U && read_u32_le(code + i + 2) == mode &&
-                 read_u32_le(code + i + 6) == 2;
+        /* %r12 takes one byte more */
+        if (code[i + 1] == 0x84U && *operands++ != 0x24U)
+            continue;
+        flags |= code[i] == 0xc6U && read_u32_le(operands) == flag &&
+                 operands[4] == 1;
+        modes |= code[i] == 0xc7U && read_u32_le(operands) == mode &&
+                 read_u32_le(operands + 4) == 2;
     }
 #elif defined(__aarch64__)
     for (size_t i = 0; i + 4 <= length; i += 4) {

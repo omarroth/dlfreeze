@@ -415,6 +415,9 @@ EOF
         if grep -Eq \
                 'direct-load is unavailable for runtime .*creating an extraction-mode binary' \
                 "$probe_log"; then
+            # Say why, in case direct loading was expected here.
+            DLFREEZE_DEBUG=1 run_freeze ./build/dlfreeze -d -o "$probe_out" \
+                "$probe_bin" 2>&1 | tail -n 12 >&2 || true
             continue
         fi
 
