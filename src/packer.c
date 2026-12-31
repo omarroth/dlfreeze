@@ -16,6 +16,7 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <sched.h>
 
 #if defined(__aarch64__) && !defined(STO_AARCH64_VARIANT_PCS)
 #define STO_AARCH64_VARIANT_PCS 0x80
@@ -7057,6 +7058,8 @@ static struct dlfrz_observed_facts g_observed_facts;
 
 /* Where the artifact's string table holds its frozen command line. */
 static uint32_t g_invocation_offset;
+/* Where the output's loader descriptor is, once it has one. */
+static size_t g_loader_info_offset;
 static uint32_t g_invocation_count;
 
 /* Only writable file-backed LOAD bytes can host the live descriptor.
@@ -7335,6 +7338,7 @@ static int patch_elf_for_mapped_payload_inplace(
         .glibc_facts = g_observed_facts.glibc,
     };
     memcpy(info.magic, DLFRZ_LOADER_MAGIC, sizeof(info.magic));
+    g_loader_info_offset = loader_info_off;
     if (packer_stream_seek(f, 0) < 0 ||
         fwrite(&ehdr, 1, sizeof(ehdr), f) != sizeof(ehdr) ||
         packer_stream_seek(f, ehdr.e_phoff) < 0 ||
@@ -9129,6 +9133,300 @@ static int append_combined_symtab(const char *path,
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* Startup image                                                       */
+/* ------------------------------------------------------------------ */
+
+/* Run the artifact in capture mode with its output in a new unlinked file.
+ * The two runs differ in everything a process may see but the program should
+ * not depend on; the kernel randomizes the rest. */
+static pid_t start_image_capture(const char *path, int variant,
+                                 int processor, int *output)
+{
+    static char *const argv[2][4] = {
+        { (char *)"a", NULL },
+        { (char *)"dlfreeze-capture", (char *)"argument", (char *)"-x", NULL }
+    };
+    static char *const envp[2][4] = {
+        { NULL },
+        { (char *)"LANG=C", (char *)"HOME=/", (char *)"PATH=/usr/bin:/bin",
+          NULL }
+    };
+    char name[PATH_MAX];
+    pid_t child;
+    int fd;
+
+    *output = -1;
+    if (snprintf(name, sizeof(name), "%s.image.XXXXXX", path) >=
+        (int)sizeof(name)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    fd = mkstemp(name);
+    if (fd < 0)
+        return -1;
+    (void)unlink(name);
+    fflush(NULL);
+    child = fork();
+    if (child < 0) {
+        close(fd);
+        return -1;
+    }
+    if (child == 0) {
+        int null_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+
+        if (processor >= 0) {
+            enum { WORD_BITS = 8 * sizeof(unsigned long) };
+            unsigned long words[1024 / WORD_BITS] = {0};
+
+            if (processor < 1024) {
+                words[processor / WORD_BITS] = 1UL << (processor % WORD_BITS);
+                (void)syscall(SYS_sched_setaffinity, 0, sizeof(words), words);
+            }
+        }
+        alarm(300);
+        if (null_fd < 0 || dup2(null_fd, STDIN_FILENO) < 0 ||
+            (!getenv("DLFREEZE_DEBUG") &&
+             dup2(null_fd, STDERR_FILENO) < 0) ||
+            dup2(fd, STDOUT_FILENO) < 0)
+            _exit(127);
+        close(fd);
+        execve(path, argv[variant], envp[variant]);
+        _exit(127);
+    }
+    *output = fd;
+    return child;
+}
+
+/* Name the first few addresses whose contents differ between two runs. */
+static void report_image_difference(const uint8_t *first,
+                                    const uint8_t *second, size_t size)
+{
+    const struct dlfrz_image_header *header =
+        (const struct dlfrz_image_header *)(const void *)first;
+    const struct dlfrz_image_region *regions =
+        (const struct dlfrz_image_region *)(const void *)(
+            first + sizeof(*header));
+    const uint64_t count =
+        (uint64_t)header->region_count + header->state_count;
+
+    if (count > size / sizeof(*regions))
+        return;
+    for (size_t i = 0, shown = 0; i < size && shown < 16; i++) {
+        uint64_t address = 0;
+
+        if (first[i] == second[i])
+            continue;
+        for (uint64_t r = 0; r < count; r++)
+            if (header->file_offset + i >= regions[r].file_offset &&
+                header->file_offset + i - regions[r].file_offset <
+                    regions[r].size)
+                address = regions[r].start + header->file_offset + i -
+                          regions[r].file_offset;
+        fprintf(stderr, "  startup images differ at %#zx, address %#llx\n",
+                i, (unsigned long long)address);
+        i |= 7;
+        shown++;
+    }
+}
+
+/* Whether both runs wrote the same complete image for OFFSET. */
+static int image_captures_agree(const int outputs[2], uint64_t offset,
+                                const uint8_t seed[16], size_t *size_out)
+{
+    const struct dlfrz_image_header *header;
+    struct stat first;
+    struct stat second;
+    void *images[2];
+    size_t size;
+    int agree;
+
+    if (fstat(outputs[0], &first) < 0 || fstat(outputs[1], &second) < 0 ||
+        first.st_size != second.st_size ||
+        first.st_size < (off_t)sizeof(*header) ||
+        (uintmax_t)first.st_size > SIZE_MAX)
+        return 0;
+    size = (size_t)first.st_size;
+    images[0] = mmap(NULL, size, PROT_READ, MAP_PRIVATE, outputs[0], 0);
+    if (images[0] == MAP_FAILED)
+        return 0;
+    images[1] = mmap(NULL, size, PROT_READ, MAP_PRIVATE, outputs[1], 0);
+    if (images[1] == MAP_FAILED) {
+        munmap(images[0], size);
+        return 0;
+    }
+    header = images[0];
+    agree = memcmp(images[0], images[1], size) == 0 &&
+            memcmp(header->magic, DLFRZ_IMAGE_MAGIC,
+                   sizeof(header->magic)) == 0 &&
+            header->version == DLFRZ_IMAGE_VERSION &&
+            header->file_offset == offset && header->file_size == size &&
+            memcmp(header->seed, seed, sizeof(header->seed)) == 0;
+    if (getenv("DLFREEZE_DEBUG") && !agree)
+        report_image_difference(images[0], images[1], size);
+    munmap(images[0], size);
+    munmap(images[1], size);
+    *size_out = size;
+    return agree;
+}
+
+/* Store a completed image and move the footer behind it. */
+static int append_startup_image(int fd, int image, size_t image_size,
+                                size_t payload_off, size_t *total_size,
+                                struct dlfrz_loader_info *info)
+{
+    const size_t end = (size_t)info->image_offset + image_size;
+    struct dlfrz_footer footer;
+    ElfW(Ehdr) ehdr;
+    uint8_t *buffer;
+    int patched = 0;
+
+    if (packer_pread_exact(fd, &footer, sizeof(footer),
+                           *total_size - sizeof(footer)) < 0 ||
+        packer_pread_exact(fd, &ehdr, sizeof(ehdr), 0) < 0)
+        return -1;
+    buffer = malloc(1 << 20);
+    if (!buffer)
+        return -1;
+    for (size_t at = 0; at < image_size;) {
+        size_t size = image_size - at < 1 << 20 ? image_size - at : 1 << 20;
+
+        if (packer_pread_exact(image, buffer, size, at) < 0 ||
+            packer_pwrite_exact(fd, buffer, size,
+                                info->image_offset + at) < 0) {
+            free(buffer);
+            return -1;
+        }
+        at += size;
+    }
+    free(buffer);
+    if (packer_pwrite_exact(fd, &footer, sizeof(footer), end) < 0)
+        return -1;
+    info->payload_filesz = end + sizeof(footer) - payload_off;
+    info->image_capture = 0;
+    for (size_t i = 0; i < ehdr.e_phnum; i++) {
+        const uint64_t at = ehdr.e_phoff + i * sizeof(ElfW(Phdr));
+        ElfW(Phdr) phdr;
+
+        if (packer_pread_exact(fd, &phdr, sizeof(phdr), at) < 0)
+            return -1;
+        if (phdr.p_type != PT_LOAD || phdr.p_offset != payload_off)
+            continue;
+        phdr.p_filesz = info->payload_filesz;
+        phdr.p_memsz = info->payload_filesz;
+        if (packer_pwrite_exact(fd, &phdr, sizeof(phdr), at) < 0)
+            return -1;
+        patched++;
+    }
+    if (patched != 1) {
+        errno = EINVAL;
+        return -1;
+    }
+    *total_size = end + sizeof(footer);
+    return packer_pwrite_exact(fd, info, sizeof(*info),
+                               g_loader_info_offset);
+}
+
+/* Save the state which every run of the finished artifact would compute for
+ * itself.  It is only a shortcut: an artifact which cannot run here, or whose
+ * state depends on more than the program, goes without. */
+static int add_startup_image(const char *path, const struct stat *identity,
+                             size_t payload_off, size_t *total_size)
+{
+    const char *disabled = getenv("DLFREEZE_NO_STARTUP_IMAGE");
+    struct dlfrz_loader_info info;
+    int processor;
+    int outputs[2] = { -1, -1 };
+    pid_t children[2] = { -1, -1 };
+    size_t image_size = 0;
+    int captured = 1;
+    int result = -1;
+    int random_fd;
+    int fd;
+
+    if (disabled && disabled[0] && strcmp(disabled, "0") != 0)
+        return 0;
+    fd = open_owned_transaction(path, O_RDWR, identity, NULL);
+    if (fd < 0)
+        return -1;
+    random_fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (packer_pread_exact(fd, &info, sizeof(info), g_loader_info_offset) < 0)
+        goto out;
+    if (random_fd < 0 ||
+        read(random_fd, info.image_seed, sizeof(info.image_seed)) !=
+            (ssize_t)sizeof(info.image_seed)) {
+        result = 0;
+        goto out;
+    }
+    info.image_offset = ALIGN_UP(*total_size, PAYLOAD_ALIGN);
+    info.image_capture = 1;
+    if (packer_pwrite_exact(fd, &info, sizeof(info),
+                            g_loader_info_offset) < 0 ||
+        packer_fchmod_retry(fd, 0700) < 0)
+        goto out;
+    /* The kernel refuses to run a file which is open for writing. */
+    if (close(fd) < 0) {
+        fd = -1;
+        goto out;
+    }
+
+    /* Processors of one system can differ.  Describe the same one twice. */
+    processor = sched_getcpu();
+    for (int i = 0; i < 2; i++)
+        children[i] = start_image_capture(path, i, processor, &outputs[i]);
+    for (int i = 0; i < 2; i++) {
+        int status = 0;
+
+        if (children[i] < 0) {
+            captured = 0;
+            continue;
+        }
+        while (waitpid(children[i], &status, 0) < 0 && errno == EINTR) {}
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            captured = 0;
+    }
+    if (captured)
+        captured = image_captures_agree(outputs, info.image_offset,
+                                        info.image_seed, &image_size);
+
+    fd = open_owned_transaction(path, O_RDWR, identity, NULL);
+    if (fd < 0)
+        goto out;
+    if (captured) {
+        if (append_startup_image(fd, outputs[0], image_size, payload_off,
+                                 total_size, &info) < 0)
+            goto out;
+        printf("  fast start : yes (%zu bytes)\n", image_size);
+    } else {
+        info.image_offset = 0;
+        info.image_capture = 0;
+        memset(info.image_seed, 0, sizeof(info.image_seed));
+        if (packer_pwrite_exact(fd, &info, sizeof(info),
+                                g_loader_info_offset) < 0)
+            goto out;
+        printf("  fast start : no (the output could not be prepared on this "
+               "system)\n");
+    }
+    result = 0;
+
+out:
+    {
+        int saved_errno = errno;
+
+        for (int i = 0; i < 2; i++)
+            if (outputs[i] >= 0)
+                close(outputs[i]);
+        if (random_fd >= 0)
+            close(random_fd);
+        if (fd >= 0 && close(fd) < 0 && result == 0) {
+            result = -1;
+            saved_errno = errno;
+        }
+        errno = saved_errno;
+    }
+    return result;
+}
+
 static int file_soname_matches(const char *path, const char *expected)
 {
     struct elf_info info = {0};
@@ -10686,6 +10984,12 @@ int pack_frozen(const struct pack_options *opts)
         goto fail2;
     }
 #endif
+    if (metas && add_startup_image(transaction_path, &transaction_identity,
+                                   payload_off, &total_sz) < 0) {
+        fprintf(stderr, "dlfreeze: cannot store startup image: %s\n",
+                strerror(errno));
+        goto fail2;
+    }
     if (sync_output_transaction(transaction_path,
                                 &transaction_identity) < 0) {
         fprintf(stderr, "dlfreeze: cannot sync completed output %s: %s\n",

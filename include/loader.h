@@ -87,4 +87,20 @@ int loader_run(const uint8_t *mem, uint64_t mem_foff, int srcfd,
                int handoff_fd,
                int argc, char **argv, char **envp);
 
+struct dlfrz_image_header;
+
+/* Make the next loader_run() write a startup image to FD instead of starting
+ * the program.  The image will be stored at FILE_OFFSET of the artifact. */
+void loader_capture_image(int fd, uint64_t file_offset,
+                          const uint8_t seed[16], size_t strtab_size);
+
+/* Start the program from the image which the packer saved.  FD is the
+ * artifact, open for reading; it is closed on success.  AVAILABLE bounds the
+ * mapped bytes at HEADER.  Returns -1, having changed nothing, if this
+ * process needs loader_run(). */
+int loader_start_image(const struct dlfrz_image_header *header,
+                       uint64_t available, const uint8_t seed[16],
+                       const uint8_t *mem, uint64_t mem_foff, int fd,
+                       int argc, char **argv, char **envp);
+
 #endif /* DLFREEZE_LOADER_H */

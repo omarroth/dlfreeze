@@ -114,6 +114,28 @@ These checks cover what the loader relies on, not every change a future release
 could make, so test the frozen program when its libc is newer than the
 distributions listed below.
 
+### Fast start
+
+After writing a direct-mode artifact, the packer starts it twice, stops it
+before any of the program's own code runs, and saves the memory the loader
+prepared: mapped libraries, applied relocations and lookup tables. The pack log
+then says `fast start : yes`. The frozen program maps that memory instead of
+preparing it again, and does only what depends on the machine and the process,
+such as thread storage, stack protection, CPU-specific function choice and
+constructors.
+
+The two copies must be identical, so nothing which varies between processes can
+be saved. The program prepares itself in full, as before, when it was packed
+without the saved memory, when that memory is damaged or its page size differs,
+when `/proc` is missing, or when `DLFREEZE_DEBUG` is set.
+
+- The file grows by the pages which preparation changed: about 0.5 MiB for
+  `ls` and 17 MiB for `ffmpeg`.
+- The embedded libraries are checked when the memory is saved, not at every
+  start. The saved memory's own tables have a checksum, which finds accidents,
+  not tampering.
+- Set `DLFREEZE_NO_STARTUP_IMAGE=1` while packing to leave it out.
+
 The bootstrap and direct loader are copied into each frozen executable when it
 is packed. Rebuilding `dlfreeze` does not update existing artifacts; regenerate
 an artifact to pick up loader fixes and startup-performance improvements.

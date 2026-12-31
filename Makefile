@@ -41,7 +41,7 @@ BUILD_LIBC := $(shell LC_ALL=C ldd --version 2>&1 | head -n 1 || true)
 BUILD_CC_VERSION := $(shell LC_ALL=C $(CC) --version 2>/dev/null | head -n 1 || true)
 # A fingerprint describes bytes, not the invoking shell's collation policy.
 # Keep the ordering locale-independent and filenames intact through xargs.
-BUILD_SOURCE_HASH := $(shell LC_ALL=C; export LC_ALL; find src include -type f \( -name '*.c' -o -name '*.h' -o -name '*.S' \) -print0 2>/dev/null | sort -z | xargs -0 sha256sum 2>/dev/null | sha256sum 2>/dev/null | awk '{print $$1}')
+BUILD_SOURCE_HASH := $(shell LC_ALL=C; export LC_ALL; find src include -type f \( -name '*.c' -o -name '*.h' -o -name '*.S' -o -name '*.ld' \) -print0 2>/dev/null | sort -z | xargs -0 sha256sum 2>/dev/null | sha256sum 2>/dev/null | awk '{print $$1}')
 BUILD_RECIPE_HASH := $(shell sha256sum Makefile 2>/dev/null | awk '{print $$1}')
 MUSL_CC := $(shell command -v musl-gcc 2>/dev/null || true)
 MUSL_CC_TRIPLE := $(shell if [ -n '$(MUSL_CC)' ]; then LC_ALL=C '$(MUSL_CC)' -dumpmachine 2>/dev/null; fi)
@@ -165,15 +165,23 @@ $(BUILD)/runtime_probe.o: $(SRC)/runtime_probe.c $(BUILD_STAMP_FILE)
 $(BUILD)/lazy_trampoline.o: $(SRC)/lazy_trampoline.S $(BUILD_STAMP_FILE)
 	$(TOOL_CC) -c -o $@ $<
 
-$(BOOTSTRAP): $(SRC)/bootstrap.c $(LOADER_SRCS) $(INC)/common.h $(INC)/musl_facts.h $(INC)/glibc_facts.h $(INC)/dynamic_semantics.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/loader.h $(BUILD_STAMP_FILE)
+BOOTSTRAP_COMPILE = $(BOOTSTRAP_CC) -Wall -Wextra $(ERROR_CFLAGS) $(BOOTSTRAP_ARCH_CFLAGS) $(LARGEFILE_CPPFLAGS) $(BOOTSTRAP_CPPFLAGS) -O3 -D_GNU_SOURCE -Iinclude -fno-stack-protector -fasynchronous-unwind-tables \
+	    -ffunction-sections -fdata-sections
+# The linker script names the loader's variables by this object file's name.
+BOOTSTRAP_LOADER_OBJS := $(patsubst $(SRC)/%.c,$(BUILD)/bootstrap-%.o,$(filter %.c,$(LOADER_SRCS)))
+LOADER_STATE_LDFLAGS := $(if $(HAVE_LOADER),-Wl$(comma)-T$(comma)$(SRC)/loader_state.ld)
+
+$(BUILD)/bootstrap-%.o: $(SRC)/%.c $(INC)/common.h $(INC)/musl_facts.h $(INC)/glibc_facts.h $(INC)/dynamic_semantics.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/loader.h $(BUILD_STAMP_FILE)
+	$(BOOTSTRAP_COMPILE) -c -o $@ $<
+
+$(BOOTSTRAP): $(SRC)/bootstrap.c $(BOOTSTRAP_LOADER_OBJS) $(filter %.S,$(LOADER_SRCS)) $(if $(HAVE_LOADER),$(SRC)/loader_state.ld) $(INC)/common.h $(INC)/musl_facts.h $(INC)/glibc_facts.h $(INC)/dynamic_semantics.h $(INC)/elf_arch.h $(INC)/elf_class.h $(INC)/gnu_properties.h $(INC)/glibc_layout.h $(INC)/libc_semantics.h $(INC)/load_segments.h $(INC)/musl_layout.h $(INC)/loader.h $(BUILD_STAMP_FILE)
 	@if [ -z "$(STATIC_IMAGE_BASE_LDFLAG)" ]; then \
 		echo "dlfreeze-bootstrap: static linker cannot place the ET_EXEC image at 0x40000000" >&2; \
 		exit 1; \
 	fi
-	$(BOOTSTRAP_CC) -Wall -Wextra $(ERROR_CFLAGS) $(BOOTSTRAP_ARCH_CFLAGS) $(LARGEFILE_CPPFLAGS) $(BOOTSTRAP_CPPFLAGS) -O3 -D_GNU_SOURCE -Iinclude -fno-stack-protector -fasynchronous-unwind-tables \
-	    -ffunction-sections -fdata-sections \
-	    -static -Wl,--gc-sections $(STATIC_IMAGE_BASE_LDFLAG) \
-	    -o $@ $(SRC)/bootstrap.c $(LOADER_SRCS) $(LDFLAGS) -Wl,--eh-frame-hdr
+	$(BOOTSTRAP_COMPILE) \
+	    -static -Wl,--gc-sections $(STATIC_IMAGE_BASE_LDFLAG) $(LOADER_STATE_LDFLAGS) \
+	    -o $@ $(SRC)/bootstrap.c $(BOOTSTRAP_LOADER_OBJS) $(filter %.S,$(LOADER_SRCS)) $(LDFLAGS) -Wl,--eh-frame-hdr
 	@if [ "$(STATIC_CC_ARCH)" = x86_64 ] || \
 	   [ "$(STATIC_CC_ARCH)" = aarch64 ]; then \
 		if [ -z "$(READELF)" ]; then \

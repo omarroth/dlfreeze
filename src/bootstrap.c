@@ -5494,6 +5494,63 @@ static char **invocation_block_fill(void *block, const char *strings,
 }
 
 /* ---- main -------------------------------------------------------- */
+/* Start from the packer's startup image.  Returns if there is none or this
+ * process does not fit it; nothing has changed then. */
+static __attribute__((noinline)) void bs_start_image(
+    const struct dlfrz_footer *ft, const uint8_t *mem, uint64_t mem_foff,
+    uint64_t mem_size, int argc, char **argv)
+{
+    const uint64_t offset = g_loader_info.image_offset;
+    const struct dlfrz_image_header *header;
+    struct dlfrz_image_header stored;
+    uint8_t seed[sizeof(g_loader_info.image_seed)];
+    char **envp = environ;
+    uint64_t meta_offset;
+    int fd;
+
+    memcpy(&meta_offset, ft->pad, sizeof(meta_offset));
+    if (meta_offset == 0 ||
+        offset < mem_foff || offset - mem_foff > mem_size ||
+        mem_size - (offset - mem_foff) < sizeof(*header) ||
+        (offset & 7) != 0 || ft->version != DLFRZ_VERSION ||
+        bs_env_enabled("DLFREEZE_SUPERVISED_FALLBACK"))
+        return;
+    header = (const struct dlfrz_image_header *)(const void *)(
+        mem + (offset - mem_foff));
+    memcpy(seed, (const void *)g_loader_info.image_seed, sizeof(seed));
+
+    if (g_loader_info.invocation_count != 0 &&
+        !bs_env_enabled("DLFREEZE_NO_INVOCATION")) {
+        const uint32_t first = g_loader_info.invocation_offset;
+        const uint32_t count = g_loader_info.invocation_count;
+        const char *strtab;
+        size_t size;
+
+        if (ft->strtab_offset < mem_foff ||
+            ft->strtab_offset - mem_foff > mem_size ||
+            ft->strtab_size > mem_size - (ft->strtab_offset - mem_foff))
+            return;
+        strtab = (const char *)mem + (ft->strtab_offset - mem_foff);
+        size = invocation_block_size(strtab, (size_t)ft->strtab_size, first,
+                                     count, argc, envp);
+        if (size == 0)
+            return;
+        argv = invocation_block_fill(alloca(size), strtab, first, count,
+                                     &argc, argv, &envp);
+    }
+
+    /* The random seed in the header shows that this is the running artifact
+     * and not, say, a compressor's packed form of it. */
+    fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    if (full_pread(fd, &stored, sizeof(stored), offset) == 0 &&
+        memcmp(&stored, header, sizeof(stored)) == 0)
+        (void)loader_start_image(header, mem_size - (offset - mem_foff),
+                                 seed, mem, mem_foff, fd, argc, argv, envp);
+    close(fd);
+}
+
 int main(int argc, char **argv)
 {
     g_bootstrap_secure_mode = bs_detect_secure_mode(environ);
@@ -5547,6 +5604,10 @@ int main(int argc, char **argv)
                 bs_mapped_payload_file_translation(
                     &live_phdrs, loader_payload_vaddr,
                     loader_payload_filesz, loader_payload_foff);
+            if (g_loader_info.image_offset != 0 &&
+                g_loader_info.image_capture == 0)
+                bs_start_image(&ft, mem_base, loader_payload_foff,
+                               loader_payload_filesz, argc, argv);
         }
     }
     if (!from_memory) {
@@ -5655,6 +5716,7 @@ int main(int argc, char **argv)
     }
 
     if (g_loader_info.invocation_count != 0 &&
+        g_loader_info.image_capture == 0 &&
         !bs_env_enabled("DLFREEZE_NO_INVOCATION")) {
         const uint32_t offset = g_loader_info.invocation_offset;
         const uint32_t count = g_loader_info.invocation_count;
@@ -5816,7 +5878,8 @@ int main(int argc, char **argv)
          * mmap path instead. */
         volatile uint32_t *runtime_fork_cookie = NULL;
         int transfer_ready = 0;
-        if (from_memory && mapped_payload_file_backed &&
+        const int capture = g_loader_info.image_capture != 0;
+        if (from_memory && mapped_payload_file_backed && !capture &&
             bs_startup_mremap_source_ready(
                 ldr_mem, ldr_mem_foff, metas, ent, ft.num_entries,
                 -1, 0, loader_payload_vaddr, loader_payload_filesz,
@@ -5853,9 +5916,17 @@ int main(int argc, char **argv)
          * DLFREEZE_NO_FORK remains a backwards-compatible override when
          * both controls are present. */
         const int supervised_fallback =
-            !direct_only_payload &&
+            !direct_only_payload && !capture &&
             bs_env_enabled("DLFREEZE_SUPERVISED_FALLBACK") &&
             !bs_env_enabled("DLFREEZE_NO_FORK");
+        if (capture) {
+            uint8_t seed[sizeof(g_loader_info.image_seed)];
+
+            memcpy(seed, (const void *)g_loader_info.image_seed,
+                   sizeof(seed));
+            loader_capture_image(STDOUT_FILENO, g_loader_info.image_offset,
+                                 seed, (size_t)ft.strtab_size);
+        }
         if (!supervised_fallback) {
             int loader_srcfd = ldr_srcfd;
 

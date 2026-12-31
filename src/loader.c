@@ -15,6 +15,8 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -672,6 +674,107 @@ static int glibc_private_register_pair_path(
   #error "Unsupported architecture"
 #endif
 
+/* ---- startup image: allocation --------------------------------------- */
+
+static void set_loader_errno(int err);
+
+/* While capturing, allocations which the saved state may point to come from
+ * the image's own address range.  The program then runs with those addresses
+ * mapped from the artifact, so the allocator must never see them again. */
+struct startup_capture {
+    int active;
+    int failed;
+    int recording;                   /* note resolver calls, do not make them */
+    int fd;
+    uint64_t file_offset;
+    uint8_t seed[16];
+    size_t strtab_size;
+    uintptr_t arena_next;
+    uintptr_t pending_resolver;
+    struct dlfrz_image_resolver *resolvers;
+    size_t resolver_count;
+    size_t resolver_capacity;
+};
+static struct startup_capture g_capture;
+
+static int startup_arena_contains(const void *pointer)
+{
+    uint64_t address = (uint64_t)(uintptr_t)pointer;
+
+    return address >= DLFRZ_IMAGE_ARENA_START &&
+           address < DLFRZ_IMAGE_ARENA_END;
+}
+
+static void *startup_arena_map(size_t length, int protection)
+{
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    size_t size;
+    void *mapping;
+
+    if (length == 0 || length > DLFRZ_IMAGE_ARENA_END - g_capture.arena_next)
+        goto fail;
+    size = (length + page - 1) & ~(page - 1);
+    if (size > DLFRZ_IMAGE_ARENA_END - g_capture.arena_next)
+        goto fail;
+    mapping = mmap((void *)g_capture.arena_next, size, protection,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (mapping != (void *)g_capture.arena_next)
+        goto fail;
+    g_capture.arena_next += size;
+    return mapping;
+
+fail:
+    g_capture.failed = 1;
+    set_loader_errno(ENOMEM);
+    return MAP_FAILED;
+}
+
+/* A heap block in the arena starts with its size. */
+#define STARTUP_HEAP_HEADER 16U
+
+static void *startup_calloc(size_t count, size_t size)
+{
+    uint8_t *block;
+
+    if (!g_capture.active)
+        return calloc(count, size);
+    if (size != 0 && count > (SIZE_MAX - STARTUP_HEAP_HEADER) / size)
+        return NULL;
+    size *= count;
+    block = startup_arena_map(size + STARTUP_HEAP_HEADER,
+                              PROT_READ | PROT_WRITE);
+    if (block == MAP_FAILED)
+        return NULL;
+    memcpy(block, &size, sizeof(size));
+    return block + STARTUP_HEAP_HEADER;
+}
+
+static void startup_free(void *pointer)
+{
+    if (!startup_arena_contains(pointer))
+        free(pointer);
+}
+
+static void *startup_realloc(void *pointer, size_t size)
+{
+    size_t old_size;
+    void *replacement;
+
+    if (!g_capture.active && !startup_arena_contains(pointer))
+        return realloc(pointer, size);
+    replacement = startup_calloc(1, size);
+    if (!replacement || !pointer)
+        return replacement;
+    memcpy(&old_size, (uint8_t *)pointer - STARTUP_HEAP_HEADER,
+           sizeof(old_size));
+    memcpy(replacement, pointer, old_size < size ? old_size : size);
+    return replacement;
+}
+
+#define calloc  startup_calloc
+#define free    startup_free
+#define realloc startup_realloc
+
 typedef int *(*errno_location_fn)(void);
 static errno_location_fn g_real_errno_location;
 static int g_target_tls_active;
@@ -720,6 +823,8 @@ static inline long loader_syscall_result(long result)
 static void *loader_mmap(void *address, size_t length, int prot, int flags,
                          int fd, off_t offset)
 {
+    if (g_capture.active && !address && (flags & MAP_ANONYMOUS) != 0)
+        return startup_arena_map(length, prot);
     long result = arch_raw_syscall6(SYS_mmap, (long)address, (long)length,
                                     prot, flags, fd, (long)offset);
 
@@ -1444,8 +1549,18 @@ static uint64_t relocation_load_word(const void *address)
     return *(const volatile relocation_unaligned_word *)address;
 }
 
+/* Stands for a resolver's result while capturing.  No valid address is this
+ * high on an architecture with 48-bit user addresses. */
+#define STARTUP_RESOLVER_RESULT (UINT64_C(1) << 62)
+
+static void startup_record_resolver(void *address, uint64_t value);
+
 static void relocation_store_word(void *address, uint64_t value)
 {
+    if (__builtin_expect(g_capture.recording, 0)) {
+        startup_record_resolver(address, value);
+        return;
+    }
     *(volatile relocation_unaligned_word *)address = value;
 }
 
@@ -3157,6 +3272,7 @@ static void *g_glibc_vdso_clock;
  * A null entry is one which the target does not read. */
 #define GLIBC_VDSO_MORE 3
 static void *g_glibc_vdso_more[GLIBC_VDSO_MORE];
+static uint8_t g_glibc_vdso_more_wanted[GLIBC_VDSO_MORE];
 /* Set when 2.34 and later look time and gettimeofday up by name instead. */
 static int g_glibc_vdso_by_name;
 static size_t g_glibc_pthread_size;
@@ -3215,6 +3331,8 @@ static size_t g_glibc_rtld_global_size;
 static uintptr_t g_glibc_rtld_active_sentinel;
 static size_t g_tls_static_size;
 static size_t g_tls_static_align;
+/* Largest PT_TLS alignment, before the thread descriptor raises it. */
+static size_t g_tls_object_align = 1;
 /* Bytes from TP through the last startup-assigned static TLS byte.  NPTL's
  * published size has different descriptor-inclusive semantics on Variant II,
  * so it must not be reused as an address bound. */
@@ -5345,13 +5463,8 @@ static void publish_glibc_stack_fields(const struct glibc_ver_offsets *o)
         init_empty_list(g_fake_rtld_global, o->gl_stack_cache);
 }
 
-/*
- * Set version-dependent fields in fake _rtld_global / _rtld_global_ro.
- * Called only after mapped target libc has proved every private consumer.
- * setup_tls() is the sole writer of the target's actual TLS geometry and
- * completes it before __libc_early_init reads either word.
- */
-static void fixup_rtld_for_glibc(const struct glibc_ver_offsets *o)
+/* The fields which describe the kernel and processor of this process. */
+static void publish_rtld_kernel_parameters(const struct glibc_ver_offsets *o)
 {
     *(size_t *)(g_fake_rtld_global_ro + GLRO_DL_PAGESIZE_OFF) = g_page_size;
     if (!g_glibc_split_pthread)
@@ -5391,24 +5504,39 @@ static void fixup_rtld_for_glibc(const struct glibc_ver_offsets *o)
                    (size_t)g_glibc_getauxval_contract.hwcap2_offset,
                &g_kernel_hwcap2, sizeof(g_kernel_hwcap2));
 #endif
-    /* Target __libc_start_main proves that namespace zero's head is read.
-     * Constructors remain loader-owned, so its map is intentionally empty. */
-    *(uintptr_t *)(g_fake_rtld_global + 0) =
-        (uintptr_t)g_fake_link_map;
-
-#if defined(__x86_64__)
-    init_x86_loader_isa();
-#endif
-    if (g_glibc_vdso_clock_offset >= 0 && g_glibc_vdso_clock)
+    if (g_glibc_vdso_clock_offset >= 0)
         *(void **)(g_fake_rtld_global_ro +
                    (size_t)g_glibc_vdso_clock_offset) =
             g_glibc_vdso_clock;
     for (int i = 0; i < GLIBC_VDSO_MORE; i++)
-        if (g_glibc_vdso_more[i])
+        if (g_glibc_vdso_more_wanted[i])
             *(void **)(g_fake_rtld_global_ro +
                        (size_t)g_glibc_vdso_clock_offset +
                        (size_t)(i + 1) * sizeof(void *)) =
                 g_glibc_vdso_more[i];
+    /* Any map but the vDSO's reaches the callback as a dlopen handle, so the
+     * empty namespace head can stand for the vDSO. */
+    if (g_glibc_split_pthread)
+        *(void **)(g_fake_rtld_global_ro + o->glro_sysinfo_map) =
+            g_kernel_sysinfo_ehdr ? g_fake_link_map : NULL;
+}
+
+/*
+ * Set version-dependent fields in fake _rtld_global / _rtld_global_ro.
+ * Called only after mapped target libc has proved every private consumer.
+ * assign_static_tls() is the sole writer of the target's actual TLS geometry
+ * and completes it before __libc_early_init reads either word.
+ */
+static void fixup_rtld_for_glibc(const struct glibc_ver_offsets *o)
+{
+    publish_rtld_kernel_parameters(o);
+#if defined(__x86_64__)
+    init_x86_loader_isa();
+#endif
+    /* Target __libc_start_main proves that namespace zero's head is read.
+     * Constructors remain loader-owned, so its map is intentionally empty. */
+    *(uintptr_t *)(g_fake_rtld_global + 0) =
+        (uintptr_t)g_fake_link_map;
     if (g_glibc_vdso_by_name) {
         *(void **)(g_fake_rtld_global_ro +
                    (size_t)g_glibc_vdso_clock_offset - sizeof(void *)) =
@@ -5459,11 +5587,6 @@ static void fixup_rtld_for_glibc(const struct glibc_ver_offsets *o)
                 (void *)glibc_split_catch_error;
         *(void **)(g_fake_rtld_global_ro + o->glro_lookup_symbol) =
             (void *)glibc_split_lookup_symbol;
-        /* Any map but the vDSO's reaches the callback as a dlopen handle,
-         * so the empty namespace head can stand for the vDSO. */
-        if (g_kernel_sysinfo_ehdr)
-            *(void **)(g_fake_rtld_global_ro + o->glro_sysinfo_map) =
-                g_fake_link_map;
         g_fake_dl_starting_up = 1;
     }
     if (g_glibc_find_object_offset >= 0)
@@ -6405,9 +6528,29 @@ static void target_tunable_callback_abort(union target_tunable_value *value)
     _exit(127);
 }
 
+/* Compiled defaults which a startup image carries, so that its process need
+ * not map a second interpreter to ask for them. */
+struct saved_tunable {
+    uint8_t width;             /* zero if there is no such tunable */
+    uint8_t value[16];         /* a string is a pointer and a length */
+};
+enum { SAVED_TUNABLE_MAX = 128 };
+static struct saved_tunable g_saved_tunables[SAVED_TUNABLE_MAX];
+static int g_saved_tunables_ready;
+
 static void stub_tunable_get_val(enum target_tunable_id id, void *valp,
                                  target_tunable_callback_fn callback)
 {
+    if (g_saved_tunables_ready) {
+        const unsigned int index = (unsigned int)id;
+
+        if (!valp || index >= SAVED_TUNABLE_MAX ||
+            g_saved_tunables[index].width == 0)
+            _exit(127);
+        ldr_memcpy(valp, g_saved_tunables[index].value,
+                   g_saved_tunables[index].width);
+        return;
+    }
     if (!g_target_tunable_get_val || !valp)
         _exit(127);
     /* Direct mode rejects every nonempty GLIBC_TUNABLES value.  The isolated
@@ -6428,6 +6571,8 @@ static bool stub_tunable_is_initialized(enum target_tunable_id id)
 {
     if (!g_target_tunable_is_initialized)
         _exit(127);
+    if (g_saved_tunables_ready)
+        return false;
     return g_target_tunable_is_initialized(id);
 }
 
@@ -14537,6 +14682,8 @@ static int initialize_musl_target_contract(struct loaded_obj *objs,
 
 /* Set while loader_run() owns the only thread and no target code has run. */
 static int g_symbol_name_demand_fill;
+/* Set once startup no longer fills keys on demand. */
+static int g_symbol_names_sealed;
 
 /* Global object table — populated by loader_run, extended by my_dlopen. */
 static struct loaded_obj g_all_objs[MAX_TOTAL_OBJS];
@@ -16481,6 +16628,8 @@ static uint64_t g_frozen_mem_foff;
 static int g_frozen_srcfd;
 static uint32_t g_frozen_source_flags;
 static int g_frozen_phdr_source_admitted;
+/* The image this process started from, in the mapped payload. */
+static const struct dlfrz_image_header *g_startup_image;
 static const struct dlfrz_lib_meta *g_frozen_metas;
 static const struct dlfrz_entry *g_frozen_entries;
 static const char *g_frozen_strtab;
@@ -16562,13 +16711,13 @@ static enum runtime_loader_phase runtime_loader_phase(void)
 }
 
 static struct loaded_obj g_target_tunable_service;
+static struct dlfrz_lib_meta g_target_tunable_service_meta;
 static int loaded_symbol_names_seal(struct loaded_obj *objs, int nobj);
 
 /* All startup graph fields consumed by dlfcn are complete before this call.
  * The release store is the sole publication point visible to resolver-time
  * callbacks (including callbacks reached on another thread). */
-static void runtime_loader_publish_startup_graph(
-    int nobj, int argc, char **argv, char **envp)
+static void runtime_loader_publish_startup_graph(int nobj)
 {
     int boundary = 0;
 
@@ -16584,16 +16733,21 @@ static void runtime_loader_publish_startup_graph(
 
     g_bootstrap_publication_boundary = boundary;
     g_nobj = nobj;
-    g_argc = argc;
-    g_argv = argv;
-    g_envp = envp;
-    runtime_loader_lock_initialize();
-    dl_refresh_public_link_maps();
     if (loaded_symbol_names_seal(g_all_objs, nobj) < 0 ||
         loaded_symbol_names_seal(&g_target_tunable_service, 1) < 0)
         loader_exit(127);
     runtime_atomic_store32(&g_runtime_loader_phase,
                            RUNTIME_LOADER_PHASE_STARTUP_READONLY);
+}
+
+/* Bind the published graph to the running process. */
+static void runtime_loader_enter_process(int argc, char **argv, char **envp)
+{
+    g_argc = argc;
+    g_argv = argv;
+    g_envp = envp;
+    runtime_loader_lock_initialize();
+    dl_refresh_public_link_maps();
 }
 
 static void runtime_loader_enable_mutation(void)
@@ -17228,6 +17382,20 @@ static uint64_t vfs_hash_n(const char *bytes, size_t length)
     vfs_hash_init(&state);
     vfs_hash_update(&state, bytes, length);
     return vfs_hash_final(&state);
+}
+
+/* Temporary names must differ between processes which share a hash key. */
+static void vfs_seed_temp_nonce(const void *kernel_random)
+{
+    static const char domain[] = "temporary names";
+    uint64_t shared[2];
+    uint64_t nonce;
+
+    memcpy(shared, g_vfs_hash_key, sizeof(shared));
+    memcpy(g_vfs_hash_key, kernel_random, sizeof(g_vfs_hash_key));
+    nonce = vfs_hash_n(domain, sizeof(domain));
+    memcpy(g_vfs_hash_key, shared, sizeof(g_vfs_hash_key));
+    runtime_atomic_store64(&g_vfs_temp_nonce, nonce);
 }
 
 static int vfs_seed_hash_key(const void *kernel_random)
@@ -24211,7 +24379,7 @@ static int admit_loaded_symbol_names(struct loaded_obj *obj)
     void *sparse;
     uint32_t previous_version = UINT32_MAX;
 
-    if (!g_symbol_name_demand_fill ||
+    if ((!g_symbol_name_demand_fill && !g_symbol_names_sealed) ||
         obj->dynsym_count < LOADED_SYMBOL_NAMES_DEFER_MIN ||
         !obj->dynstr || obj->dynstr_size == 0 ||
         obj->dynstr[obj->dynstr_size - 1U] != '\0' ||
@@ -24266,8 +24434,11 @@ static int admit_loaded_symbol_names(struct loaded_obj *obj)
             versions.runtime_symbol_name_mapping_size;
     }
     /* Untouched pages stay unallocated.  Without the table every key is
-     * computed at each use until the work limit selects the index. */
-    sparse = mmap(NULL, sparse_size, PROT_READ | PROT_WRITE,
+     * computed at each use until the work limit selects the index.  That is
+     * how an object opened after startup, when other threads may look
+     * symbols up, does without hashing all its names. */
+    sparse = !g_symbol_name_demand_fill ? MAP_FAILED :
+             mmap(NULL, sparse_size, PROT_READ | PROT_WRITE,
                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (sparse != MAP_FAILED) {
         obj->runtime_sparse_name_mapping = sparse;
@@ -24319,6 +24490,7 @@ static void loaded_symbol_names_index(const struct loaded_obj *const_obj)
 static int loaded_symbol_names_seal(struct loaded_obj *objs, int nobj)
 {
     g_symbol_name_demand_fill = 0;
+    g_symbol_names_sealed = 1;
     for (int i = 0; i < nobj; i++)
         if (objs[i].runtime_sparse_name_mapping &&
             mprotect(objs[i].runtime_sparse_name_mapping,
@@ -26522,6 +26694,12 @@ static int initialize_target_libc_helpers(struct loaded_obj *objs, int nobj)
  * ordinary no-argument resolver convention. */
 static uint64_t arch_invoke_ifunc(uintptr_t resolver)
 {
+    if (g_capture.active) {
+        if (!g_capture.recording || g_capture.pending_resolver)
+            g_capture.failed = 1;
+        g_capture.pending_resolver = resolver;
+        return STARTUP_RESOLVER_RESULT;
+    }
 #if defined(__aarch64__)
     if (!g_is_musl_runtime) {
         struct aarch64_ifunc_args {
@@ -31988,6 +32166,22 @@ static int glibc_vdso_word_is_read(
 #endif
 }
 
+static const struct {
+    const char *function;
+    const char *kernel_name;
+    unsigned int type;
+} glibc_vdso_more[GLIBC_VDSO_MORE] = {
+#if defined(__x86_64__)
+    { "gettimeofday", "__vdso_gettimeofday", STT_GNU_IFUNC },
+    { "time", "__vdso_time", STT_GNU_IFUNC },
+    { "sched_getcpu", "__vdso_getcpu", STT_FUNC },
+#elif defined(__aarch64__)
+    { "gettimeofday", "__kernel_gettimeofday", STT_GNU_IFUNC },
+#else
+    { NULL, NULL, 0 },
+#endif
+};
+
 /* The other vDSO words follow the clock's in struct rtld_global_ro.  Publish
  * each one only when the function it serves is seen to read it.  Before 2.43
  * the time and gettimeofday resolvers instead pass _dl_sysinfo_map, the word
@@ -31995,29 +32189,12 @@ static int glibc_vdso_word_is_read(
 static void glibc_vdso_more_contract(const struct loaded_obj *libc_obj,
                                      size_t clock_offset)
 {
-    static const struct {
-        const char *function;
-        const char *kernel_name;
-        unsigned int type;
-    } more[GLIBC_VDSO_MORE] = {
-#if defined(__x86_64__)
-        { "gettimeofday", "__vdso_gettimeofday", STT_GNU_IFUNC },
-        { "time", "__vdso_time", STT_GNU_IFUNC },
-        { "sched_getcpu", "__vdso_getcpu", STT_FUNC },
-#elif defined(__aarch64__)
-        { "gettimeofday", "__kernel_gettimeofday", STT_GNU_IFUNC },
-#else
-        { NULL, NULL, 0 },
-#endif
-    };
     int mcount = g_glibc_off ? g_glibc_off->glro_mcount : -1;
 
-    for (int i = 0; i < GLIBC_VDSO_MORE && more[i].function; i++)
-        if (glibc_vdso_word_is_read(
-                libc_obj, more[i].function, more[i].type,
-                clock_offset + (size_t)(i + 1) * sizeof(void *)))
-            g_glibc_vdso_more[i] =
-                kernel_vdso_function(more[i].kernel_name);
+    for (int i = 0; i < GLIBC_VDSO_MORE && glibc_vdso_more[i].function; i++)
+        g_glibc_vdso_more_wanted[i] = (uint8_t)glibc_vdso_word_is_read(
+            libc_obj, glibc_vdso_more[i].function, glibc_vdso_more[i].type,
+            clock_offset + (size_t)(i + 1) * sizeof(void *));
     g_glibc_vdso_by_name =
         !g_glibc_split_pthread && mcount >= 0 &&
         clock_offset >= sizeof(void *) &&
@@ -32029,34 +32206,46 @@ static void glibc_vdso_more_contract(const struct loaded_obj *libc_obj,
             (size_t)mcount + sizeof(void *));
 }
 
+#if defined(__x86_64__)
+#define GLIBC_VDSO_CLOCK_NAME "__vdso_clock_gettime"
+#elif defined(__aarch64__)
+#define GLIBC_VDSO_CLOCK_NAME "__kernel_clock_gettime"
+#else
+#define GLIBC_VDSO_CLOCK_NAME ""
+#endif
+
+/* Look up this kernel's version of every function which libc wants. */
+static void glibc_vdso_refresh(void)
+{
+    if (g_glibc_vdso_clock_offset < 0)
+        return;
+    g_glibc_vdso_clock = kernel_vdso_function(GLIBC_VDSO_CLOCK_NAME);
+    for (int i = 0; i < GLIBC_VDSO_MORE; i++)
+        g_glibc_vdso_more[i] = g_glibc_vdso_more_wanted[i]
+            ? kernel_vdso_function(glibc_vdso_more[i].kernel_name) : NULL;
+}
+
 /* The vDSO is an optional kernel accelerator rather than correctness
  * state.  Publish it only when both sides of the private ABI are exact:
  * libc uniquely identifies its GLRO slot and the kernel image uniquely
  * exports the architecture's executable clock entry point. */
 static void glibc_vdso_clock_contract(const struct loaded_obj *libc_obj)
 {
-    size_t vdso_clock_offset;
+    size_t vdso_clock_offset = 0;
 
     g_glibc_vdso_clock_offset = -1;
     g_glibc_vdso_clock = NULL;
     memset(g_glibc_vdso_more, 0, sizeof(g_glibc_vdso_more));
+    memset(g_glibc_vdso_more_wanted, 0, sizeof(g_glibc_vdso_more_wanted));
     g_glibc_vdso_by_name = 0;
     if (glibc_vdso_clock_field_offset(
             libc_obj, g_glibc_rtld_global_ro_size,
             &vdso_clock_offset)) {
-        void *vdso_clock = kernel_vdso_function(
-#if defined(__x86_64__)
-            "__vdso_clock_gettime");
-#elif defined(__aarch64__)
-            "__kernel_clock_gettime");
-#else
-            "");
-#endif
-
-        if (vdso_clock && vdso_clock_offset <= INT_MAX) {
+        if (vdso_clock_offset <= INT_MAX &&
+            kernel_vdso_function(GLIBC_VDSO_CLOCK_NAME)) {
             g_glibc_vdso_clock_offset = (int)vdso_clock_offset;
-            g_glibc_vdso_clock = vdso_clock;
             glibc_vdso_more_contract(libc_obj, vdso_clock_offset);
+            glibc_vdso_refresh();
         }
     }
 }
@@ -36390,6 +36579,8 @@ static int apply_copy_relocation(struct loaded_obj *obj,
                 ? destination_size : source_size;
             if (copy_size != 0)
                 memcpy(destination, fake_source, copy_size);
+            /* The value belongs to this process, not to the image. */
+            g_capture.failed = 1;
             return 0;
         }
         if (ELFW(ST_BIND)(reference->st_info) != STB_WEAK) {
@@ -41660,6 +41851,62 @@ static void init_musl_process_state(struct loaded_obj *objs, int nobj,
     g_target_musl_init_libc_done = 1;
 }
 
+/* The target variables which startup initializes for libc. */
+enum process_object {
+    PROCESS_OBJECT_LIBC_ENVIRON,
+    PROCESS_OBJECT_ENVIRON,
+    PROCESS_OBJECT_INVOCATION_NAME,
+    PROCESS_OBJECT_SHORT_NAME,
+    PROCESS_OBJECT_BREAK,
+    PROCESS_OBJECT_COUNT
+};
+static void *g_process_objects[PROCESS_OBJECT_COUNT];
+
+static int locate_process_objects(struct loaded_obj *objs, int nobj)
+{
+    /* Public aliases normally share storage.  If ELF interposition gives an
+     * alias distinct storage, initialize only that scope-selected object;
+     * never write every same-named DSO definition. */
+    static const struct {
+        const char *name;
+        size_t size;
+        int required;
+    } wanted[] = {
+        [PROCESS_OBJECT_LIBC_ENVIRON] = { "__environ", sizeof(char **), 1 },
+        [PROCESS_OBJECT_ENVIRON] = { "environ", sizeof(char **), 0 },
+        [PROCESS_OBJECT_INVOCATION_NAME] = {
+            "program_invocation_name", sizeof(char *), 0 },
+        [PROCESS_OBJECT_SHORT_NAME] = {
+            "program_invocation_short_name", sizeof(char *), 0 },
+    };
+    int status;
+
+    for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+        status = resolve_global_writable_object(
+            objs, nobj, wanted[i].name, wanted[i].size,
+            &g_process_objects[i]);
+        if (status < 0 || (status != 1 && wanted[i].required)) {
+            ldr_err(status < 0 ? "invalid target libc object"
+                               : "target libc does not provide",
+                    wanted[i].name);
+            return -1;
+        }
+    }
+    if (g_is_musl_runtime)
+        return 0;
+    status = resolve_requester_writable_object(
+        (struct loaded_obj *)(uintptr_t)vfs_target_libc(objs, nobj),
+        objs, nobj, "__curbrk", sizeof(void *),
+        &g_process_objects[PROCESS_OBJECT_BREAK]);
+    if (status != 1) {
+        ldr_err(status < 0 ? "invalid effective __curbrk object"
+                           : "target libc does not provide __curbrk",
+                NULL);
+        return -1;
+    }
+    return 0;
+}
+
 static int init_libc_process_state(struct loaded_obj *objs, int nobj,
                                    int argc, char **argv, char **envp,
                                    char **auxv_envp)
@@ -41667,10 +41914,6 @@ static int init_libc_process_state(struct loaded_obj *objs, int nobj,
     const char *invocation_name =
         argc > 0 && argv && argv[0] ? argv[0] : "";
     const char *short_name = invocation_name;
-    struct loaded_obj *libc_obj;
-    void *address;
-    int status;
-
     while (*short_name) {
         if (*short_name == '/')
             invocation_name = short_name + 1;
@@ -41678,46 +41921,15 @@ static int init_libc_process_state(struct loaded_obj *objs, int nobj,
     }
     short_name = invocation_name;
 
-    status = resolve_global_writable_object(
-        objs, nobj, "__environ", sizeof(char **), &address);
-    if (status != 1) {
-        ldr_err(status < 0 ? "invalid __environ object"
-                           : "target libc does not provide __environ",
-                NULL);
-        return -1;
-    }
-    *(char ***)address = envp;
-
-    /* Public aliases normally share storage.  If ELF interposition gives an
-     * alias distinct storage, initialize only that scope-selected object;
-     * never write every same-named DSO definition. */
-    status = resolve_global_writable_object(
-        objs, nobj, "environ", sizeof(char **), &address);
-    if (status < 0) {
-        ldr_err("invalid environ object", NULL);
-        return -1;
-    }
-    if (status == 1)
-        *(char ***)address = envp;
-
-    status = resolve_global_writable_object(
-        objs, nobj, "program_invocation_name", sizeof(char *), &address);
-    if (status < 0) {
-        ldr_err("invalid program_invocation_name object", NULL);
-        return -1;
-    }
-    if (status == 1)
-        *(const char **)address = argc > 0 && argv && argv[0] ? argv[0] : "";
-
-    status = resolve_global_writable_object(
-        objs, nobj, "program_invocation_short_name", sizeof(char *),
-        &address);
-    if (status < 0) {
-        ldr_err("invalid program_invocation_short_name object", NULL);
-        return -1;
-    }
-    if (status == 1)
-        *(const char **)address = short_name;
+    *(char ***)g_process_objects[PROCESS_OBJECT_LIBC_ENVIRON] = envp;
+    if (g_process_objects[PROCESS_OBJECT_ENVIRON])
+        *(char ***)g_process_objects[PROCESS_OBJECT_ENVIRON] = envp;
+    if (g_process_objects[PROCESS_OBJECT_INVOCATION_NAME])
+        *(const char **)g_process_objects[PROCESS_OBJECT_INVOCATION_NAME] =
+            argc > 0 && argv && argv[0] ? argv[0] : "";
+    if (g_process_objects[PROCESS_OBJECT_SHORT_NAME])
+        *(const char **)g_process_objects[PROCESS_OBJECT_SHORT_NAME] =
+            short_name;
 
     if (g_is_musl_runtime) {
         if (!g_target_musl_init_libc_done) {
@@ -41775,18 +41987,10 @@ static int init_libc_process_state(struct loaded_obj *objs, int nobj,
     /* Pre-initialize __curbrk in the mapped libc so that sbrk() has
      * the correct kernel brk value from the start.  Must be done
      * BEFORE __libc_early_init in case any init code uses malloc. */
-    libc_obj = (struct loaded_obj *)(uintptr_t)vfs_target_libc(objs, nobj);
-    status = resolve_requester_writable_object(
-        libc_obj, objs, nobj, "__curbrk", sizeof(void *), &address);
-    if (status != 1) {
-        ldr_err(status < 0 ? "invalid effective __curbrk object"
-                           : "target libc does not provide __curbrk",
-                NULL);
-        return -1;
-    }
-    *(void **)address = (void *)(uintptr_t)arch_raw_syscall1(SYS_brk, 0);
+    *(void **)g_process_objects[PROCESS_OBJECT_BREAK] =
+        (void *)(uintptr_t)arch_raw_syscall1(SYS_brk, 0);
 
-    if (resolve_target_allocator(libc_obj) < 0) {
+    if (resolve_target_allocator(vfs_target_libc(objs, nobj)) < 0) {
         ldr_err("target allocator could not be selected", NULL);
         return -1;
     }
@@ -42974,6 +43178,7 @@ static int initialize_target_tunable_service(
     if (!g_target_tunable_get_val ||
         protect_object(obj, &service_meta) < 0)
         goto fail;
+    g_target_tunable_service_meta = service_meta;
     return 0;
 
 fail:
@@ -43202,36 +43407,18 @@ static int target_x86_cpu_probe_reap(long child, int terminate,
     return 0;
 }
 
-static void target_x86_cpu_probe_child(int result_fd, int result_read_fd,
-                                       int handoff_fd)
-    __attribute__((noreturn));
-static void target_x86_cpu_probe_child(int result_fd, int result_read_fd,
-                                       int handoff_fd)
+/* Run the target interpreter's own CPU initializer on its writable data.
+ * Returns zero, or a TARGET_X86_CPU_PROBE_CHILD_* status. */
+static int target_x86_cpu_run_initializer(
+    struct target_x86_cpu_probe_result *result_out)
 {
     struct target_x86_cpu_probe_result result;
     uint8_t *cpu;
-    uint64_t all_signals = UINT64_MAX;
     uint32_t kind;
-    long written;
 
-    /* The clone is an internal COW probe, not another bootstrap worker.  It
-     * must not keep either the parent's result reader or the supervisor's
-     * handoff writer alive if target initialization stalls or is killed. */
-    if (result_read_fd >= 0)
-        (void)arch_raw_close(result_read_fd);
-    if (handoff_fd >= 0)
-        (void)arch_raw_close(handoff_fd);
-    if (g_frozen_srcfd >= 0)
-        (void)arch_raw_close(g_frozen_srcfd);
-
-    if (arch_raw_syscall4(
-            SYS_rt_sigprocmask, SIG_SETMASK, (long)&all_signals, 0,
-            sizeof(all_signals)) < 0)
-        target_x86_cpu_probe_child_exit(
-            TARGET_X86_CPU_PROBE_CHILD_PREP);
     /* protect_object sealed the interpreter's RELRO.  Restore write access
-     * to each data PT_LOAD only in this COW child: CPU initialization also
-     * updates target-owned numeric state adjacent to _rtld_global_ro. */
+     * to each data PT_LOAD: CPU initialization also updates target-owned
+     * numeric state adjacent to _rtld_global_ro. */
     for (uint16_t i = 0; i < g_target_tunable_service.phdr_num; i++) {
         const ElfW(Phdr) *phdr = &g_target_tunable_service.phdr[i];
         uint64_t raw_start;
@@ -43247,8 +43434,7 @@ static void target_x86_cpu_probe_child(int result_fd, int result_read_fd,
                 &raw_start) ||
             !u64_add_checked(raw_start, phdr->p_memsz, &raw_end) ||
             !u64_align_up_checked(raw_end, g_page_size, &writable_end))
-            target_x86_cpu_probe_child_exit(
-                TARGET_X86_CPU_PROBE_CHILD_PREP);
+            return TARGET_X86_CPU_PROBE_CHILD_PREP;
         writable_start = (uintptr_t)page_floor(raw_start);
         if (writable_end <= writable_start ||
             writable_end - writable_start > SIZE_MAX ||
@@ -43256,8 +43442,7 @@ static void target_x86_cpu_probe_child(int result_fd, int result_read_fd,
                 SYS_mprotect, (long)writable_start,
                 (long)(size_t)(writable_end - writable_start),
                 PROT_READ | PROT_WRITE) < 0)
-            target_x86_cpu_probe_child_exit(
-                TARGET_X86_CPU_PROBE_CHILD_PREP);
+            return TARGET_X86_CPU_PROBE_CHILD_PREP;
     }
 
     cpu = g_target_x86_service_glro +
@@ -43273,15 +43458,14 @@ static void target_x86_cpu_probe_child(int result_fd, int result_read_fd,
 
     /* The accessor-adjacent no-argument wrapper is the exact path native
      * DL_PLATFORM_INIT uses.  It sees kind zero and tail-jumps to the target
-     * interpreter's own initializer; every side effect remains COW-private
-     * to this clone child. */
+     * interpreter's own initializer; every side effect stays within that
+     * interpreter's private data. */
     g_target_x86_cpu_wrapper();
 
     ldr_memset(&result, 0, sizeof(result));
     ldr_memcpy(&kind, cpu + X86_CPUF_BASIC_KIND, sizeof(kind));
     if (kind == 0 || kind > g_glibc_x86_cpu_contract.generic_kind)
-        target_x86_cpu_probe_child_exit(
-            TARGET_X86_CPU_PROBE_CHILD_TARGET);
+        return TARGET_X86_CPU_PROBE_CHILD_TARGET;
     result.magic = TARGET_X86_CPU_PROBE_MAGIC;
     result.version = TARGET_X86_CPU_PROBE_VERSION;
     result.object_size =
@@ -43304,6 +43488,41 @@ static void target_x86_cpu_probe_child(int result_fd, int result_read_fd,
         ldr_memcpy(&result.memset_threshold, g_target_x86_memset_threshold,
                    sizeof(result.memset_threshold));
     ldr_memcpy(result.cpu, cpu, result.object_size);
+    ldr_memcpy(result_out, &result, sizeof(result));
+    return 0;
+}
+
+static void target_x86_cpu_probe_child(int result_fd, int result_read_fd,
+                                       int handoff_fd)
+    __attribute__((noreturn));
+static void target_x86_cpu_probe_child(int result_fd, int result_read_fd,
+                                       int handoff_fd)
+{
+    struct target_x86_cpu_probe_result result;
+    uint64_t all_signals = UINT64_MAX;
+    long written;
+
+    /* The clone is an internal COW probe, not another bootstrap worker.  It
+     * must not keep either the parent's result reader or the supervisor's
+     * handoff writer alive if target initialization stalls or is killed. */
+    if (result_read_fd >= 0)
+        (void)arch_raw_close(result_read_fd);
+    if (handoff_fd >= 0)
+        (void)arch_raw_close(handoff_fd);
+    if (g_frozen_srcfd >= 0)
+        (void)arch_raw_close(g_frozen_srcfd);
+
+    if (arch_raw_syscall4(
+            SYS_rt_sigprocmask, SIG_SETMASK, (long)&all_signals, 0,
+            sizeof(all_signals)) < 0)
+        target_x86_cpu_probe_child_exit(
+            TARGET_X86_CPU_PROBE_CHILD_PREP);
+    {
+        int failure = target_x86_cpu_run_initializer(&result);
+
+        if (failure != 0)
+            target_x86_cpu_probe_child_exit(failure);
+    }
     do {
         written = arch_raw_syscall3(
             SYS_write, result_fd, (long)&result, sizeof(result));
@@ -43611,6 +43830,138 @@ static int initialize_2_31_x86_cpu_features(void)
     return 0;
 }
 
+/* Validate an initializer's result and read the ISA level it reports. */
+static int target_x86_cpu_result_isa(
+    const struct target_x86_cpu_probe_result *result, uint32_t *isa_out)
+{
+    uint32_t isa;
+
+    if (result->magic != TARGET_X86_CPU_PROBE_MAGIC ||
+        result->version != TARGET_X86_CPU_PROBE_VERSION ||
+        result->object_size !=
+            g_glibc_x86_cpu_contract.layout.object_size ||
+        result->object_size > sizeof(result->cpu) ||
+        result->kind == 0 ||
+        result->kind > g_glibc_x86_cpu_contract.generic_kind ||
+        result->reserved != 0)
+        return 0;
+    /* Before 2.33 glibc knows no ISA level and never consults it. */
+    if (g_glibc_x86_cpu_contract.layout.isa_1 < 0)
+        isa = x86_host_isa_1();
+    else
+        ldr_memcpy(&isa,
+                   result->cpu +
+                       (size_t)g_glibc_x86_cpu_contract.layout.isa_1,
+                   sizeof(isa));
+    /* GNU x86 ISA levels are cumulative BASELINE,V2,V3,V4 bits. */
+    if (isa == 0 || isa > UINT32_C(0x0f) ||
+        (isa & (isa + UINT32_C(1))) != 0)
+        return 0;
+    *isa_out = isa;
+    return 1;
+}
+
+static void target_x86_cpu_publish(
+    const struct target_x86_cpu_probe_result *result, uint32_t target_isa_1)
+{
+    uint8_t *fake_cpu = g_fake_rtld_global_ro +
+        (size_t)g_glibc_x86_cpu_contract.cpu_features_offset;
+
+    /* The exact release profile and initializer end witness establish
+     * this complete object as pointer-free scalar/uint arrays.  Copy the
+     * target-computed extent verbatim; the child started it from zero,
+     * so admitted alignment holes are deterministic as at native
+     * startup. */
+    ldr_memcpy(fake_cpu, result->cpu, result->object_size);
+    g_x86_isa_1 = target_isa_1;
+    g_fake_memset_non_temporal_threshold = result->memset_threshold;
+    ldr_memcpy(g_fake_rtld_global_ro +
+                   (size_t)g_glibc_getauxval_contract.hwcap_offset,
+               &result->hwcap, sizeof(result->hwcap));
+    ldr_memcpy(g_fake_rtld_global_ro +
+                   (size_t)g_glibc_getauxval_contract.hwcap2_offset,
+               &result->hwcap2, sizeof(result->hwcap2));
+}
+
+/* Everything which a CPU initializer may read about the processor. */
+struct x86_processor_identity {
+    uint32_t leaves[32][4];
+    uint64_t xcr0;
+    uint64_t hwcap;
+    uint64_t hwcap2;
+};
+static struct x86_processor_identity g_saved_processor;
+
+static void x86_identify_processor(struct x86_processor_identity *identity)
+{
+    /* { leaf, subleaves } */
+    static const struct {
+        uint32_t leaf;
+        uint8_t subleaves;
+    } wanted[] = {
+        { 0x1, 1 }, { 0x2, 1 }, { 0x4, 5 }, { 0x7, 2 }, { 0xb, 2 },
+        { 0xd, 2 }, { 0x14, 1 }, { 0x19, 1 }, { 0x1a, 1 },
+        { 0x80000001, 1 }, { 0x80000005, 1 }, { 0x80000006, 1 },
+        { 0x80000007, 1 }, { 0x80000008, 1 }, { 0x8000001d, 5 }
+    };
+    uint32_t maximum[4];
+    uint32_t extended[4];
+    size_t next = 2;
+
+    ldr_memset(identity, 0, sizeof(*identity));
+    x86_2_31_leaf(maximum, 0, 0);
+    x86_2_31_leaf(extended, UINT32_C(0x80000000), 0);
+    ldr_memcpy(identity->leaves[0], maximum, sizeof(maximum));
+    ldr_memcpy(identity->leaves[1], extended, sizeof(extended));
+    for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+        uint32_t leaf = wanted[i].leaf;
+        uint32_t limit = leaf >> 31 ? extended[0] : maximum[0];
+
+        for (uint32_t sub = 0; sub < wanted[i].subleaves; sub++, next++) {
+            uint32_t *words = identity->leaves[next];
+
+            if (leaf > limit || (extended[0] >> 31) != 1)
+                continue;
+            x86_2_31_leaf(words, leaf, sub);
+            /* Which of the processors this is does not matter. */
+            if (leaf == 0x1)
+                words[1] &= UINT32_C(0x00ffffff);
+            if (leaf == 0xb)
+                words[3] = 0;
+        }
+    }
+    if (identity->leaves[2][2] & (1U << 27))
+        identity->xcr0 = x86_xgetbv0();
+    identity->hwcap = g_kernel_hwcap;
+    identity->hwcap2 = g_kernel_hwcap2;
+}
+
+static int x86_processor_is_saved(void)
+{
+    struct x86_processor_identity current;
+
+    x86_identify_processor(&current);
+    return ldr_memcmp(&current, &g_saved_processor, sizeof(current)) == 0;
+}
+
+/* A startup image exists only if the initializer already ran in a contained
+ * child of the packer, so call it here directly, as native startup does. */
+static int run_target_x86_cpu_features(void)
+{
+    struct target_x86_cpu_probe_result result;
+    uint32_t isa;
+
+    if (g_glibc_2_31)
+        return initialize_2_31_x86_cpu_features();
+    if (target_x86_cpu_run_initializer(&result) != 0 ||
+        !target_x86_cpu_result_isa(&result, &isa) ||
+        protect_object(&g_target_tunable_service,
+                       &g_target_tunable_service_meta) < 0)
+        return -1;
+    target_x86_cpu_publish(&result, isa);
+    return 0;
+}
+
 static int initialize_target_x86_cpu_features(int handoff_fd)
 {
     struct target_x86_cpu_probe_result result;
@@ -43745,26 +44096,7 @@ static int initialize_target_x86_cpu_features(int handoff_fd)
         (child_status & 0x7f) != 0 ||
         ((child_status >> 8) & 0xff) != 0)
         goto validate_parent;
-    if (result.magic != TARGET_X86_CPU_PROBE_MAGIC ||
-        result.version != TARGET_X86_CPU_PROBE_VERSION ||
-        result.object_size !=
-            g_glibc_x86_cpu_contract.layout.object_size ||
-        result.object_size > sizeof(result.cpu) ||
-        result.kind == 0 ||
-        result.kind > g_glibc_x86_cpu_contract.generic_kind ||
-        result.reserved != 0)
-        goto validate_parent;
-    /* Before 2.33 glibc knows no ISA level and never consults it. */
-    if (g_glibc_x86_cpu_contract.layout.isa_1 < 0)
-        target_isa_1 = x86_host_isa_1();
-    else
-        ldr_memcpy(&target_isa_1,
-                   result.cpu +
-                       (size_t)g_glibc_x86_cpu_contract.layout.isa_1,
-                   sizeof(target_isa_1));
-    /* GNU x86 ISA levels are cumulative BASELINE,V2,V3,V4 bits. */
-    if (target_isa_1 == 0 || target_isa_1 > UINT32_C(0x0f) ||
-        (target_isa_1 & (target_isa_1 + UINT32_C(1))) != 0)
+    if (!target_x86_cpu_result_isa(&result, &target_isa_1))
         goto validate_parent;
     failure = 0;
     goto validate_parent;
@@ -43789,23 +44121,7 @@ validate_parent:
                    sizeof(original_hwcap2)) != 0)
         failure = TARGET_X86_CPU_PROBE_FAILED;
     if (failure == 0) {
-        uint8_t *fake_cpu = g_fake_rtld_global_ro +
-            (size_t)g_glibc_x86_cpu_contract.cpu_features_offset;
-
-        /* The exact release profile and initializer end witness establish
-         * this complete object as pointer-free scalar/uint arrays.  Copy the
-         * target-computed extent verbatim; the child started it from zero,
-         * so admitted alignment holes are deterministic as at native
-         * startup. */
-        ldr_memcpy(fake_cpu, result.cpu, result.object_size);
-        g_x86_isa_1 = target_isa_1;
-        g_fake_memset_non_temporal_threshold = result.memset_threshold;
-        ldr_memcpy(g_fake_rtld_global_ro +
-                       (size_t)g_glibc_getauxval_contract.hwcap_offset,
-                   &result.hwcap, sizeof(result.hwcap));
-        ldr_memcpy(g_fake_rtld_global_ro +
-                       (size_t)g_glibc_getauxval_contract.hwcap2_offset,
-                   &result.hwcap2, sizeof(result.hwcap2));
+        target_x86_cpu_publish(&result, target_isa_1);
     } else if (reaped && !have_result &&
                (child_status & 0x7f) == 0 &&
                ((child_status >> 8) & 0xff) ==
@@ -44171,6 +44487,29 @@ static struct loaded_obj *load_elf_from_file_fd(
     const struct dl_rpath_scope *inherited_rpath);
 static struct loaded_obj *load_embedded_object(
     uint32_t mi, const struct dl_rpath_scope *inherited_rpath);
+
+/* Open this process's own file, proving by the random seed in its image that
+ * it is the one which started.  Return -1 if that is impossible. */
+static int reopen_startup_image(void)
+{
+    struct dlfrz_image_header stored;
+    int saved_errno = loader_errno_value();
+    int fd;
+
+    if (!g_startup_image)
+        return -1;
+    fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0 &&
+        (pread(fd, &stored, sizeof(stored),
+               (off_t)g_startup_image->file_offset) !=
+             (ssize_t)sizeof(stored) ||
+         memcmp(&stored, g_startup_image, sizeof(stored)) != 0)) {
+        (void)close(fd);
+        fd = -1;
+    }
+    set_loader_errno(saved_errno);
+    return fd;
+}
 
 static int runtime_pread_exact(int fd, void *buffer, size_t size,
                                uint64_t offset)
@@ -46906,7 +47245,7 @@ static int dl_gnu_cache_tunables_probe_fd(int fd, size_t file_size)
  * that snapshot.  ENOENT/ENOTDIR positively prove that this startup has no
  * cache-supplied overrides, while all other access ambiguity fails closed.
  * Return 1 for tag 2, 0 for its proven absence, and -1 otherwise. */
-static int dl_gnu_cache_target_tunables_state(const char *cache_path)
+static int dl_gnu_cache_tunables_state(const char *cache_path, int recheck)
 {
     struct stat before;
     struct stat after;
@@ -46935,6 +47274,10 @@ static int dl_gnu_cache_target_tunables_state(const char *cache_path)
         result = first;
         goto out;
     }
+    if (!recheck) {
+        result = 0;
+        goto out;
+    }
     /* Re-read every byte which established absence.  Together with stable
      * inode metadata this catches ordinary in-place mutation without keeping
      * an application-visible cache descriptor open across handoff. */
@@ -46959,6 +47302,11 @@ out:
     if (close(fd) < 0 && result == 0)
         result = -1;
     return result;
+}
+
+static int dl_gnu_cache_target_tunables_state(const char *cache_path)
+{
+    return dl_gnu_cache_tunables_state(cache_path, 1);
 }
 
 /* Look up a bare name using the target GNU runtime's on-disk cache.  The
@@ -50355,9 +50703,17 @@ static struct loaded_obj *load_embedded_object(
     memset(obj, 0, sizeof(*obj));
     obj->frozen_manifest_index_plus_one = mi + 1;
 
-    if (map_object(g_frozen_mem, g_frozen_mem_foff, g_frozen_srcfd,
-                   g_frozen_source_flags,
-                   emeta, eent, obj, 0) < 0) {
+    /* Map the object's pages from the file, as a native dlopen does.  Without
+     * the file, copy them from the payload. */
+    int srcfd = g_frozen_srcfd < 0 ? reopen_startup_image() : -1;
+    int map_result = map_object(
+        g_frozen_mem, g_frozen_mem_foff, srcfd >= 0 ? srcfd : g_frozen_srcfd,
+        srcfd >= 0 ? DLFRZ_SOURCE_EXACT_CLEAN_FILE : g_frozen_source_flags,
+        emeta, eent, obj, 0);
+
+    if (srcfd >= 0)
+        (void)close(srcfd);
+    if (map_result < 0) {
         dl_set_error(ename, ": mmap failed");
         if (obj->runtime_reservation && obj->runtime_reservation_size)
             munmap(obj->runtime_reservation,
@@ -53017,23 +53373,13 @@ static size_t glibc_legacy_minsigstksz(void)
 #endif
 }
 
-/*
- * Set up static TLS for all loaded objects.
- * Returns the thread pointer (TP) on success, 0 on failure.
- */
-static uintptr_t setup_tls(struct loaded_obj *objs, int nobj,
-                            const uint8_t *mem, uint64_t mem_foff,
-                            const struct dlfrz_lib_meta *metas,
-                            const struct dlfrz_entry *entries,
-                            int *idx_map, int num_entries __attribute__((unused)),
-                            uintptr_t at_random)
+/* Assign every startup object's static TLS offset and publish the geometry
+ * derived from it.  Nothing here depends on the running process. */
+static int assign_static_tls(struct loaded_obj *objs, int nobj)
 {
-    (void)mem;
-    (void)mem_foff;
-    (void)entries;
     if (!g_is_musl_runtime && !g_glibc_thread_contract_valid) {
         ldr_err("missing target glibc thread-layout contract", NULL);
-        return 0;
+        return -1;
     }
     uint64_t max_tls_align = 1;
     /* Discover PT_TLS for each object and compute total static TLS size.
@@ -53044,15 +53390,13 @@ static uintptr_t setup_tls(struct loaded_obj *objs, int nobj,
     int tls_above_tp = static_tls_above_tp();
     uint64_t total_tls = tls_above_tp ? static_tls_first_tpoff() : 0;
     for (int oi = 0; oi < nobj; oi++) {
-        /* Find the matching manifest index */
-        int mi = idx_map[oi];
         const ElfW(Phdr) *phdrs = objs[oi].phdr;
 
-        if (!phdrs || objs[oi].phdr_num != metas[mi].phdr_num ||
+        if (!phdrs || objs[oi].phdr_num != g_dl_metas[oi].phdr_num ||
             !address_has_alignment((uintptr_t)phdrs,
                                    _Alignof(ElfW(Phdr)))) {
             ldr_err("invalid retained program headers in", objs[oi].name);
-            return 0;
+            return -1;
         }
 
         for (int j = 0; j < objs[oi].phdr_num; j++) {
@@ -53072,7 +53416,7 @@ static uintptr_t setup_tls(struct loaded_obj *objs, int nobj,
                                                 (size_t)phdrs[j].p_filesz,
                                                 NULL))) {
                 ldr_err("invalid PT_TLS program header in", objs[oi].name);
-                return 0;
+                return -1;
             }
             if (align > max_tls_align)
                 max_tls_align = align;
@@ -53083,14 +53427,14 @@ static uintptr_t setup_tls(struct loaded_obj *objs, int nobj,
                         total_tls, align, phdrs[j].p_vaddr, &block_start) ||
                     block_start > INT64_MAX) {
                     ldr_err("static TLS layout overflows for", objs[oi].name);
-                    return 0;
+                    return -1;
                 }
                 objs[oi].tls.tpoff = (int64_t)block_start;
                 if (!u64_add_checked(block_start, phdrs[j].p_memsz,
                                      &next_tls) ||
                     next_tls > INT64_MAX) {
                     ldr_err("static TLS layout overflows for", objs[oi].name);
-                    return 0;
+                    return -1;
                 }
                 total_tls = next_tls;
             } else {
@@ -53103,11 +53447,11 @@ static uintptr_t setup_tls(struct loaded_obj *objs, int nobj,
                     !u64_align_residue_up_checked(
                         required_end, align, first_byte, &next_tls)) {
                     ldr_err("static TLS layout overflows for", objs[oi].name);
-                    return 0;
+                    return -1;
                 }
                 if (next_tls > INT64_MAX) {
                     ldr_err("static TLS layout overflows for", objs[oi].name);
-                    return 0;
+                    return -1;
                 }
                 total_tls = next_tls;
                 objs[oi].tls.tpoff  = -(int64_t)total_tls;
@@ -53145,7 +53489,7 @@ static uintptr_t setup_tls(struct loaded_obj *objs, int nobj,
             !u64_add_checked(rseq_start, 32, &total_tls) ||
             rseq_start > INT64_MAX || total_tls > INT64_MAX) {
             ldr_err("static rseq reservation overflows", NULL);
-            return 0;
+            return -1;
         }
         g_rseq_offset = (int64_t)rseq_start;
         g_rseq_size = 0;
@@ -53170,7 +53514,7 @@ static uintptr_t setup_tls(struct loaded_obj *objs, int nobj,
             !u64_align_up_checked(rseq_end, 32, &rseq_end) ||
             rseq_end > INT64_MAX) {
             ldr_err("static rseq reservation overflows", NULL);
-            return 0;
+            return -1;
         }
         total_tls = rseq_end;
         g_rseq_offset = -(int64_t)rseq_end;
@@ -53196,7 +53540,7 @@ static uintptr_t setup_tls(struct loaded_obj *objs, int nobj,
                        GLIBC_TLS_TCB_AT_TP, &tls_static_u64,
                        &tls_align_u64)) {
             ldr_err("static TLS allocation size overflows", NULL);
-            return 0;
+            return -1;
         }
         /* A musl process with no PT_TLS modules legitimately has a zero-byte
          * static TLS image; the separately allocated thread descriptor is
@@ -53205,7 +53549,7 @@ static uintptr_t setup_tls(struct loaded_obj *objs, int nobj,
         if (total_tls > SIZE_MAX || tls_static_u64 > SIZE_MAX ||
             tls_align_u64 == 0 || tls_align_u64 > SIZE_MAX) {
             ldr_err("static TLS allocation size overflows", NULL);
-            return 0;
+            return -1;
         }
         size_t tls_static = (size_t)tls_static_u64;
         size_t tls_align = (size_t)tls_align_u64;
@@ -53213,6 +53557,7 @@ static uintptr_t setup_tls(struct loaded_obj *objs, int nobj,
         g_tls_static_extent = (size_t)total_tls;
         g_tls_static_size = tls_static;
         g_tls_static_align = tls_align;
+        g_tls_object_align = (size_t)max_tls_align;
 
         if (!g_is_musl_runtime) {
             /* In glibc ≥ 2.34, the TLS static size field is in
@@ -53252,6 +53597,19 @@ static uintptr_t setup_tls(struct loaded_obj *objs, int nobj,
         }
     }
 #endif
+
+    return 0;
+}
+
+/*
+ * Allocate the main thread's static TLS and make it current.
+ * Returns the thread pointer (TP) on success, 0 on failure.
+ */
+static uintptr_t setup_tls(struct loaded_obj *objs, int nobj,
+                           uintptr_t at_random)
+{
+    uint64_t total_tls = g_tls_static_extent;
+    uint64_t max_tls_align = g_tls_object_align;
 
     /* Allocate TLS block + TCB */
     size_t alloc;
@@ -53871,732 +54229,153 @@ static int loader_source_contract_is_valid(int srcfd, uint32_t source_flags)
     return 1;
 }
 
-static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
-                           uint32_t source_flags,
-                           volatile uint32_t *runtime_fork_cookie,
-                           const struct dlfrz_lib_meta *metas,
-                           const struct dlfrz_entry *entries,
-                           const char *strtab,
-                           uint32_t num_entries,
-                           const uint32_t *runtime_fixups,
-                           uint32_t runtime_fixup_count,
-                           int handoff_fd,
-                           int argc, char **argv, char **envp)
-{
-    struct loader_readonly_snapshot runtime_fixup_snapshot = {0};
-    struct prelinked_relocation_phase_plan runtime_phase_plan = {0};
-    const uint32_t *admitted_runtime_fixups = NULL;
+/* Everything which the final, process-specific part of startup needs from
+ * the part before it. */
+struct startup_plan {
+    int nobj;
+    int prelinked;
+    int restored;              /* the state came from a startup image */
+    const uint32_t *fixups;
+    uint32_t fixup_count;
+    const struct prelinked_relocation_phase_plan *phases;
+    struct loader_readonly_snapshot *fixup_snapshot;
+    const struct dlfrz_image_resolver *resolvers;
+    size_t resolver_count;
+    int handoff_fd;
     uintptr_t *initial_sp;
+    int argc;
+    char **argv;
+    char **envp;
+};
 
-    /* A supervised failure before handoff is an internal choice to retry the
-     * exact embedded ELF files through their native loader.  Keep that
-     * speculative attempt silent unless the caller explicitly enables debug;
-     * strict/in-process runs have no handoff fd, and terminal or application
-     * handoff explicitly re-enables diagnostics before anything externally
-     * visible can fail. */
-    g_loader_diagnostics_suppressed = handoff_fd >= 0;
+/* Apply one phase of the packer's runtime fixups to an object. */
+static void startup_apply_fixups(const struct startup_plan *plan, int index,
+                                 enum relocation_pass pass)
+{
+    const struct dlfrz_lib_meta *meta = &g_dl_metas[index];
+    struct loaded_obj *obj = &g_all_objs[index];
 
-    /* A direct attempt starts with no target-visible namespace.  The graph
-     * is published exactly once below, after ordinary/COPY relocation and
-     * before the first target resolver can enter a dlfcn shim. */
-    runtime_atomic_store32(&g_runtime_loader_phase,
-                           RUNTIME_LOADER_PHASE_RESET);
-    runtime_atomic_store32(&g_startup_lazy_plt_dispatch_count, 0);
-    runtime_atomic_store_pointer(&g_runtime_loader_lock.owner, 0);
-    runtime_atomic_store32(&g_runtime_loader_lock.nested, 0);
-    runtime_atomic_store32(&g_runtime_loader_lock.wake_sequence, 0);
-    runtime_atomic_store32(&g_runtime_loader_lock.waiters, 0);
-    runtime_atomic_store32(&g_runtime_loader_lock.fork_generation, 0);
-    runtime_atomic_store32(&g_runtime_loader_lock.identity_mode,
-                           RUNTIME_LOCK_IDENTITY_TID);
-    runtime_atomic_store32(&g_runtime_loader_lock.process_id, 0);
-    g_runtime_loader_fork_cookie = runtime_fork_cookie;
-    g_nobj = 0;
-    g_is_musl_runtime = 0;
-    g_frozen_phdr_source_admitted = 0;
-    g_bootstrap_publication_boundary = 0;
-    memset(&g_bootstrap_introspection_obj, 0,
-           sizeof(g_bootstrap_introspection_obj));
-    dl_manifest_identity_index_release(
-        &g_dl_manifest_identity_index);
-
-    if (!loader_source_contract_is_valid(srcfd, source_flags))
-        return -1;
-    g_startup_mremap_disabled =
-        (source_flags & DLFRZ_SOURCE_MREMAP_DONTUNMAP) == 0;
-
-    g_target_tls_active = 0;
-    g_target_errno_ready = 0;
-    g_real_errno_location = NULL;
-    g_target_tunable_get_val = NULL;
-    g_target_tunable_is_initialized = NULL;
-    g_target_libc_early_init = NULL;
-    g_target_cxa_atexit = NULL;
-    g_target_glibc_start_main = NULL;
-    g_startup_main_obj = NULL;
-    g_glibc_start_main_interposed = 0;
-    g_target_malloc = NULL;
-    g_target_free = NULL;
-    g_target_malloc_unresolved = 0;
-    g_target_free_unresolved = 0;
-    g_target_pthread_key_create = NULL;
-    g_target_strerror = NULL;
-    g_target_dcgettext = NULL;
-    g_target_pthread_getspecific = NULL;
-    g_target_pthread_setspecific = NULL;
-    g_target_pthread_atfork = NULL;
-    g_target_register_atfork = NULL;
-    g_target_musl_init_libc = NULL;
-    g_target_musl_init_libc_done = 0;
-    g_target_musl_pthread_getattr_default_np = NULL;
-    g_target_musl_pthread_attr_getstacksize = NULL;
-    g_target_musl_pthread_attr_setstacksize = NULL;
-    g_target_musl_pthread_setattr_default_np = NULL;
-    g_target_musl_pthread_attr_destroy = NULL;
-    g_target_musl_startup_stack_size = 0;
-    g_target_musl_libc_obj = NULL;
-    g_target_glibc_libc_obj = NULL;
-    g_real_faccessat = NULL;
-    memset(&g_musl_contract, 0, sizeof(g_musl_contract));
-    dl_gnu_cache_snapshot_reset();
-    g_glibc_cache_path[0] = '\0';
-    g_glibc_preload_path[0] = '\0';
-    g_loader_errno = 0;
-    g_fake_libc_stack_end = NULL;
-    g_special_tab_ready = 0;
-    g_dladdr_virtual_symbol_count = 0;
-    memset(g_dladdr_virtual_symbols, 0,
-           sizeof(g_dladdr_virtual_symbols));
-#if defined(__x86_64__)
-    if (!initialize_x86_tlsdesc_xstate()) {
-        ldr_msg("dlfreeze: refusing direct load: kernel XSAVE state cannot "
-                "be represented safely\n");
-        return -1;
+    if (!plan->fixups || meta->runtime_fixup_count == 0 ||
+        meta->runtime_fixup_off > plan->fixup_count ||
+        meta->runtime_fixup_count >
+            plan->fixup_count - meta->runtime_fixup_off)
+        return;
+    if (pass == RELOC_PASS_ORDINARY && g_debug) {
+        ldr_msg("[loader] runtime fixups: ");
+        ldr_msg(obj->name);
+        ldr_dbg_hex(" count=0x", meta->runtime_fixup_count);
     }
-#endif
+    if (apply_prelinked_runtime_fixups_for_phase(
+            obj, g_all_objs, plan->nobj,
+            plan->fixups + meta->runtime_fixup_off,
+            meta->runtime_fixup_count, meta->runtime_fixup_off,
+            plan->phases, pass) < 0)
+        _exit(127);
+}
 
-    initial_sp = validated_initial_stack(argc, argv, envp);
-    if (!initial_sp) {
-        ldr_msg("dlfreeze: refusing direct load: invalid kernel initial "
-                "stack layout\n");
-        return -1;
-    }
-    /* Publish the kernel-owned main-stack boundary before any target
-     * relocation, resolver, or libc initializer can inspect it. */
-    g_fake_libc_stack_end = initial_sp;
+static void startup_apply_all_relocs(const struct startup_plan *plan,
+                                     int index, enum relocation_pass pass)
+{
+    if (apply_all_relocs(&g_all_objs[index], g_all_objs, plan->nobj,
+                         pass) == 0)
+        return;
+    ldr_err("relocation failed for", g_all_objs[index].name);
+    _exit(127);
+}
 
-    g_fake_libc_enable_secure = get_auxval(envp, AT_SECURE) != 0;
-    if (g_fake_libc_enable_secure) {
-        /* Secure execution requires the native loader's complete environment
-         * scrubbing and policy.  Refuse before consulting any dlfreeze or
-         * LD_* variable; a clean artifact may still use extraction fallback. */
-        ldr_msg("dlfreeze: refusing direct load: AT_SECURE is unsupported\n");
-        return -1;
-    }
+/* Apply every relocation which runs no target code.
+ *
+ * If the frozen binary was pre-linked, segments already contain its static
+ * relocation results.  Apply only the canonical compact set whose values
+ * depend on runtime scope, TLS layout, or resolvers. */
+static void startup_relocate_static(const struct startup_plan *plan)
+{
+    struct loaded_obj *objs = g_all_objs;
+    int nobj = plan->nobj;
 
-    /* Check env flags before TLS swap (getenv uses bootstrap's libc). */
-    {
-        const char *dbg = getenv("DLFREEZE_DEBUG");
-        g_debug = (dbg && dbg[0] != '0' && dbg[0] != '\0');
-        if (g_debug)
-            g_loader_diagnostics_suppressed = 0;
-        const char *perf = getenv("DLFREEZE_PERF");
-        g_perf_mode = (perf && perf[0] != '0' && perf[0] != '\0');
-    }
-
-    {
-        uint64_t page_size;
-
-        if (!direct_page_size_from_auxv(envp, &page_size)) {
-            ldr_msg("dlfreeze: refusing direct load: invalid or missing "
-                    "AT_PAGESZ\n");
-            return -1;
-        }
-        g_page_size = page_size;
-    }
-    if (!initialize_bootstrap_introspection(envp)) {
-        ldr_msg("dlfreeze: refusing direct load: bootstrap program headers "
-                "or unwind metadata are invalid\n");
-        return -1;
-    }
-    if (capture_kernel_runtime_parameters(envp) < 0)
-        return -1;
-    g_fake_dl_argv = argv;
-    {
-        const char *unsupported_env =
-            unsupported_direct_loader_environment(envp);
-
-        if (unsupported_env) {
-            /* Preserve native loader semantics by declining direct loading.
-             * This is deliberately a recoverable failure whenever the
-             * manifest's paths and captured-file state are representable by
-             * extraction. */
-            ldr_msg("dlfreeze: refusing direct load: nonempty ");
-            ldr_msg(unsupported_env);
-            ldr_msg(" is unsupported\n");
-            return -1;
-        }
-    }
-    /* Both admitted target loaders capture LD_LIBRARY_PATH during startup.
-     * Keep a loader-owned read-only copy before the target libc can compact
-     * or replace the original environment vector via unsetenv/setenv. */
-    if (snapshot_initial_library_path(envp) < 0) {
-        ldr_msg("dlfreeze: refusing direct load: cannot snapshot "
-                "LD_LIBRARY_PATH\n");
-        return -1;
-    }
-    if (snapshot_initial_tmpdir(envp) < 0) {
-        ldr_msg("dlfreeze: refusing direct load: cannot snapshot TMPDIR\n");
-        return -1;
-    }
-    {
-        uintptr_t random = get_auxval(envp, AT_RANDOM);
-#if defined(__x86_64__)
-        uint64_t generation;
-#endif
-
-        g_fake_stack_chk_guard = 0;
-        g_fake_pointer_chk_guard = 0;
-        (void)vfs_seed_hash_key(
-            random ? (const void *)(uintptr_t)random : NULL);
-#if defined(__x86_64__)
-        generation = g_vfs_hash_key[0] ^ g_vfs_hash_key[1] ^
-                     UINT64_C(0xa0761d6478bd642f);
-        if (generation <= 1)
-            generation += UINT64_C(0xe7037ed1a0b428db);
-        runtime_atomic_store64(&g_glibc_dtv_generation, generation);
-#endif
-        if (random) {
-            memcpy(&g_fake_stack_chk_guard, (const void *)random,
-                   sizeof(g_fake_stack_chk_guard));
-            g_fake_stack_chk_guard &= ~(uintptr_t)0xff;
-            memcpy(&g_fake_pointer_chk_guard,
-                   (const void *)(random + sizeof(uintptr_t)),
-                   sizeof(g_fake_pointer_chk_guard));
+    /* RELR is validation-only at pack time because its implicit addend must
+     * remain extraction-safe.  Replay every admitted table before pre-seeding
+     * startup-critical GOT slots, matching the native relative-before-symbolic
+     * order and preventing a RELR alias from clobbering a preseed needed by a
+     * later IFUNC resolver. */
+    for (int i = 0; plan->prelinked && i < nobj; i++) {
+        if ((objs[i].flags & LDR_FLAG_DLOPEN_EARLY) == 0 &&
+            walk_relr(&objs[i], 1) < 0) {
+            ldr_err("malformed RELR relocation in", objs[i].name);
+            _exit(127);
         }
     }
 
-    clear_resolution_caches();
-    gnu_unique_registry_reset();
-    gnu_loaded_name_registry_reset();
-    g_global_scope_count = 0;
-    memset(g_runtime_tls_fast, 0, sizeof(g_runtime_tls_fast));
-    g_init_order_count = 0;
-    g_fini_running = 0;
-    g_startup_exit_addr = 0;
-    g_glibc_off = NULL;
-    g_glibc_rtld_fixed = 0;
-    g_glibc_minor = -1;
-    g_glibc_abi_minor = -1;
-    memset(&g_glibc_getauxval_contract, 0,
-           sizeof(g_glibc_getauxval_contract));
-    g_glibc_getauxval_contract_ready = 0;
-#if defined(__x86_64__)
-    memset(&g_glibc_x86_cpu_contract, 0,
-           sizeof(g_glibc_x86_cpu_contract));
-    g_glibc_x86_cpu_contract_ready = 0;
-    memset(&g_x86_cet_contract, 0, sizeof(g_x86_cet_contract));
-    g_x86_cet_contract_ready = 0;
-    g_x86_cet_startup_intersection = 0;
-    g_x86_cet_requested_feature_1 = 0;
-    g_x86_cet_actual_feature_1 = 0;
-    g_x86_isa_1 = 0;
-#endif
-    g_glibc_legacy_rtld_active_offset = -1;
-    g_glibc_split_pthread = 0;
-    g_glibc_2_31 = 0;
-    g_glibc_dlfcn_hook_offset = -1;
-    g_glibc_find_object_offset = -1;
-    g_glibc_readonly_area_offset = -1;
-    g_glibc_layout_derived = 0;
-    g_glibc_rtld_active_sentinel = 0;
-    g_glibc_pthread_size = 0;
-    g_glibc_pthread_tid_off = 0;
-    g_glibc_pthread_list_off = 0;
-    g_glibc_clear_tid_protocol = GLIBC_CLEAR_TID_NONE;
-    g_glibc_pthread_clear_tid_off = 0;
-    g_glibc_pthread_initial_state = 0;
-    g_glibc_tcb_dtv_off = 0;
-#if defined(__aarch64__)
-    g_glibc_pthread_stackblock_size_off = 0;
-    g_glibc_aarch64_rseq_storage = GLIBC_AARCH64_RSEQ_NONE;
-    g_glibc_aarch64_private_rseq_off = 0;
-#endif
-#if defined(__x86_64__)
-    g_glibc_target_fpu_control = 0;
-    g_glibc_x86_pointer_guard_in_tcb = 0;
-    g_glibc_x86_private_rseq_off = 0;
-#endif
-    g_glibc_link_map_tls_dtor_off = 0;
-    g_glibc_has_link_map_tls_dtor_count = 0;
-    g_glibc_thread_contract_valid = 0;
-    g_musl_layout = NULL;
-    g_musl_libc_addr = 0;
-
-    int prelinked = -1;
-    for (uint32_t i = 0; i < num_entries; i++) {
-        int object_prelinked;
-
-        if (metas[i].flags & (LDR_FLAG_INTERP | LDR_FLAG_DLOPEN |
-                              LDR_FLAG_DATA))
-            continue;
-        object_prelinked =
-            (metas[i].flags & LDR_FLAG_PRELINKED) != 0;
-        if (prelinked < 0)
-            prelinked = object_prelinked;
-        else if (prelinked != object_prelinked) {
-            ldr_err("mixed pre-linked object metadata", NULL);
-            return -1;
-        }
-    }
-    if (prelinked < 0) {
-        ldr_err("no startup objects in direct metadata", NULL);
-        return -1;
+    /* Pre-seed _rtld_global/_rtld_global_ro in every importing object's GOT.
+     * IRELATIVE resolvers may call code in OTHER objects (e.g. libc) that
+     * reads _rtld_global_ro through that object's GOT. */
+    for (int i = 0; i < nobj; i++) {
+        if ((objs[i].flags & LDR_FLAG_NEEDS_RTLD) &&
+            preseed_rtld_got(&objs[i], objs, nobj) < 0)
+            _exit(127);
     }
 
-    /* Runtime family is an ELF/content property.  The PT_INTERP pathname is
-     * deployment metadata and may legitimately be renamed, so admit a
-     * family only when exactly one validated private-layout detector accepts
-     * the embedded interpreter bytes. */
-    dlfrz_elf64_dyn_view_cache_begin();
-    const struct glibc_ver_offsets *glibc_off =
-        detect_glibc_offsets_from_interp(mem, mem_foff, entries, metas,
-                                         num_entries);
-    const struct dlfrz_musl_layout *musl_layout =
-        detect_musl_layout_from_interp(mem, mem_foff, entries, metas,
-                                       num_entries);
-    enum frozen_runtime runtime = FROZEN_RUNTIME_UNKNOWN;
-
-    if (glibc_off && !musl_layout)
-        runtime = FROZEN_RUNTIME_GLIBC;
-    else if (musl_layout && !glibc_off)
-        runtime = FROZEN_RUNTIME_MUSL;
-    if (runtime == FROZEN_RUNTIME_UNKNOWN) {
-        dlfrz_elf64_dyn_view_cache_end();
-        ldr_msg("dlfreeze: direct-load artifact is incompatible with this "
-                "runtime layout\n");
-        return -1;
+    /* Promoted dlopen closures were deliberately excluded from the packer's
+     * pre-link transaction.  Their ordinary and COPY relocations must precede
+     * the startup TLS copy, but target resolvers retain native first-dlopen
+     * timing. */
+    for (int phase = RELOC_PASS_ORDINARY; phase <= RELOC_PASS_COPY; phase++) {
+        for (int i = 0; i < nobj; i++) {
+            if (plan->prelinked &&
+                (objs[i].flags & LDR_FLAG_DLOPEN_EARLY) == 0)
+                startup_apply_fixups(plan, i, (enum relocation_pass)phase);
+            else
+                startup_apply_all_relocs(plan, i,
+                                         (enum relocation_pass)phase);
+        }
     }
+}
 
-    int is_musl_runtime = runtime == FROZEN_RUNTIME_MUSL;
-    g_is_musl_runtime = is_musl_runtime;
+/* Apply the relocations whose values target resolvers choose. */
+static void startup_relocate_resolvers(const struct startup_plan *plan)
+{
+    const struct loaded_obj *objs = g_all_objs;
 
-    if (runtime == FROZEN_RUNTIME_GLIBC) {
-        const char *unsupported_env =
-            unsupported_glibc_direct_loader_environment(envp);
-        int system_preload;
-
-        if (!embedded_glibc_config_paths(
-                mem, mem_foff, entries, metas, num_entries,
-                g_glibc_cache_path, g_glibc_preload_path)) {
-            dlfrz_elf64_dyn_view_cache_end();
-            ldr_msg("dlfreeze: target glibc configuration paths are "
-                    "missing or ambiguous\n");
-            return -1;
-        }
-
-        if (g_kernel_minsigstksz == 0)
-            g_kernel_minsigstksz = glibc_legacy_minsigstksz();
-        if (g_kernel_minsigstksz == 0) {
-            dlfrz_elf64_dyn_view_cache_end();
-            ldr_msg("dlfreeze: target glibc signal-stack parameter is "
-                    "unavailable\n");
-            return -1;
-        }
-
-        system_preload =
-            glibc_system_preload_state(g_glibc_preload_path);
-        if (system_preload != 0) {
-            dlfrz_elf64_dyn_view_cache_end();
-            ldr_msg(system_preload > 0
-                ? "dlfreeze: refusing direct load: nonempty system "
-                  "preload file: "
-                : "dlfreeze: refusing direct load: cannot inspect system "
-                  "preload file: ");
-            ldr_msg(g_glibc_preload_path);
-            ldr_msg("\n");
-            return -1;
-        }
-
-        if (!embedded_glibc_libc_release_matches(
-                mem, mem_foff, entries, metas, num_entries,
-                g_glibc_minor)) {
-            dlfrz_elf64_dyn_view_cache_end();
-            ldr_msg("dlfreeze: direct-load artifact has a glibc "
-                    "libc/interpreter release mismatch\n");
-            return -1;
-        }
-        dlfrz_elf64_dyn_view_cache_end();
-        {
-            int target_tunables = dl_gnu_cache_target_tunables_state(
-                g_glibc_cache_path);
-
-            if (target_tunables != 0) {
-                ldr_msg(target_tunables > 0
-                    ? "dlfreeze: refusing direct load: target glibc cache "
-                      "contains system-wide tunable overrides\n"
-                    : "dlfreeze: refusing direct load: target glibc cache "
-                      "extensions cannot be validated\n");
-                return -1;
+    for (int phase = RELOC_PASS_IFUNC; phase <= RELOC_PASS_IRELATIVE;
+         phase++) {
+        for (int i = 0; i < plan->nobj; i++) {
+            if (plan->prelinked) {
+                if ((objs[i].flags & LDR_FLAG_DLOPEN_EARLY) == 0)
+                    startup_apply_fixups(plan, i,
+                                         (enum relocation_pass)phase);
+            } else if (!objs[i].deferred_relocation_phase) {
+                startup_apply_all_relocs(plan, i,
+                                         (enum relocation_pass)phase);
             }
         }
-        if (unsupported_env) {
-            ldr_msg("dlfreeze: refusing direct load: nonempty ");
-            ldr_msg(unsupported_env);
-            ldr_msg(" is unsupported\n");
-            return -1;
-        }
-    } else {
-        dlfrz_elf64_dyn_view_cache_end();
     }
+}
 
-    /* Private libc layouts must be positively identified before mapping any
-     * target object.  Failure remains recoverable while the supervisor can
-     * launch the extraction-safe embedded ELF files with their native
-     * runtime. */
-    if (runtime == FROZEN_RUNTIME_MUSL) {
-        g_musl_layout = musl_layout;
-        uintptr_t random = get_auxval(envp, AT_RANDOM);
+static void startup_replay_resolvers(const struct startup_plan *plan)
+{
+    for (size_t i = 0; i < plan->resolver_count; i++) {
+        const struct dlfrz_image_resolver *resolver = &plan->resolvers[i];
 
-        if (!random) {
-            ldr_msg("dlfreeze: target musl has no stack-guard entropy\n");
-            return -1;
-        }
-        select_musl_thread_layout(g_musl_layout);
+        relocation_store_word(
+            (void *)(uintptr_t)resolver->slot,
+            arch_invoke_ifunc((uintptr_t)resolver->function) +
+                resolver->addend);
     }
+}
 
-    struct crash_handler_state startup_crash_handlers;
-
-    ldr_memset(&startup_crash_handlers, 0, sizeof(startup_crash_handlers));
-
-    /* A partial installation must never leak into the target process. */
-    if (install_crash_handlers(&startup_crash_handlers) < 0) {
-        if (restore_crash_handlers(&startup_crash_handlers) < 0) {
-            ldr_msg("dlfreeze: cannot restore temporary debug signal handlers\n");
-            return -1;
-        }
-        ldr_dbg("[loader] debug crash handlers unavailable\n");
-    }
-
-#define RETURN_BEFORE_TARGET_TLS() do {                                      \
-        (void)restore_crash_handlers(&startup_crash_handlers);               \
-        return -1;                                                           \
-    } while (0)
-
-    /* Allocate fake _rtld_global / _rtld_global_ro for libc */
-    if (init_fake_rtld() < 0)
-        RETURN_BEFORE_TARGET_TLS();
-
-    if (glibc_off) {
-        g_glibc_off = glibc_off;
-    }
-
-    /* Save frozen image context early so VFS lookup repair can fall back
-     * to the original manifest before lazy dlopen initialization happens. */
-    g_frozen_mem         = mem;
-    g_frozen_mem_foff    = mem_foff;
-    g_frozen_srcfd       = srcfd;
-    g_frozen_source_flags = source_flags;
-    g_frozen_phdr_source_admitted =
-        (source_flags & (DLFRZ_SOURCE_EXACT_CLEAN_FILE |
-                         DLFRZ_SOURCE_MREMAP_DONTUNMAP)) != 0;
-    g_frozen_metas       = metas;
-    g_frozen_entries     = entries;
-    g_frozen_strtab      = strtab;
-    g_frozen_num_entries = num_entries;
-    if (!initialize_frozen_interp_dyn_view()) {
-        ldr_err("invalid frozen interpreter dynamic ABI", NULL);
-        RETURN_BEFORE_TARGET_TLS();
-    }
-
-    /* Initialize embedded data-file VFS (before any opens) */
-    if (vfs_init(mem, mem_foff, entries, strtab, num_entries) < 0) {
-        ldr_err("invalid or unrepresentable VFS manifest", NULL);
-        RETURN_BEFORE_TARGET_TLS();
-    }
-    if (dl_manifest_identity_index_build(
-            &g_dl_manifest_identity_index) < 0) {
-        ldr_err("invalid or unrepresentable runtime identity manifest",
-                NULL);
-        RETURN_BEFORE_TARGET_TLS();
-    }
-    /* Fake rtld storage and captured-VFS membership are now final.  Publish
-     * the unified table before relocation preflight so classification never
-     * repeats the linear override/stub/fake-object scans. */
-    if (build_special_table() < 0) {
-        ldr_err("special-symbol table capacity exhausted", NULL);
-        RETURN_BEFORE_TARGET_TLS();
-    }
-
-    char **runtime_envp = envp;
-
-    struct dl_manifest_startup_owners startup_owners;
-    int nobj;
-
-    if (dl_manifest_startup_owners_build(
-            entries, metas, num_entries, &startup_owners) < 0) {
-        ldr_err("cannot index startup manifest objects", NULL);
-        RETURN_BEFORE_TARGET_TLS();
-    }
-    if (startup_owners.owner_count == 0) {
-        dl_manifest_startup_owners_release(&startup_owners);
-        ldr_err("no objects to load", NULL);
-        RETURN_BEFORE_TARGET_TLS();
-    }
-    if (startup_owners.owner_count > MAX_TOTAL_OBJS) {
-        dl_manifest_startup_owners_release(&startup_owners);
-        ldr_err("too many objects", NULL);
-        RETURN_BEFORE_TARGET_TLS();
-    }
-    nobj = (int)startup_owners.owner_count;
-
-    /* Use global object table so dlopen'd objects can extend it */
+/* Start the program whose objects are mapped and described by g_all_objs.
+ * Returns only if it fails before the target's thread pointer is live. */
+static int start_prepared_program(const struct startup_plan *plan)
+{
     struct loaded_obj *objs = g_all_objs;
-    int idx_map[nobj];    /* idx_map[oi] = manifest index */
-    memset(objs, 0, nobj * sizeof(struct loaded_obj));
-
-    /* Preserve the pre-linker's object/TLS numbering for ordinary startup
-     * objects, then append dormant promoted closures. */
-    int oi = 0;
-    for (uint32_t i = 0; i < num_entries; i++) {
-        if (!startup_owners.is_owner[i])
-            continue;
-        if (metas[i].flags & LDR_FLAG_DLOPEN) continue;
-        if (!(metas[i].flags & LDR_FLAG_MAIN_EXE)) continue;
-        objs[oi].name  = dl_manifest_logical_name(entries, strtab, i);
-        objs[oi].flags = metas[i].flags;
-        objs[oi].frozen_manifest_index_plus_one = i + 1;
-        objs[oi].visible = 1;
-        idx_map[oi] = (int)i;
-        oi++;
-    }
-    for (uint32_t i = 0; i < num_entries; i++) {
-        if (!startup_owners.is_owner[i])
-            continue;
-        if (metas[i].flags & LDR_FLAG_DLOPEN) continue;
-        if (metas[i].flags & LDR_FLAG_MAIN_EXE) continue;
-        objs[oi].name  = dl_manifest_logical_name(entries, strtab, i);
-        objs[oi].flags = metas[i].flags;
-        objs[oi].frozen_manifest_index_plus_one = i + 1;
-        objs[oi].visible = 1;
-        idx_map[oi] = (int)i;
-        oi++;
-    }
-    for (uint32_t i = 0; i < num_entries; i++) {
-        if (!startup_owners.is_owner[i])
-            continue;
-        if (!(metas[i].flags & LDR_FLAG_DLOPEN)) continue;
-        objs[oi].name = dl_manifest_logical_name(entries, strtab, i);
-        objs[oi].flags = metas[i].flags;
-        objs[oi].frozen_manifest_index_plus_one = i + 1;
-        objs[oi].visible = 0;
-        objs[oi].deferred_relocation_phase = RELOC_PASS_IFUNC;
-        objs[oi].final_protections_pending = 1;
-        idx_map[oi] = (int)i;
-        oi++;
-    }
-    if (oi != nobj) {
-        dl_manifest_startup_owners_release(&startup_owners);
-        ldr_err("inconsistent startup object classification", NULL);
-        RETURN_BEFORE_TARGET_TLS();
-    }
-    dl_manifest_startup_owners_release(&startup_owners);
-
-    /* 2. Map all ordinary and promoted-dormant objects into memory at their
-     *    pre-assigned addresses.  Each range is reserved independently so
-     *    unpromoted manifest objects retain their later lazy-load ranges. */
-    ldr_dbg("[loader] mapping objects...\n");
-    if (reserve_address_range(metas, idx_map, objs, nobj) < 0) {
-        ldr_err("failed to reserve address range", NULL);
-        RETURN_BEFORE_TARGET_TLS();
-    }
-    for (int i = 0; i < nobj; i++) {
-        int mi = idx_map[i];
-        g_dl_metas[i] = metas[mi];
-        if (map_object(mem, mem_foff, srcfd, source_flags,
-                       &metas[mi], &entries[mi], &objs[i], 1) < 0)
-            RETURN_BEFORE_TARGET_TLS();
-        objs[i].map_start = objs[i].base + page_floor(metas[mi].vaddr_lo);
-        objs[i].map_end   = objs[i].base + metas[mi].vaddr_hi;
-        objs[i].map_contiguous = loaded_obj_mapping_is_contiguous(&objs[i]);
-        int unwind_status = discover_unwind_segments(&objs[i]);
-        if (unwind_status < 0) {
-            ldr_err(unwind_status == UNWIND_SEGMENT_BAD_EH_FRAME
-                        ? "malformed PT_GNU_EH_FRAME in"
-                        : "malformed PT_GNU_SFRAME in",
-                    objs[i].name);
-            RETURN_BEFORE_TARGET_TLS();
-        }
-        if (revalidate_loaded_gnu_properties(&objs[i]) < 0) {
-            ldr_err("malformed or unsupported GNU property in",
-                    objs[i].name);
-            RETURN_BEFORE_TARGET_TLS();
-        }
-        if (objs[i].visible && !object_isa_level_supported(&objs[i])) {
-            ldr_err("CPU ISA level is lower than required by",
-                    objs[i].name);
-            RETURN_BEFORE_TARGET_TLS();
-        }
-        ldr_dbg("  ");
-        ldr_dbg(objs[i].name);
-        ldr_dbg_hex("  base=0x", objs[i].base);
-    }
-    if (!startup_gnu_properties_admitted(
-            objs, nobj, g_kernel_hwcap, g_kernel_hwcap2)) {
-        ldr_msg("dlfreeze: direct-load artifact requires unsupported "
-                "GNU control-flow protection\n");
-        RETURN_BEFORE_TARGET_TLS();
-    }
-
-    /* 3. Parse PT_DYNAMIC for each object */
-    ldr_dbg("[loader] parsing dynamic sections...\n");
-    g_symbol_name_demand_fill = 1;
-    for (int i = 0; i < nobj; i++) {
-        if (parse_dynamic(&objs[i], &metas[idx_map[i]]) < 0) {
-            ldr_err("malformed dynamic metadata in", objs[i].name);
-            RETURN_BEFORE_TARGET_TLS();
-        }
-        if (validate_object_relocations(&objs[i]) < 0) {
-            ldr_err("malformed relocation metadata in", objs[i].name);
-            RETURN_BEFORE_TARGET_TLS();
-        }
-        if (!is_musl_runtime &&
-            loaded_object_requires_native_glibc_gmon(&objs[i])) {
-            ldr_err("glibc gmon profiling requires the native loader for",
-                    objs[i].name);
-            RETURN_BEFORE_TARGET_TLS();
-        }
-    }
-    if (install_public_debug_rendezvous(objs, nobj) < 0) {
-        ldr_msg("dlfreeze: direct-load artifact has no canonical DT_DEBUG "
-                "rendezvous slot\n");
-        RETURN_BEFORE_TARGET_TLS();
-    }
-    /* Establish musl's object identity structurally before resolving
-     * DT_NEEDED edges: historical reserved SONAMEs all alias this one
-     * object, regardless of its deployment basename. */
-    if (is_musl_runtime &&
-        !initialize_musl_target_contract(objs, nobj)) {
-        ldr_msg("dlfreeze: direct-load artifact failed target musl "
-                "private-layout validation\n");
-        RETURN_BEFORE_TARGET_TLS();
-    }
-    if (dl_initialize_startup_lookup_scopes(objs, nobj) < 0) {
-        ldr_err("malformed startup dependency graph", NULL);
-        RETURN_BEFORE_TARGET_TLS();
-    }
-    if (preflight_indirect_access_bindings(objs, nobj, objs, nobj) < 0)
-        RETURN_BEFORE_TARGET_TLS();
-
-    if (!is_musl_runtime &&
-        initialize_glibc_thread_contract(objs, nobj) < 0) {
-        ldr_msg("dlfreeze: direct-load artifact failed target glibc "
-                "thread-layout validation\n");
-        RETURN_BEFORE_TARGET_TLS();
-    }
-    if (!is_musl_runtime) {
-        /* The preflight table is built before private target layout can be
-         * inspected.  Rebuild it once that contract is final so a proven
-         * architecture/layout-specific entry may replace its generic-safe
-         * counterpart before any relocation publishes the address. */
-        g_special_tab_ready = 0;
-        if (build_special_table() < 0) {
-            ldr_err("special-symbol table capacity exhausted", NULL);
-            RETURN_BEFORE_TARGET_TLS();
-        }
-    }
-    if (!is_musl_runtime &&
-        admit_lazy_plt(objs, nobj, objs, nobj) < 0) {
-        ldr_msg("dlfreeze: direct-load artifact has an unsupported GNU "
-                "lazy-PLT layout\n");
-        RETURN_BEFORE_TARGET_TLS();
-    }
-    if (!is_musl_runtime) {
-        /* Mutate synthetic private rtld state only after the exact target
-         * descriptors, relocations, and code consumers have all agreed. */
-        fixup_rtld_for_glibc(g_glibc_off);
-        g_glibc_rtld_fixed = 1;
-    }
-
-    if (prelinked) {
-        enum prelinked_runtime_authority_status authority_status =
-            prepare_prelinked_runtime_authority(
-                objs, nobj, metas, idx_map, entries, num_entries,
-                runtime_fixups, runtime_fixup_count,
-                &runtime_fixup_snapshot, &admitted_runtime_fixups,
-                &runtime_phase_plan);
-
-        if (authority_status ==
-                PRELINKED_RUNTIME_AUTHORITY_SNAPSHOT_FAILED) {
-            ldr_err("cannot snapshot pre-linked runtime fixups", NULL);
-            RETURN_BEFORE_TARGET_TLS();
-        }
-        if (authority_status == PRELINKED_RUNTIME_AUTHORITY_INVALID) {
-            ldr_err("non-canonical pre-linked runtime fixup metadata", NULL);
-            RETURN_BEFORE_TARGET_TLS();
-        }
-    }
-    {
-        int preflight_status = prelinked
-            ? preflight_prelinked_runtime_fixup_destinations(
-                  objs, nobj, metas, idx_map, num_entries,
-                  admitted_runtime_fixups, runtime_fixup_count,
-                  &runtime_phase_plan, NULL)
-            : 1;
-
-        if (preflight_status > 0)
-            preflight_status = preflight_resolver_relocation_destinations(
-                objs, nobj, objs, nobj, NULL);
-        if (preflight_status < 0) {
-            loader_readonly_snapshot_release(&runtime_fixup_snapshot);
-            ldr_err("resolver relocation preflight failed", NULL);
-            RETURN_BEFORE_TARGET_TLS();
-        }
-    }
-    if (!is_musl_runtime &&
-        initialize_target_tunable_service(
-            mem, mem_foff, srcfd, source_flags, metas, entries, strtab,
-            num_entries) < 0) {
-        loader_readonly_snapshot_release(&runtime_fixup_snapshot);
-        ldr_err("target interpreter lacks safe tunable defaults", NULL);
-        RETURN_BEFORE_TARGET_TLS();
-    }
-    if (initialize_target_libc_helpers(objs, nobj) < 0) {
-        loader_readonly_snapshot_release(&runtime_fixup_snapshot);
-        ldr_err("target libc lacks required direct-loader operations", NULL);
-        RETURN_BEFORE_TARGET_TLS();
-    }
-#if defined(__x86_64__)
-    if (!is_musl_runtime) {
-        int cpu_probe = initialize_target_x86_cpu_features(handoff_fd);
-
-        if (cpu_probe < 0) {
-            /* Only a pre-clone refusal or a positively identified PREP/120
-             * child exit proves that the target wrapper did not run.  Every
-             * other post-clone anomaly is terminal even for a clean payload:
-             * COW contains memory, but is not a syscall sandbox. */
-            if (cpu_probe != TARGET_X86_CPU_PROBE_UNAVAILABLE)
-                notify_terminal_refusal(handoff_fd);
-            loader_readonly_snapshot_release(&runtime_fixup_snapshot);
-            if (cpu_probe == TARGET_X86_CPU_PROBE_UNAVAILABLE)
-                ldr_msg("dlfreeze: target x86 CPU probe is unavailable "
-                        "before target invocation\n");
-            else if (cpu_probe == TARGET_X86_CPU_PROBE_CONTAINMENT_LOST)
-                ldr_msg("dlfreeze: target x86 CPU probe containment could "
-                        "not be re-established\n");
-            else
-                ldr_msg("dlfreeze: target x86 CPU probe failed safely in "
-                        "its contained child\n");
-            RETURN_BEFORE_TARGET_TLS();
-        }
-        if (!x86_prepare_target_cet_request()) {
-            loader_readonly_snapshot_release(&runtime_fixup_snapshot);
-            ldr_msg("dlfreeze: target x86 CET policy requires its native "
-                    "interpreter\n");
-            RETURN_BEFORE_TARGET_TLS();
-        }
-    }
-#endif
+    const int nobj = plan->nobj;
+    const int is_musl_runtime = g_is_musl_runtime;
+    const int argc = plan->argc;
+    char **argv = plan->argv;
+    char **envp = plan->envp;
+    char **runtime_envp = envp;
+    uintptr_t *initial_sp = plan->initial_sp;
+    int handoff_fd = plan->handoff_fd;
 
     /* Rewrite the kernel's existing auxiliary vector before any target
      * resolver or libc initializer parses it.  This same vector is later
@@ -54610,28 +54389,25 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
     int exe_phnum = 0;
 
     for (int i = 0; i < nobj; i++) {
-        int mi;
-
         if (!(objs[i].flags & LDR_FLAG_MAIN_EXE))
             continue;
         if (entry) {
-            loader_readonly_snapshot_release(&runtime_fixup_snapshot);
+            loader_readonly_snapshot_release(plan->fixup_snapshot);
             ldr_err("multiple startup entry points", NULL);
-            RETURN_BEFORE_TARGET_TLS();
+            return -1;
         }
-        mi = idx_map[i];
-        entry = objs[i].base + metas[mi].entry;
+        entry = objs[i].base + g_dl_metas[i].entry;
         exe_phdr = (uintptr_t)loaded_obj_public_phdr(&objs[i]);
-        exe_phnum = metas[mi].phdr_num;
+        exe_phnum = g_dl_metas[i].phdr_num;
     }
     if (is_musl_runtime) {
         for (int i = 0; i < nobj; i++) {
             if (&objs[i] != g_target_musl_libc_obj)
                 continue;
             if (at_base) {
-                loader_readonly_snapshot_release(&runtime_fixup_snapshot);
+                loader_readonly_snapshot_release(plan->fixup_snapshot);
                 ldr_err("multiple target musl libc objects", NULL);
-                RETURN_BEFORE_TARGET_TLS();
+                return -1;
             }
             at_base = objs[i].base;
         }
@@ -54639,30 +54415,24 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
     if (!entry || (is_musl_runtime && !at_base) ||
         !rewrite_target_auxv(envp, exe_phdr, exe_phnum, at_base,
                              entry, at_random)) {
-        loader_readonly_snapshot_release(&runtime_fixup_snapshot);
+        loader_readonly_snapshot_release(plan->fixup_snapshot);
         ldr_msg("dlfreeze: refusing direct load: kernel auxiliary vector "
                 "cannot represent the target image\n");
-        RETURN_BEFORE_TARGET_TLS();
+        return -1;
     }
 
     /* 4. Set up TLS (must happen before relocations that reference TLS,
      *    and definitely before calling any IRELATIVE resolvers that might
      *    touch TLS / stack guard) */
     ldr_dbg("[loader] setting up TLS...\n");
-    /* sigaction is the last bootstrap-libc operation whose ABI is more than
-     * a raw Linux syscall.  Restore the caller's dispositions while the
-     * bootstrap TP is still installed; target TLS must never be presented
-     * to bootstrap signal/errno code. */
-    if (restore_crash_handlers(&startup_crash_handlers) < 0) {
-        loader_readonly_snapshot_release(&runtime_fixup_snapshot);
-        ldr_msg("dlfreeze: cannot restore temporary debug signal handlers\n");
-        RETURN_BEFORE_TARGET_TLS();
+    if (!plan->restored && assign_static_tls(objs, nobj) < 0) {
+        loader_readonly_snapshot_release(plan->fixup_snapshot);
+        ldr_err("TLS setup failed", NULL);
+        return -1;
     }
-#undef RETURN_BEFORE_TARGET_TLS
-    uintptr_t tp = setup_tls(objs, nobj, mem, mem_foff, metas, entries,
-                              idx_map, num_entries, at_random);
+    uintptr_t tp = setup_tls(objs, nobj, at_random);
     if (!tp) {
-        loader_readonly_snapshot_release(&runtime_fixup_snapshot);
+        loader_readonly_snapshot_release(plan->fixup_snapshot);
         ldr_err("TLS setup failed", NULL);
         return -1;
     }
@@ -54675,190 +54445,32 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
     if (!is_musl_runtime)
         glibc_set_main_stack_end((uintptr_t)initial_sp);
 
-    /* 5. Apply relocations for all objects.
-     *    Two-pass: first apply all non-IRELATIVE relocations across all
-     *    objects so that GOT entries (e.g. _rtld_global_ro) are populated,
-     *    then apply IRELATIVE whose resolvers depend on those GOT entries.
-     *
-     *    If the frozen binary was pre-linked, segments already contain its
-     *    static relocation results.  Apply only the canonical compact set
-     *    whose values depend on runtime scope, TLS layout, or resolvers. */
-    if (prelinked) {
-        ldr_dbg("[loader] pre-linked: applying runtime fixups...\n");
-
-        /* RELR is validation-only at pack time because its implicit addend
-         * must remain extraction-safe.  Replay every admitted table before
-         * pre-seeding startup-critical GOT slots, matching the native
-         * relative-before-symbolic order and preventing a RELR alias from
-         * clobbering a preseed needed by a later IFUNC resolver. */
-        for (int i = 0; i < nobj; i++) {
-            if ((objs[i].flags & LDR_FLAG_DLOPEN_EARLY) == 0 &&
-                walk_relr(&objs[i], 1) < 0) {
-                ldr_err("malformed RELR relocation in", objs[i].name);
-                _exit(127);
-            }
-        }
-
-        /* Pre-seed _rtld_global/_rtld_global_ro in every object's GOT
-         * before the merged pass.  IRELATIVE resolvers may call code in
-         * OTHER objects (e.g. libc) that reads _rtld_global_ro through
-         * that object's GOT, so we must patch all GOTs up front.
-         * Only scan objects flagged as importing these symbols. */
-        for (int i = 0; i < nobj; i++) {
-            if ((objs[i].flags & LDR_FLAG_NEEDS_RTLD) &&
-                preseed_rtld_got(&objs[i], objs, nobj) < 0)
-                _exit(127);
-        }
-
-        /* Runtime fixups use the same graph-wide ordering as a normal load.
-         * The packer never invokes IFUNC, so every target resolver remains
-         * deferred until all ordinary fixups and relocated TLS templates are
-         * visible. */
-        for (int phase = RELOC_PASS_ORDINARY;
-             phase <= RELOC_PASS_IRELATIVE; phase++) {
-            enum relocation_pass pass = (enum relocation_pass)phase;
-
-            if (pass == RELOC_PASS_IFUNC)
-                notify_application_started_or_exit(&handoff_fd);
-
-            for (int i = 0; i < nobj; i++) {
-                const uint32_t *obj_fixups = NULL;
-                uint32_t obj_fixup_off = 0;
-                uint32_t obj_fixup_count = 0;
-
-                /* Promoted dlopen closures were deliberately excluded from
-                 * the packer's pre-link transaction.  Their ordinary and
-                 * COPY relocations must precede the startup TLS copy, but
-                 * target resolvers retain native first-dlopen timing. */
-                if (objs[i].flags & LDR_FLAG_DLOPEN_EARLY) {
-                    if (pass == RELOC_PASS_IFUNC ||
-                        pass == RELOC_PASS_IRELATIVE)
-                        continue;
-                    if (apply_all_relocs(&objs[i], objs, nobj, pass) < 0) {
-                        ldr_msg("dlfreeze-loader: dormant relocation failed for ");
-                        ldr_msg(objs[i].name);
-                        ldr_msg("\n");
-                        _exit(127);
-                    }
-                    continue;
-                }
-
-                if (admitted_runtime_fixups != NULL &&
-                    metas[idx_map[i]].runtime_fixup_count != 0) {
-                    uint32_t off = metas[idx_map[i]].runtime_fixup_off;
-                    uint32_t count = metas[idx_map[i]].runtime_fixup_count;
-                    if (off <= runtime_fixup_count &&
-                        count <= runtime_fixup_count - off) {
-                        obj_fixups = admitted_runtime_fixups + off;
-                        obj_fixup_off = off;
-                        obj_fixup_count = count;
-                    }
-                }
-
-                if (pass == RELOC_PASS_ORDINARY && g_debug &&
-                    obj_fixup_count != 0) {
-                    ldr_msg("[loader] runtime fixups: ");
-                    ldr_msg(objs[i].name);
-                    ldr_dbg_hex(" count=0x", obj_fixup_count);
-                }
-
-                if (obj_fixups != NULL) {
-                    if (apply_prelinked_runtime_fixups_for_phase(
-                            &objs[i], objs, nobj,
-                            obj_fixups, obj_fixup_count, obj_fixup_off,
-                            &runtime_phase_plan, pass) < 0)
-                        _exit(127);
-                }
-            }
-
-            if (pass == RELOC_PASS_COPY) {
-                if (tp)
-                    copy_tdata(objs, nobj, tp);
-                if (startup_initialize_lazy_plt(objs, nobj) < 0) {
-                    ldr_err("lazy PLT initialization failed", NULL);
-                    _exit(127);
-                }
-                runtime_loader_publish_startup_graph(
-                    nobj, argc, argv, runtime_envp);
-                if (is_musl_runtime) {
-                    notify_application_started_or_exit(&handoff_fd);
-                    init_musl_process_state(
-                        objs, nobj, runtime_envp,
-                        argc > 0 && argv ? argv[0] : NULL);
-                }
-            }
-        }
-    } else {
-        ldr_dbg("[loader] applying relocations...\n");
-
-        /* Pre-seed _rtld_global/_rtld_global_ro GOT entries so IFUNC
-         * resolvers called during GLOB_DAT processing work correctly. */
-        for (int i = 0; i < nobj; i++) {
-            if ((objs[i].flags & LDR_FLAG_NEEDS_RTLD) &&
-                preseed_rtld_got(&objs[i], objs, nobj) < 0)
-                _exit(127);
-        }
-
-        for (int i = 0; i < nobj; i++) {
-            if (apply_all_relocs(&objs[i], objs, nobj,
-                                 RELOC_PASS_ORDINARY) < 0) {
-                ldr_msg("dlfreeze-loader: relocation failed for ");
-                ldr_msg(objs[i].name);
-                ldr_msg("\n");
-                _exit(127);
-            }
-        }
-        for (int i = 0; i < nobj; i++) {
-            if (apply_all_relocs(&objs[i], objs, nobj,
-                                 RELOC_PASS_COPY) < 0) {
-                ldr_msg("dlfreeze-loader: copy relocation failed for ");
-                ldr_msg(objs[i].name);
-                ldr_msg("\n");
-                _exit(127);
-            }
-        }
-        /* Initial TLS becomes visible only after every ordinary and COPY
-         * relocation is complete, and before any target resolver runs. */
-        if (tp)
-            copy_tdata(objs, nobj, tp);
+    /* 5. Relocate every object.  Resolvers run last, once every ordinary
+     *    slot which they or their callees could read has its final value. */
+    if (!plan->restored) {
+        startup_relocate_static(plan);
         if (startup_initialize_lazy_plt(objs, nobj) < 0) {
             ldr_err("lazy PLT initialization failed", NULL);
             _exit(127);
         }
-        runtime_loader_publish_startup_graph(
-            nobj, argc, argv, runtime_envp);
-        if (is_musl_runtime) {
-            notify_application_started_or_exit(&handoff_fd);
-            init_musl_process_state(
-                objs, nobj, runtime_envp,
-                argc > 0 && argv ? argv[0] : NULL);
-        }
-        notify_application_started_or_exit(&handoff_fd);
-        for (int i = 0; i < nobj; i++) {
-            if (objs[i].deferred_relocation_phase)
-                continue;
-            if (apply_all_relocs(&objs[i], objs, nobj,
-                                 RELOC_PASS_IFUNC) < 0) {
-                ldr_msg("dlfreeze-loader: IFUNC relocation failed for ");
-                ldr_msg(objs[i].name);
-                ldr_msg("\n");
-                _exit(127);
-            }
-        }
-        for (int i = 0; i < nobj; i++) {
-            if (objs[i].deferred_relocation_phase)
-                continue;
-            if (apply_all_relocs(&objs[i], objs, nobj,
-                                 RELOC_PASS_IRELATIVE) < 0) {
-                ldr_msg("dlfreeze-loader: IRELATIVE failed for ");
-                ldr_msg(objs[i].name);
-                ldr_msg("\n");
-                _exit(127);
-            }
-        }
+        runtime_loader_publish_startup_graph(nobj);
     }
+    /* Initial TLS becomes visible only after every ordinary and COPY
+     * relocation is complete, and before any target resolver runs. */
+    copy_tdata(objs, nobj, tp);
+    runtime_loader_enter_process(argc, argv, runtime_envp);
+    if (is_musl_runtime) {
+        notify_application_started_or_exit(&handoff_fd);
+        init_musl_process_state(objs, nobj, runtime_envp,
+                                argc > 0 && argv ? argv[0] : NULL);
+    }
+    notify_application_started_or_exit(&handoff_fd);
+    if (plan->restored)
+        startup_replay_resolvers(plan);
+    else
+        startup_relocate_resolvers(plan);
 
-    loader_readonly_snapshot_release(&runtime_fixup_snapshot);
+    loader_readonly_snapshot_release(plan->fixup_snapshot);
 
     /* Target libc is now fully relocated, so VFS callbacks and subsequent
      * loader failures may safely publish errno through its TLS accessor. */
@@ -54876,7 +54488,7 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
     for (int i = 0; i < nobj; i++) {
         if (objs[i].final_protections_pending)
             continue;
-        if (seal_object(&objs[i], &metas[idx_map[i]]) < 0) {
+        if (seal_object(&objs[i], &g_dl_metas[i]) < 0) {
             ldr_err("cannot set final memory protections for", objs[i].name);
             _exit(127);
         }
@@ -54889,6 +54501,9 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
             RUNTIME_LOADER_PHASE_STARTUP_READONLY ||
         g_nobj != nobj)
         loader_exit(127);
+
+    if (!plan->restored && locate_process_objects(objs, nobj) < 0)
+        _exit(127);
 
     /* 7. Initialise libc process state (environ, arena, tcache) BEFORE
      *    calling any init functions — library init_array entries may call
@@ -55129,6 +54744,1682 @@ static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
     ldr_dbg("[loader] transferring to _start...\n");
     transfer_to_entry(entry, initial_sp, is_musl_runtime);
     /* NOTREACHED */
+}
+
+/* Take over what the kernel gave this process: its stack, environment,
+ * auxiliary vector and processor state. */
+static int enter_startup_process(int argc, char **argv, char **envp,
+                                 int restored)
+{
+#if defined(__x86_64__)
+    if (!initialize_x86_tlsdesc_xstate()) {
+        ldr_msg("dlfreeze: refusing direct load: kernel XSAVE state cannot "
+                "be represented safely\n");
+        return -1;
+    }
+#endif
+
+    uintptr_t *initial_sp = validated_initial_stack(argc, argv, envp);
+    if (!initial_sp) {
+        ldr_msg("dlfreeze: refusing direct load: invalid kernel initial "
+                "stack layout\n");
+        return -1;
+    }
+    /* Publish the kernel-owned main-stack boundary before any target
+     * relocation, resolver, or libc initializer can inspect it. */
+    g_fake_libc_stack_end = initial_sp;
+
+    g_fake_libc_enable_secure = get_auxval(envp, AT_SECURE) != 0;
+    if (g_fake_libc_enable_secure) {
+        /* Secure execution requires the native loader's complete environment
+         * scrubbing and policy.  Refuse before consulting any dlfreeze or
+         * LD_* variable; a clean artifact may still use extraction fallback. */
+        ldr_msg("dlfreeze: refusing direct load: AT_SECURE is unsupported\n");
+        return -1;
+    }
+
+    /* Check env flags before TLS swap (getenv uses bootstrap's libc). */
+    {
+        const char *dbg = getenv("DLFREEZE_DEBUG");
+        g_debug = (dbg && dbg[0] != '0' && dbg[0] != '\0');
+        if (g_debug)
+            g_loader_diagnostics_suppressed = 0;
+        const char *perf = getenv("DLFREEZE_PERF");
+        g_perf_mode = (perf && perf[0] != '0' && perf[0] != '\0');
+    }
+
+    {
+        uint64_t page_size;
+
+        if (!direct_page_size_from_auxv(envp, &page_size)) {
+            ldr_msg("dlfreeze: refusing direct load: invalid or missing "
+                    "AT_PAGESZ\n");
+            return -1;
+        }
+        g_page_size = page_size;
+    }
+    if (!initialize_bootstrap_introspection(envp)) {
+        ldr_msg("dlfreeze: refusing direct load: bootstrap program headers "
+                "or unwind metadata are invalid\n");
+        return -1;
+    }
+    if (capture_kernel_runtime_parameters(envp) < 0)
+        return -1;
+    g_fake_dl_argv = argv;
+    {
+        const char *unsupported_env =
+            unsupported_direct_loader_environment(envp);
+
+        if (unsupported_env) {
+            /* Preserve native loader semantics by declining direct loading.
+             * This is deliberately a recoverable failure whenever the
+             * manifest's paths and captured-file state are representable by
+             * extraction. */
+            ldr_msg("dlfreeze: refusing direct load: nonempty ");
+            ldr_msg(unsupported_env);
+            ldr_msg(" is unsupported\n");
+            return -1;
+        }
+    }
+    /* Both admitted target loaders capture LD_LIBRARY_PATH during startup.
+     * Keep a loader-owned read-only copy before the target libc can compact
+     * or replace the original environment vector via unsetenv/setenv. */
+    if (snapshot_initial_library_path(envp) < 0) {
+        ldr_msg("dlfreeze: refusing direct load: cannot snapshot "
+                "LD_LIBRARY_PATH\n");
+        return -1;
+    }
+    if (snapshot_initial_tmpdir(envp) < 0) {
+        ldr_msg("dlfreeze: refusing direct load: cannot snapshot TMPDIR\n");
+        return -1;
+    }
+    {
+        uintptr_t random = get_auxval(envp, AT_RANDOM);
+
+        g_fake_stack_chk_guard = 0;
+        g_fake_pointer_chk_guard = 0;
+        /* A prepared program's tables depend on the key it was built with. */
+        if (restored)
+            vfs_seed_temp_nonce((const void *)random);
+        else
+            (void)vfs_seed_hash_key(
+                g_capture.active ? (const void *)g_capture.seed
+                                 : (const void *)random);
+#if defined(__x86_64__)
+        uint64_t generation = g_vfs_hash_key[0] ^ g_vfs_hash_key[1] ^
+                     UINT64_C(0xa0761d6478bd642f);
+        if (generation <= 1)
+            generation += UINT64_C(0xe7037ed1a0b428db);
+        runtime_atomic_store64(&g_glibc_dtv_generation, generation);
+#endif
+        if (random) {
+            memcpy(&g_fake_stack_chk_guard, (const void *)random,
+                   sizeof(g_fake_stack_chk_guard));
+            g_fake_stack_chk_guard &= ~(uintptr_t)0xff;
+            memcpy(&g_fake_pointer_chk_guard,
+                   (const void *)(random + sizeof(uintptr_t)),
+                   sizeof(g_fake_pointer_chk_guard));
+        }
+    }
+    return 0;
+}
+
+/* ---- startup image ---------------------------------------------------- */
+
+/* Linker-script bounds of this file's own variables.  Weak, so that a build
+ * without the script still links; it then has no startup image. */
+extern uint8_t dlfrz_loader_data_start[] __attribute__((weak));
+extern uint8_t dlfrz_loader_data_end[] __attribute__((weak));
+extern uint8_t dlfrz_loader_bss_start[] __attribute__((weak));
+extern uint8_t dlfrz_loader_bss_end[] __attribute__((weak));
+
+struct startup_span {
+    uint64_t start;
+    uint64_t size;
+};
+
+static uint64_t startup_image_checksum(const struct dlfrz_image_header *header)
+{
+    const uint8_t *bytes = (const uint8_t *)header;
+    const size_t skip = offsetof(struct dlfrz_image_header, checksum);
+    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+
+    for (size_t i = 0; i + sizeof(uint64_t) <= header->table_size;
+         i += sizeof(uint64_t)) {
+        uint64_t word;
+
+        if (i == skip)
+            continue;
+        memcpy(&word, bytes + i, sizeof(word));
+        hash = (hash ^ word) * UINT64_C(0x9e3779b97f4a7c15);
+        hash ^= hash >> 32;
+    }
+    return hash;
+}
+
+void loader_capture_image(int fd, uint64_t file_offset,
+                          const uint8_t seed[16], size_t strtab_size)
+{
+    memset(&g_capture, 0, sizeof(g_capture));
+    g_capture.active = 1;
+    g_capture.fd = fd;
+    g_capture.file_offset = file_offset;
+    memcpy(g_capture.seed, seed, sizeof(g_capture.seed));
+    g_capture.strtab_size = strtab_size;
+    g_capture.arena_next = (uintptr_t)DLFRZ_IMAGE_ARENA_START;
+}
+
+static void startup_record_resolver(void *address, uint64_t value)
+{
+    uintptr_t function = g_capture.pending_resolver;
+
+    if (!function) {
+        /* A remembered stand-in would otherwise reach the program. */
+        if (value + (UINT64_C(1) << 32) - STARTUP_RESOLVER_RESULT <
+                UINT64_C(1) << 33)
+            g_capture.failed = 1;
+        *(volatile relocation_unaligned_word *)address = value;
+        return;
+    }
+    g_capture.pending_resolver = 0;
+    if (g_capture.resolver_count == g_capture.resolver_capacity) {
+        g_capture.failed = 1;
+        return;
+    }
+    g_capture.resolvers[g_capture.resolver_count++] =
+        (struct dlfrz_image_resolver){
+            .slot = (uint64_t)(uintptr_t)address,
+            .function = function,
+            .addend = value - STARTUP_RESOLVER_RESULT,
+        };
+}
+
+static void startup_capture_fail(const char *reason)
+    __attribute__((noreturn));
+static void startup_capture_fail(const char *reason)
+{
+    ldr_err("no startup image", reason);
+    _exit(127);
+}
+
+/* Memory for building the image, which is never part of it. */
+static void *startup_scratch(size_t size)
+{
+    const int capturing = g_capture.active;
+    void *mapping;
+
+    g_capture.active = 0;
+    mapping = mmap(NULL, size ? size : 1, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    g_capture.active = capturing;
+    if (mapping == MAP_FAILED)
+        startup_capture_fail("out of memory");
+    return mapping;
+}
+
+static void startup_image_write(int fd, const void *data, size_t size)
+{
+    const uint8_t *bytes = data;
+
+    while (size != 0) {
+        ssize_t count = write(fd, bytes, size);
+
+        if (count < 0 && loader_errno_value() == EINTR)
+            continue;
+        if (count <= 0)
+            startup_capture_fail("cannot write");
+        bytes += count;
+        size -= (size_t)count;
+    }
+}
+
+static int startup_bytes_are_zero(const uint8_t *bytes, size_t size)
+{
+    for (size_t i = 0; i < size; i++)
+        if (bytes[i] != 0)
+            return 0;
+    return 1;
+}
+
+enum startup_page_kind {
+    STARTUP_PAGE_SAVED,   /* contents are in the image                 */
+    STARTUP_PAGE_ZERO,
+    STARTUP_PAGE_PAYLOAD, /* the embedded ELF file has the same bytes  */
+};
+
+/* A separate mapping has to be worth this many pages. */
+#define STARTUP_RUN_PAGES 16U
+
+struct startup_image_builder {
+    struct dlfrz_image_region *regions;
+    size_t region_count;
+    size_t region_capacity;
+    uint64_t data_offset;      /* file offset of the next saved page */
+    size_t page_size;
+};
+
+/* The embedded file's page which PAGE would be mapped from, if its contents
+ * are what the object's segment holds there. */
+static uint64_t startup_payload_page(const struct loaded_obj *obj,
+                                     uintptr_t page, size_t page_size)
+{
+    for (size_t i = 0; i < obj->phdr_num; i++) {
+        const ElfW(Phdr) *load = &obj->phdr[i];
+        uint64_t start = obj->base + load->p_vaddr;
+        uint64_t end = start + load->p_filesz;
+        uint64_t offset;
+        uint64_t low;
+        uint64_t high;
+
+        if (load->p_type != PT_LOAD || load->p_filesz == 0 ||
+            page + page_size <= start || page >= end)
+            continue;
+        /* Bytes past the segment's file contents are zero in memory only if
+         * the program can use them. */
+        if (page + page_size > end && load->p_memsz > load->p_filesz)
+            return 0;
+        offset = (uint64_t)(uintptr_t)obj->elf - (uintptr_t)g_frozen_mem +
+                 g_frozen_mem_foff + load->p_offset + (page - start);
+        if ((offset & (page_size - 1)) != 0 ||
+            offset < g_frozen_mem_foff ||
+            page - start + load->p_offset + page_size > obj->elf_size)
+            return 0;
+        low = page > start ? page : start;
+        high = page + page_size < end ? page + page_size : end;
+        if (memcmp((const void *)(uintptr_t)low,
+                   g_frozen_mem + (offset - g_frozen_mem_foff) + (low - page),
+                   (size_t)(high - low)) != 0)
+            return 0;
+        return offset;
+    }
+    return 0;
+}
+
+static void startup_add_region(struct startup_image_builder *builder,
+                               uint64_t start, uint64_t size,
+                               uint64_t file_offset, uint32_t protection,
+                               uint32_t flags)
+{
+    struct dlfrz_image_region *last = builder->region_count
+        ? &builder->regions[builder->region_count - 1] : NULL;
+
+    if (last && last->start + last->size == start &&
+        last->protection == protection && last->flags == flags &&
+        (file_offset ? last->file_offset != 0 &&
+                           last->file_offset + last->size == file_offset
+                     : last->file_offset == 0)) {
+        last->size += size;
+        return;
+    }
+    if (builder->region_count == builder->region_capacity)
+        startup_capture_fail("too many mappings");
+    builder->regions[builder->region_count++] = (struct dlfrz_image_region){
+        .start = start,
+        .size = size,
+        .file_offset = file_offset,
+        .protection = protection,
+        .flags = flags,
+    };
+}
+
+/* Describe [start, end), whose pages all have the same protection. */
+static void startup_describe_memory(struct startup_image_builder *builder,
+                                    const struct loaded_obj *obj,
+                                    uintptr_t start, uintptr_t end,
+                                    uint32_t protection)
+{
+    const size_t page_size = builder->page_size;
+    const size_t count = (end - start) / page_size;
+    uint8_t *kinds = startup_scratch(count);
+    uint32_t flags = 0;
+
+    if (obj == &g_target_tunable_service)
+        flags |= DLFRZ_IMAGE_REGION_CPU;
+    if (obj && (protection & PROT_EXEC) && obj->gnu_property_feature_1_seen &&
+        (obj->gnu_property_feature_1 &
+         DLFRZ_GNU_PROPERTY_AARCH64_FEATURE_1_BTI) != 0)
+        flags |= DLFRZ_IMAGE_REGION_BTI;
+
+    for (size_t i = 0; i < count; i++) {
+        uintptr_t page = start + i * page_size;
+
+        if (obj && startup_payload_page(obj, page, page_size))
+            kinds[i] = STARTUP_PAGE_PAYLOAD;
+        else if (startup_bytes_are_zero((const uint8_t *)page, page_size))
+            kinds[i] = STARTUP_PAGE_ZERO;
+        else
+            kinds[i] = STARTUP_PAGE_SAVED;
+    }
+    for (size_t i = 0; i < count;) {
+        size_t run = i + 1;
+
+        while (run < count && kinds[run] == kinds[i])
+            run++;
+        if (run - i < STARTUP_RUN_PAGES && run - i != count &&
+            kinds[i] != STARTUP_PAGE_SAVED &&
+            ((i > 0 && kinds[i - 1] == STARTUP_PAGE_SAVED) ||
+             (run < count && kinds[run] == STARTUP_PAGE_SAVED)))
+            memset(kinds + i, STARTUP_PAGE_SAVED, run - i);
+        i = run;
+    }
+    for (size_t i = 0; i < count; i++) {
+        uintptr_t page = start + i * page_size;
+        uint64_t offset = 0;
+
+        if (kinds[i] == STARTUP_PAGE_PAYLOAD) {
+            offset = startup_payload_page(obj, page, page_size);
+        } else if (kinds[i] == STARTUP_PAGE_SAVED) {
+            offset = builder->data_offset;
+            builder->data_offset += page_size;
+        }
+        startup_add_region(builder, page, page_size, offset, protection,
+                           flags);
+    }
+    munmap(kinds, count);
+}
+
+/* Describe everything mapped within the reserved spans. */
+static void startup_describe_mappings(struct startup_image_builder *builder,
+                                      const struct startup_span *spans,
+                                      size_t span_count, int nobj)
+{
+    enum { MAPS_CAPACITY = 16 << 20 };
+    char *text = startup_scratch(MAPS_CAPACITY);
+    size_t length = 0;
+    int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+
+    if (fd < 0)
+        startup_capture_fail("cannot read /proc/self/maps");
+    for (;;) {
+        ssize_t count = read(fd, text + length, MAPS_CAPACITY - 1 - length);
+
+        if (count < 0 && loader_errno_value() == EINTR)
+            continue;
+        if (count < 0 || length == MAPS_CAPACITY - 1)
+            startup_capture_fail("cannot read /proc/self/maps");
+        if (count == 0)
+            break;
+        length += (size_t)count;
+    }
+    close(fd);
+    text[length] = '\0';
+
+    for (char *line = text; *line;) {
+        char *next = strchr(line, '\n');
+        char *cursor;
+        uint64_t start = strtoull(line, &cursor, 16);
+        uint64_t end = *cursor == '-' ? strtoull(cursor + 1, &cursor, 16) : 0;
+        uint32_t protection = 0;
+
+        if (end <= start || *cursor != ' ' || !next)
+            startup_capture_fail("unknown /proc/self/maps format");
+        if (cursor[1] == 'r')
+            protection |= PROT_READ;
+        if (cursor[2] == 'w')
+            protection |= PROT_WRITE;
+        if (cursor[3] == 'x')
+            protection |= PROT_EXEC;
+        line = next + 1;
+        if (!(protection & PROT_READ))
+            continue;
+        for (size_t i = 0; i < span_count; i++) {
+            uint64_t low = spans[i].start > start ? spans[i].start : start;
+            uint64_t high = spans[i].start + spans[i].size;
+
+            if (high > end)
+                high = end;
+            /* Split at object boundaries: neighbours differ in source. */
+            while (low < high) {
+                const struct loaded_obj *obj = NULL;
+                uint64_t stop = high;
+
+                for (int j = -1; j < nobj; j++) {
+                    const struct loaded_obj *candidate = j < 0
+                        ? &g_target_tunable_service : &g_all_objs[j];
+                    uint64_t first = (uint64_t)(uintptr_t)
+                        candidate->runtime_reservation;
+                    uint64_t last = first +
+                        candidate->runtime_reservation_size;
+
+                    if (first == last)
+                        continue;
+                    if (low >= first && low < last) {
+                        obj = candidate;
+                        if (last < stop)
+                            stop = last;
+                    } else if (first > low && first < stop) {
+                        stop = first;
+                    }
+                }
+                startup_describe_memory(builder, obj, (uintptr_t)low,
+                                        (uintptr_t)stop, protection);
+                low = stop;
+            }
+        }
+    }
+    munmap(text, MAPS_CAPACITY);
+}
+
+/* List every object's range, and the arena. */
+static size_t startup_list_spans(struct startup_span *spans, int nobj,
+                                 uintptr_t arena_end)
+{
+    size_t count = 0;
+
+    for (int i = 0; i < nobj; i++)
+        spans[count++] = (struct startup_span){
+            (uint64_t)(uintptr_t)g_all_objs[i].runtime_reservation,
+            g_all_objs[i].runtime_reservation_size,
+        };
+    spans[count++] = (struct startup_span){
+        DLFRZ_IMAGE_ARENA_START, arena_end - DLFRZ_IMAGE_ARENA_START,
+    };
+    return count;
+}
+
+/* List the parts of the loader's variables which are not all zero. */
+static size_t startup_describe_state(struct dlfrz_image_region *state,
+                                     size_t capacity)
+{
+    static const size_t grain = 512;
+    const struct {
+        uint8_t *start;
+        uint8_t *end;
+        int zeroed;            /* already zero in a new process */
+    } ranges[] = {
+        { dlfrz_loader_data_start, dlfrz_loader_data_end, 0 },
+        { dlfrz_loader_bss_start, dlfrz_loader_bss_end, 1 },
+    };
+    size_t count = 0;
+
+    for (size_t r = 0; r < sizeof(ranges) / sizeof(ranges[0]); r++) {
+        uint64_t previous_end = 0;
+
+        for (uint8_t *at = ranges[r].start; at < ranges[r].end;) {
+            size_t size = (size_t)(ranges[r].end - at);
+            uint64_t address = (uint64_t)(uintptr_t)at;
+
+            if (size > grain)
+                size = grain;
+            at += size;
+            if (ranges[r].zeroed &&
+                startup_bytes_are_zero((const uint8_t *)(uintptr_t)address,
+                                       size))
+                continue;
+            if (previous_end && address - previous_end <= 8 * grain) {
+                state[count - 1].size = address + size -
+                                        state[count - 1].start;
+            } else {
+                if (count == capacity)
+                    startup_capture_fail("too much loader state");
+                state[count++] = (struct dlfrz_image_region){
+                    .start = address, .size = size,
+                };
+            }
+            previous_end = address + size;
+        }
+    }
+    return count;
+}
+
+/* Ask the target interpreter for every tunable's compiled default.  Nothing
+ * says how many there are, so do it in a child: past the end of the table
+ * lies other data and then unmapped memory. */
+static void startup_save_tunables(void)
+{
+    struct saved_tunable *saved;
+    size_t size = sizeof(g_saved_tunables);
+    int status;
+    long child;
+    long waited;
+
+    saved = (struct saved_tunable *)arch_raw_syscall6(
+        SYS_mmap, 0, (long)size, PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (raw_syscall_failed((long)saved))
+        startup_capture_fail("out of memory");
+    child = arch_raw_syscall5(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+    if (child < 0)
+        startup_capture_fail("cannot fork");
+    if (child == 0) {
+        for (int id = 0; id < SAVED_TUNABLE_MAX; id++) {
+            static const uint8_t no_string[sizeof(void *)];
+            uint8_t first[sizeof(saved->value)];
+            uint8_t second[sizeof(saved->value)];
+            size_t width = sizeof(first);
+
+            memset(first, 0, sizeof(first));
+            memset(second, 0xff, sizeof(second));
+            if (g_target_tunable_is_initialized &&
+                g_target_tunable_is_initialized((enum target_tunable_id)id))
+                continue;
+            g_target_tunable_get_val((enum target_tunable_id)id, first,
+                                     target_tunable_callback_abort);
+            g_target_tunable_get_val((enum target_tunable_id)id, second,
+                                     target_tunable_callback_abort);
+            /* Only the bytes it wrote are the same in both. */
+            while (width > 0 && first[width - 1] == 0 &&
+                   second[width - 1] == 0xff)
+                width--;
+            /* A string must not point into the interpreter. */
+            if (memcmp(first, second, width) != 0 ||
+                (width > sizeof(uint64_t) &&
+                 memcmp(first, no_string, sizeof(no_string)) != 0))
+                continue;
+            memcpy(saved[id].value, first, width);
+            saved[id].width = (uint8_t)width;
+        }
+        _exit(0);
+    }
+    do {
+        waited = arch_raw_syscall4(SYS_wait4, child, (long)&status, 0, 0);
+    } while (waited == -EINTR);
+    if (saved[0].width == 0)
+        startup_capture_fail("tunables");
+    memcpy(g_saved_tunables, saved, size);
+    g_saved_tunables_ready = 1;
+    (void)munmap(saved, size);
+}
+
+/* Forget what describes this process rather than the program. */
+static void startup_forget_process(void)
+{
+    g_relocation_definition_table = &g_relocation_definition_cache_initial_table;
+    g_cache_epoch = UINT_MAX;
+    clear_resolution_caches();
+    dl_gnu_cache_snapshot_reset();
+    memset(g_frozen_interp_export_cache, 0,
+           sizeof(g_frozen_interp_export_cache));
+    g_kernel_sysinfo_ehdr = 0;
+    g_glibc_vdso_clock = NULL;
+    memset(g_glibc_vdso_more, 0, sizeof(g_glibc_vdso_more));
+    if (!g_is_musl_runtime)
+        publish_rtld_kernel_parameters(g_glibc_off);
+    g_fake_stack_chk_guard = 0;
+    g_fake_pointer_chk_guard = 0;
+    g_fake_libc_stack_end = NULL;
+    g_fake_dl_argv = NULL;
+    g_loader_errno = 0;
+}
+
+static uint32_t startup_required_isa(int nobj)
+{
+    uint32_t needed = 0;
+
+#if defined(__x86_64__)
+    if (!g_is_musl_runtime && g_glibc_minor >= 33)
+        for (int i = 0; i < nobj; i++)
+            if (g_all_objs[i].visible)
+                needed |= g_all_objs[i].x86_isa_1_needed;
+#else
+    (void)nobj;
+#endif
+    return needed;
+}
+
+/* Finish everything which any process running this program would repeat, and
+ * write the result out. */
+static void startup_capture_finish(const struct startup_plan *plan)
+    __attribute__((noreturn));
+static void startup_capture_finish(const struct startup_plan *plan)
+{
+    enum { REGION_CAPACITY = 1 << 16, STATE_CAPACITY = 4096 };
+    const int nobj = plan->nobj;
+    struct startup_capture capture;
+    struct startup_image_builder builder;
+    struct dlfrz_image_header header;
+    struct startup_span *spans;
+    struct dlfrz_image_region *state;
+    uint8_t *tables;
+    size_t span_count;
+    size_t state_count;
+    size_t used;
+
+    if (!dlfrz_loader_data_start || !dlfrz_loader_bss_start ||
+        (uint64_t)(uintptr_t)g_frozen_mem >= DLFRZ_IMAGE_ARENA_START)
+        startup_capture_fail("unsupported layout");
+#if defined(__x86_64__)
+    if (!g_is_musl_runtime) {
+        if (initialize_target_x86_cpu_features(-1) < 0 ||
+            !x86_prepare_target_cet_request())
+            startup_capture_fail("CPU initialization");
+        /* The results stay valid wherever the processor is the same. */
+        x86_identify_processor(&g_saved_processor);
+    }
+#endif
+    if (!g_is_musl_runtime)
+        startup_save_tunables();
+    if (assign_static_tls(g_all_objs, nobj) < 0)
+        startup_capture_fail("thread-local storage");
+    startup_relocate_static(plan);
+    if (startup_initialize_lazy_plt(g_all_objs, nobj) < 0)
+        startup_capture_fail("lazy PLT");
+    runtime_loader_publish_startup_graph(nobj);
+    if (locate_process_objects(g_all_objs, nobj) < 0)
+        startup_capture_fail("libc variables");
+
+    /* Every slot has at most one resolver. */
+    for (int i = 0; i < nobj; i++)
+        g_capture.resolver_capacity += g_all_objs[i].rela_count +
+                                       g_all_objs[i].jmprel_count;
+    g_capture.resolvers = startup_scratch(
+        g_capture.resolver_capacity * sizeof(*g_capture.resolvers));
+    g_capture.recording = 1;
+    startup_relocate_resolvers(plan);
+    if (g_capture.pending_resolver)
+        g_capture.failed = 1;
+    if (g_capture.failed)
+        startup_capture_fail("unsupported program");
+    for (int i = 0; i < nobj; i++)
+        if (!g_all_objs[i].final_protections_pending)
+            publish_dynamic_addresses(&g_all_objs[i]);
+
+    startup_forget_process();
+    capture = g_capture;
+    memset(&g_capture, 0, sizeof(g_capture));
+
+    memset(&header, 0, sizeof(header));
+    memset(&builder, 0, sizeof(builder));
+    memcpy(header.magic, DLFRZ_IMAGE_MAGIC, sizeof(header.magic));
+    header.version = DLFRZ_IMAGE_VERSION;
+    header.object_count = (uint32_t)nobj;
+    header.file_offset = capture.file_offset;
+    memcpy(header.seed, capture.seed, sizeof(header.seed));
+    header.payload_vaddr = (uint64_t)(uintptr_t)g_frozen_mem;
+    header.payload_foff = g_frozen_mem_foff;
+    header.page_size = g_page_size;
+    header.required_isa = startup_required_isa(nobj);
+#if defined(__x86_64__)
+    header.legacy_cet = !g_is_musl_runtime &&
+        !g_x86_cet_contract.stable_shstk_abi &&
+        g_x86_cet_contract.active_shstk_witness;
+#endif
+    if (!g_is_musl_runtime) {
+        header.cache_path_size = (uint32_t)strlen(g_glibc_cache_path) + 1;
+        header.preload_path_size = (uint32_t)strlen(g_glibc_preload_path) + 1;
+    }
+
+    /* Page contents follow the tables, whose size is known only afterwards.
+     * Describe with offsets from zero, then move them. */
+    spans = startup_scratch(((size_t)nobj + 1) * sizeof(*spans));
+    span_count = startup_list_spans(spans, nobj, capture.arena_next);
+    builder.page_size = (size_t)g_page_size;
+    builder.region_capacity = REGION_CAPACITY;
+    builder.regions = startup_scratch(REGION_CAPACITY *
+                                      sizeof(*builder.regions));
+    /* An offset no payload page can have, to recognize saved pages by. */
+    builder.data_offset = UINT64_C(1) << 62;
+    startup_describe_mappings(&builder, spans, span_count, nobj);
+    state = startup_scratch(STATE_CAPACITY * sizeof(*state));
+    state_count = startup_describe_state(state, STATE_CAPACITY);
+
+    header.region_count = (uint32_t)builder.region_count;
+    header.state_count = (uint32_t)state_count;
+    header.resolver_count = (uint32_t)capture.resolver_count;
+    header.table_size = sizeof(header) +
+        builder.region_count * sizeof(*builder.regions) +
+        state_count * sizeof(*state) +
+        capture.resolver_count * sizeof(*capture.resolvers) +
+        header.cache_path_size + header.preload_path_size;
+    header.table_size = (header.table_size + 7) & ~UINT64_C(7);
+    {
+        uint64_t page_offset = capture.file_offset + header.table_size;
+        uint64_t state_offset;
+        uint64_t moved;
+
+        for (size_t i = 0; i < state_count; i++) {
+            state[i].file_offset = page_offset;
+            page_offset += state[i].size;
+        }
+        state_offset = page_offset;
+        page_offset = (page_offset + g_page_size - 1) &
+                      ~(uint64_t)(g_page_size - 1);
+        moved = page_offset - (UINT64_C(1) << 62);
+        for (size_t i = 0; i < builder.region_count; i++)
+            if (builder.regions[i].file_offset >= UINT64_C(1) << 62)
+                builder.regions[i].file_offset += moved;
+        header.file_size = builder.data_offset + moved - capture.file_offset;
+
+        tables = startup_scratch((size_t)header.table_size);
+        used = sizeof(header);
+#define STARTUP_TABLE(data, size) do {                                       \
+            memcpy(tables + used, (data), (size));                           \
+            used += (size);                                                  \
+        } while (0)
+        STARTUP_TABLE(builder.regions,
+                      builder.region_count * sizeof(*builder.regions));
+        STARTUP_TABLE(state, state_count * sizeof(*state));
+        STARTUP_TABLE(capture.resolvers,
+                      capture.resolver_count * sizeof(*capture.resolvers));
+        STARTUP_TABLE(g_glibc_cache_path, header.cache_path_size);
+        STARTUP_TABLE(g_glibc_preload_path, header.preload_path_size);
+#undef STARTUP_TABLE
+        memcpy(tables, &header, sizeof(header));
+        header.checksum = startup_image_checksum(
+            (const struct dlfrz_image_header *)tables);
+        memcpy(tables, &header, sizeof(header));
+        startup_image_write(capture.fd, tables, (size_t)header.table_size);
+        for (size_t i = 0; i < state_count; i++)
+            startup_image_write(capture.fd,
+                                (const void *)(uintptr_t)state[i].start,
+                                (size_t)state[i].size);
+        startup_image_write(capture.fd, startup_scratch((size_t)g_page_size),
+                            (size_t)(page_offset - state_offset));
+        for (size_t i = 0; i < builder.region_count; i++)
+            if (builder.regions[i].file_offset >= page_offset)
+                startup_image_write(
+                    capture.fd,
+                    (const void *)(uintptr_t)builder.regions[i].start,
+                    (size_t)builder.regions[i].size);
+    }
+    _exit(0);
+}
+
+/* Whether this process can start from the image.  Changes nothing. */
+static int startup_image_fits(const struct dlfrz_image_header *header,
+                              uint64_t available, const uint8_t *mem,
+                              uint64_t mem_foff, const uint8_t seed[16],
+                              const char *cache_path,
+                              const char *preload_path, char **envp)
+{
+    uint64_t page_size;
+    const char *debug = getenv("DLFREEZE_DEBUG");
+    const char *perf = getenv("DLFREEZE_PERF");
+
+    (void)available;
+    if (header->payload_vaddr != (uint64_t)(uintptr_t)mem ||
+        header->payload_foff != mem_foff ||
+        memcmp(header->seed, seed, sizeof(header->seed)) != 0 ||
+        !direct_page_size_from_auxv(envp, &page_size) ||
+        page_size != header->page_size ||
+        get_auxval(envp, AT_SECURE) != 0 ||
+        get_auxval(envp, AT_RANDOM) == 0 ||
+        (debug && debug[0] && debug[0] != '0') ||
+        (perf && perf[0] && perf[0] != '0') ||
+        unsupported_direct_loader_environment(envp))
+        return 0;
+#if defined(__x86_64__)
+    if (header->required_isa != 0 &&
+        (header->required_isa & ~x86_host_isa_1()) != 0)
+        return 0;
+    if (header->legacy_cet &&
+        (x86_supported_cet_features() &
+         DLFRZ_GNU_PROPERTY_X86_FEATURE_1_SHSTK) != 0)
+        return 0;
+#endif
+    return !cache_path ||
+           (!unsupported_glibc_direct_loader_environment(envp) &&
+            glibc_system_preload_state(preload_path) == 0 &&
+            dl_gnu_cache_tunables_state(cache_path, 0) == 0);
+}
+
+/* Nearly all of a small writable segment is written during startup.  Copying
+ * it at once costs less than a fault for every page. */
+#define STARTUP_POPULATE_MAX (UINT64_C(64) << 10)
+
+static int startup_read_state(int fd, const struct dlfrz_image_region *state,
+                              size_t count)
+{
+    while (count != 0) {
+        struct iovec parts[64];
+        size_t batch = count < 64 ? count : 64;
+        ssize_t wanted = 0;
+
+        /* The parts are adjacent in the file. */
+        for (size_t i = 0; i < batch; i++) {
+            parts[i].iov_base = (void *)(uintptr_t)state[i].start;
+            parts[i].iov_len = (size_t)state[i].size;
+            wanted += (ssize_t)state[i].size;
+        }
+        if (preadv(fd, parts, (int)batch, (off_t)state[0].file_offset) !=
+                wanted)
+            return -1;
+        state += batch;
+        count -= batch;
+    }
+    return 0;
+}
+
+static int startup_map_region(const struct dlfrz_image_region *region,
+                              int fd, uintptr_t hwcap2)
+{
+    int protection = (int)region->protection;
+    int flags = MAP_PRIVATE | MAP_FIXED_NOREPLACE;
+    void *mapping;
+
+#if defined(__aarch64__)
+    if ((region->flags & DLFRZ_IMAGE_REGION_BTI) &&
+        (hwcap2 & DLFRZ_AARCH64_HWCAP2_BTI) != 0)
+        protection |= PROT_BTI;
+#else
+    (void)hwcap2;
+#endif
+    if (!region->file_offset)
+        flags |= MAP_ANONYMOUS;
+    else if ((protection & PROT_WRITE) &&
+             region->size <= STARTUP_POPULATE_MAX)
+        flags |= MAP_POPULATE;
+    mapping = mmap((void *)(uintptr_t)region->start, (size_t)region->size,
+                   protection, flags, region->file_offset ? fd : -1,
+                   (off_t)region->file_offset);
+    if (mapping == (void *)(uintptr_t)region->start)
+        return 0;
+    /* Kernels before 4.17 take the address as a mere hint. */
+    if (mapping != MAP_FAILED)
+        (void)munmap(mapping, (size_t)region->size);
+    return -1;
+}
+
+#ifndef MADV_WIPEONFORK
+#define MADV_WIPEONFORK 18
+#endif
+
+/* Make the word which tells a forked child apart, so that loader locks need
+ * no system call.  An emulator may accept any advice without acting on it:
+ * one which also accepts this advice for file pages, where the kernel must
+ * refuse it, is not to be trusted. */
+static volatile uint32_t *startup_fork_cookie(const void *file_page)
+{
+    volatile uint32_t *cookie;
+    const size_t size = (size_t)g_page_size;
+
+    if (arch_raw_syscall3(SYS_madvise, (long)page_floor(
+                              (uint64_t)(uintptr_t)file_page),
+                          (long)size, MADV_WIPEONFORK) != -EINVAL)
+        return NULL;
+    cookie = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if ((void *)cookie == MAP_FAILED)
+        return NULL;
+    if (arch_raw_syscall3(SYS_madvise, (long)cookie, (long)size,
+                          MADV_WIPEONFORK) != 0) {
+        (void)munmap((void *)cookie, size);
+        return NULL;
+    }
+    *cookie = DLFRZ_RUNTIME_FORK_COOKIE;
+    return cookie;
+}
+
+int loader_start_image(const struct dlfrz_image_header *header,
+                       uint64_t available, const uint8_t seed[16],
+                       const uint8_t *mem, uint64_t mem_foff, int fd,
+                       int argc, char **argv, char **envp)
+{
+    const struct dlfrz_image_region *regions;
+    const struct dlfrz_image_region *state;
+    const struct dlfrz_image_resolver *resolvers;
+    const char *cache_path = NULL;
+    const char *preload_path = NULL;
+    uintptr_t hwcap2 = get_auxval(envp, AT_HWCAP2);
+    uintptr_t *initial_sp = validated_initial_stack(argc, argv, envp);
+    uint64_t expected;
+    size_t mapped = 0;
+
+    if (!dlfrz_loader_data_start || !initial_sp ||
+        available < sizeof(*header) ||
+        memcmp(header->magic, DLFRZ_IMAGE_MAGIC, sizeof(header->magic)) ||
+        header->version != DLFRZ_IMAGE_VERSION ||
+        header->object_count == 0 || header->object_count > MAX_TOTAL_OBJS ||
+        header->table_size > available || (header->table_size & 7) != 0)
+        return -1;
+    expected = sizeof(*header) +
+        header->region_count * (uint64_t)sizeof(*regions) +
+        header->state_count * (uint64_t)sizeof(*state) +
+        header->resolver_count * (uint64_t)sizeof(*resolvers) +
+        header->cache_path_size + (uint64_t)header->preload_path_size;
+    if (((expected + 7) & ~UINT64_C(7)) != header->table_size ||
+        startup_image_checksum(header) != header->checksum)
+        return -1;
+    regions = (const struct dlfrz_image_region *)(header + 1);
+    state = regions + header->region_count;
+    resolvers = (const struct dlfrz_image_resolver *)(
+        state + header->state_count);
+    if (header->cache_path_size != 0) {
+        cache_path = (const char *)(resolvers + header->resolver_count);
+        preload_path = cache_path + header->cache_path_size;
+    }
+    if (!startup_image_fits(header, available, mem, mem_foff, seed,
+                            cache_path, preload_path, envp))
+        return -1;
+
+    for (; mapped < header->region_count; mapped++)
+        if (!(regions[mapped].flags & DLFRZ_IMAGE_REGION_CPU) &&
+            startup_map_region(&regions[mapped], fd, hwcap2) < 0)
+            goto unmap;
+
+    /* From here on this file's variables belong to the prepared program. */
+    if (startup_read_state(fd, state, header->state_count) < 0) {
+        ldr_msg("dlfreeze-loader: cannot read the startup image\n");
+        _exit(127);
+    }
+
+    g_startup_image = header;
+    g_frozen_srcfd = -1;
+    g_frozen_source_flags = 0;
+    if (enter_startup_process(argc, argv, envp, 1) < 0)
+        _exit(127);
+    g_runtime_loader_fork_cookie = startup_fork_cookie(header);
+    if (!g_is_musl_runtime) {
+        if (g_kernel_minsigstksz == 0)
+            g_kernel_minsigstksz = glibc_legacy_minsigstksz();
+        glibc_vdso_refresh();
+        publish_rtld_kernel_parameters(g_glibc_off);
+#if defined(__x86_64__)
+        int prepared = 1;
+
+        if (!x86_processor_is_saved()) {
+            for (size_t i = 0; prepared && i < header->region_count; i++)
+                if (regions[i].flags & DLFRZ_IMAGE_REGION_CPU)
+                    prepared = startup_map_region(&regions[i], fd,
+                                                  hwcap2) == 0;
+            prepared = prepared && run_target_x86_cpu_features() == 0;
+        }
+        if (!prepared || !x86_prepare_target_cet_request()) {
+            ldr_msg("dlfreeze-loader: target x86 CPU initialization "
+                    "failed\n");
+            _exit(127);
+        }
+#endif
+    }
+    (void)close(fd);
+    {
+        struct loader_readonly_snapshot no_snapshot = {0};
+        struct startup_plan plan = {
+            .nobj = (int)header->object_count,
+            .restored = 1,
+            .fixup_snapshot = &no_snapshot,
+            .resolvers = resolvers,
+            .resolver_count = header->resolver_count,
+            .handoff_fd = -1,
+            .initial_sp = initial_sp,
+            .argc = argc,
+            .argv = argv,
+            .envp = envp,
+        };
+
+        (void)start_prepared_program(&plan);
+    }
+    _exit(127);
+
+unmap:
+    while (mapped > 0) {
+        mapped--;
+        if (!(regions[mapped].flags & DLFRZ_IMAGE_REGION_CPU))
+            (void)munmap((void *)(uintptr_t)regions[mapped].start,
+                         (size_t)regions[mapped].size);
+    }
+    return -1;
+}
+
+static int loader_run_impl(const uint8_t *mem, uint64_t mem_foff, int srcfd,
+                           uint32_t source_flags,
+                           volatile uint32_t *runtime_fork_cookie,
+                           const struct dlfrz_lib_meta *metas,
+                           const struct dlfrz_entry *entries,
+                           const char *strtab,
+                           uint32_t num_entries,
+                           const uint32_t *runtime_fixups,
+                           uint32_t runtime_fixup_count,
+                           int handoff_fd,
+                           int argc, char **argv, char **envp)
+{
+    struct loader_readonly_snapshot runtime_fixup_snapshot = {0};
+    struct prelinked_relocation_phase_plan runtime_phase_plan = {0};
+    const uint32_t *admitted_runtime_fixups = NULL;
+    uintptr_t *initial_sp;
+
+    /* A supervised failure before handoff is an internal choice to retry the
+     * exact embedded ELF files through their native loader.  Keep that
+     * speculative attempt silent unless the caller explicitly enables debug;
+     * strict/in-process runs have no handoff fd, and terminal or application
+     * handoff explicitly re-enables diagnostics before anything externally
+     * visible can fail. */
+    g_loader_diagnostics_suppressed = handoff_fd >= 0;
+
+    /* A direct attempt starts with no target-visible namespace.  The graph
+     * is published exactly once below, after ordinary/COPY relocation and
+     * before the first target resolver can enter a dlfcn shim. */
+    runtime_atomic_store32(&g_runtime_loader_phase,
+                           RUNTIME_LOADER_PHASE_RESET);
+    runtime_atomic_store32(&g_startup_lazy_plt_dispatch_count, 0);
+    runtime_atomic_store_pointer(&g_runtime_loader_lock.owner, 0);
+    runtime_atomic_store32(&g_runtime_loader_lock.nested, 0);
+    runtime_atomic_store32(&g_runtime_loader_lock.wake_sequence, 0);
+    runtime_atomic_store32(&g_runtime_loader_lock.waiters, 0);
+    runtime_atomic_store32(&g_runtime_loader_lock.fork_generation, 0);
+    runtime_atomic_store32(&g_runtime_loader_lock.identity_mode,
+                           RUNTIME_LOCK_IDENTITY_TID);
+    runtime_atomic_store32(&g_runtime_loader_lock.process_id, 0);
+    g_runtime_loader_fork_cookie = runtime_fork_cookie;
+    g_nobj = 0;
+    g_is_musl_runtime = 0;
+    g_frozen_phdr_source_admitted = 0;
+    g_bootstrap_publication_boundary = 0;
+    memset(&g_bootstrap_introspection_obj, 0,
+           sizeof(g_bootstrap_introspection_obj));
+    dl_manifest_identity_index_release(
+        &g_dl_manifest_identity_index);
+
+    if (!loader_source_contract_is_valid(srcfd, source_flags))
+        return -1;
+    g_startup_mremap_disabled =
+        (source_flags & DLFRZ_SOURCE_MREMAP_DONTUNMAP) == 0;
+
+    g_target_tls_active = 0;
+    g_target_errno_ready = 0;
+    g_real_errno_location = NULL;
+    g_target_tunable_get_val = NULL;
+    g_target_tunable_is_initialized = NULL;
+    g_target_libc_early_init = NULL;
+    g_target_cxa_atexit = NULL;
+    g_target_glibc_start_main = NULL;
+    g_startup_main_obj = NULL;
+    g_glibc_start_main_interposed = 0;
+    g_target_malloc = NULL;
+    g_target_free = NULL;
+    g_target_malloc_unresolved = 0;
+    g_target_free_unresolved = 0;
+    g_target_pthread_key_create = NULL;
+    g_target_strerror = NULL;
+    g_target_dcgettext = NULL;
+    g_target_pthread_getspecific = NULL;
+    g_target_pthread_setspecific = NULL;
+    g_target_pthread_atfork = NULL;
+    g_target_register_atfork = NULL;
+    g_target_musl_init_libc = NULL;
+    g_target_musl_init_libc_done = 0;
+    g_target_musl_pthread_getattr_default_np = NULL;
+    g_target_musl_pthread_attr_getstacksize = NULL;
+    g_target_musl_pthread_attr_setstacksize = NULL;
+    g_target_musl_pthread_setattr_default_np = NULL;
+    g_target_musl_pthread_attr_destroy = NULL;
+    g_target_musl_startup_stack_size = 0;
+    g_target_musl_libc_obj = NULL;
+    g_target_glibc_libc_obj = NULL;
+    g_real_faccessat = NULL;
+    memset(&g_musl_contract, 0, sizeof(g_musl_contract));
+    dl_gnu_cache_snapshot_reset();
+    g_glibc_cache_path[0] = '\0';
+    g_glibc_preload_path[0] = '\0';
+    g_loader_errno = 0;
+    g_fake_libc_stack_end = NULL;
+    g_special_tab_ready = 0;
+    g_dladdr_virtual_symbol_count = 0;
+    memset(g_dladdr_virtual_symbols, 0,
+           sizeof(g_dladdr_virtual_symbols));
+    if (enter_startup_process(argc, argv, envp, 0) < 0)
+        return -1;
+    initial_sp = g_fake_libc_stack_end;
+
+    clear_resolution_caches();
+    gnu_unique_registry_reset();
+    gnu_loaded_name_registry_reset();
+    g_global_scope_count = 0;
+    memset(g_runtime_tls_fast, 0, sizeof(g_runtime_tls_fast));
+    g_init_order_count = 0;
+    g_fini_running = 0;
+    g_startup_exit_addr = 0;
+    g_glibc_off = NULL;
+    g_glibc_rtld_fixed = 0;
+    g_glibc_minor = -1;
+    g_glibc_abi_minor = -1;
+    memset(&g_glibc_getauxval_contract, 0,
+           sizeof(g_glibc_getauxval_contract));
+    g_glibc_getauxval_contract_ready = 0;
+#if defined(__x86_64__)
+    memset(&g_glibc_x86_cpu_contract, 0,
+           sizeof(g_glibc_x86_cpu_contract));
+    g_glibc_x86_cpu_contract_ready = 0;
+    memset(&g_x86_cet_contract, 0, sizeof(g_x86_cet_contract));
+    g_x86_cet_contract_ready = 0;
+    g_x86_cet_startup_intersection = 0;
+    g_x86_cet_requested_feature_1 = 0;
+    g_x86_cet_actual_feature_1 = 0;
+    g_x86_isa_1 = 0;
+#endif
+    g_glibc_legacy_rtld_active_offset = -1;
+    g_glibc_split_pthread = 0;
+    g_glibc_2_31 = 0;
+    g_glibc_dlfcn_hook_offset = -1;
+    g_glibc_find_object_offset = -1;
+    g_glibc_readonly_area_offset = -1;
+    g_glibc_layout_derived = 0;
+    g_glibc_rtld_active_sentinel = 0;
+    g_glibc_pthread_size = 0;
+    g_glibc_pthread_tid_off = 0;
+    g_glibc_pthread_list_off = 0;
+    g_glibc_clear_tid_protocol = GLIBC_CLEAR_TID_NONE;
+    g_glibc_pthread_clear_tid_off = 0;
+    g_glibc_pthread_initial_state = 0;
+    g_glibc_tcb_dtv_off = 0;
+#if defined(__aarch64__)
+    g_glibc_pthread_stackblock_size_off = 0;
+    g_glibc_aarch64_rseq_storage = GLIBC_AARCH64_RSEQ_NONE;
+    g_glibc_aarch64_private_rseq_off = 0;
+#endif
+#if defined(__x86_64__)
+    g_glibc_target_fpu_control = 0;
+    g_glibc_x86_pointer_guard_in_tcb = 0;
+    g_glibc_x86_private_rseq_off = 0;
+#endif
+    g_glibc_link_map_tls_dtor_off = 0;
+    g_glibc_has_link_map_tls_dtor_count = 0;
+    g_glibc_thread_contract_valid = 0;
+    g_musl_layout = NULL;
+    g_musl_libc_addr = 0;
+
+    if (g_capture.active) {
+        /* The bootstrap's copies are on its heap. */
+        struct dlfrz_lib_meta *saved_metas =
+            calloc(num_entries, sizeof(*metas));
+        struct dlfrz_entry *saved_entries =
+            calloc(num_entries, sizeof(*entries));
+        char *saved_strtab = calloc(1, g_capture.strtab_size);
+
+        if (!saved_metas || !saved_entries || !saved_strtab)
+            return -1;
+        memcpy(saved_metas, metas, num_entries * sizeof(*metas));
+        memcpy(saved_entries, entries, num_entries * sizeof(*entries));
+        memcpy(saved_strtab, strtab, g_capture.strtab_size);
+        metas = saved_metas;
+        entries = saved_entries;
+        strtab = saved_strtab;
+    }
+
+    int prelinked = -1;
+    for (uint32_t i = 0; i < num_entries; i++) {
+        int object_prelinked;
+
+        if (metas[i].flags & (LDR_FLAG_INTERP | LDR_FLAG_DLOPEN |
+                              LDR_FLAG_DATA))
+            continue;
+        object_prelinked =
+            (metas[i].flags & LDR_FLAG_PRELINKED) != 0;
+        if (prelinked < 0)
+            prelinked = object_prelinked;
+        else if (prelinked != object_prelinked) {
+            ldr_err("mixed pre-linked object metadata", NULL);
+            return -1;
+        }
+    }
+    if (prelinked < 0) {
+        ldr_err("no startup objects in direct metadata", NULL);
+        return -1;
+    }
+
+    /* Runtime family is an ELF/content property.  The PT_INTERP pathname is
+     * deployment metadata and may legitimately be renamed, so admit a
+     * family only when exactly one validated private-layout detector accepts
+     * the embedded interpreter bytes. */
+    dlfrz_elf64_dyn_view_cache_begin();
+    const struct glibc_ver_offsets *glibc_off =
+        detect_glibc_offsets_from_interp(mem, mem_foff, entries, metas,
+                                         num_entries);
+    const struct dlfrz_musl_layout *musl_layout =
+        detect_musl_layout_from_interp(mem, mem_foff, entries, metas,
+                                       num_entries);
+    enum frozen_runtime runtime = FROZEN_RUNTIME_UNKNOWN;
+
+    if (glibc_off && !musl_layout)
+        runtime = FROZEN_RUNTIME_GLIBC;
+    else if (musl_layout && !glibc_off)
+        runtime = FROZEN_RUNTIME_MUSL;
+    if (runtime == FROZEN_RUNTIME_UNKNOWN) {
+        dlfrz_elf64_dyn_view_cache_end();
+        ldr_msg("dlfreeze: direct-load artifact is incompatible with this "
+                "runtime layout\n");
+        return -1;
+    }
+
+    int is_musl_runtime = runtime == FROZEN_RUNTIME_MUSL;
+    g_is_musl_runtime = is_musl_runtime;
+
+    if (runtime == FROZEN_RUNTIME_GLIBC) {
+        const char *unsupported_env =
+            unsupported_glibc_direct_loader_environment(envp);
+        int system_preload;
+
+        if (!embedded_glibc_config_paths(
+                mem, mem_foff, entries, metas, num_entries,
+                g_glibc_cache_path, g_glibc_preload_path)) {
+            dlfrz_elf64_dyn_view_cache_end();
+            ldr_msg("dlfreeze: target glibc configuration paths are "
+                    "missing or ambiguous\n");
+            return -1;
+        }
+
+        if (g_kernel_minsigstksz == 0)
+            g_kernel_minsigstksz = glibc_legacy_minsigstksz();
+        if (g_kernel_minsigstksz == 0) {
+            dlfrz_elf64_dyn_view_cache_end();
+            ldr_msg("dlfreeze: target glibc signal-stack parameter is "
+                    "unavailable\n");
+            return -1;
+        }
+
+        system_preload =
+            glibc_system_preload_state(g_glibc_preload_path);
+        if (system_preload != 0) {
+            dlfrz_elf64_dyn_view_cache_end();
+            ldr_msg(system_preload > 0
+                ? "dlfreeze: refusing direct load: nonempty system "
+                  "preload file: "
+                : "dlfreeze: refusing direct load: cannot inspect system "
+                  "preload file: ");
+            ldr_msg(g_glibc_preload_path);
+            ldr_msg("\n");
+            return -1;
+        }
+
+        if (!embedded_glibc_libc_release_matches(
+                mem, mem_foff, entries, metas, num_entries,
+                g_glibc_minor)) {
+            dlfrz_elf64_dyn_view_cache_end();
+            ldr_msg("dlfreeze: direct-load artifact has a glibc "
+                    "libc/interpreter release mismatch\n");
+            return -1;
+        }
+        dlfrz_elf64_dyn_view_cache_end();
+        {
+            int target_tunables = dl_gnu_cache_target_tunables_state(
+                g_glibc_cache_path);
+
+            if (target_tunables != 0) {
+                ldr_msg(target_tunables > 0
+                    ? "dlfreeze: refusing direct load: target glibc cache "
+                      "contains system-wide tunable overrides\n"
+                    : "dlfreeze: refusing direct load: target glibc cache "
+                      "extensions cannot be validated\n");
+                return -1;
+            }
+        }
+        if (unsupported_env) {
+            ldr_msg("dlfreeze: refusing direct load: nonempty ");
+            ldr_msg(unsupported_env);
+            ldr_msg(" is unsupported\n");
+            return -1;
+        }
+    } else {
+        dlfrz_elf64_dyn_view_cache_end();
+    }
+
+    /* Private libc layouts must be positively identified before mapping any
+     * target object.  Failure remains recoverable while the supervisor can
+     * launch the extraction-safe embedded ELF files with their native
+     * runtime. */
+    if (runtime == FROZEN_RUNTIME_MUSL) {
+        g_musl_layout = musl_layout;
+        uintptr_t random = get_auxval(envp, AT_RANDOM);
+
+        if (!random) {
+            ldr_msg("dlfreeze: target musl has no stack-guard entropy\n");
+            return -1;
+        }
+        select_musl_thread_layout(g_musl_layout);
+    }
+
+    struct crash_handler_state startup_crash_handlers;
+
+    ldr_memset(&startup_crash_handlers, 0, sizeof(startup_crash_handlers));
+
+    /* A partial installation must never leak into the target process. */
+    if (install_crash_handlers(&startup_crash_handlers) < 0) {
+        if (restore_crash_handlers(&startup_crash_handlers) < 0) {
+            ldr_msg("dlfreeze: cannot restore temporary debug signal handlers\n");
+            return -1;
+        }
+        ldr_dbg("[loader] debug crash handlers unavailable\n");
+    }
+
+#define RETURN_BEFORE_TARGET_TLS() do {                                      \
+        (void)restore_crash_handlers(&startup_crash_handlers);               \
+        return -1;                                                           \
+    } while (0)
+
+    /* Allocate fake _rtld_global / _rtld_global_ro for libc */
+    if (init_fake_rtld() < 0)
+        RETURN_BEFORE_TARGET_TLS();
+
+    if (glibc_off) {
+        g_glibc_off = glibc_off;
+    }
+
+    /* Save frozen image context early so VFS lookup repair can fall back
+     * to the original manifest before lazy dlopen initialization happens. */
+    g_frozen_mem         = mem;
+    g_frozen_mem_foff    = mem_foff;
+    g_frozen_srcfd       = srcfd;
+    g_frozen_source_flags = source_flags;
+    g_frozen_phdr_source_admitted =
+        (source_flags & (DLFRZ_SOURCE_EXACT_CLEAN_FILE |
+                         DLFRZ_SOURCE_MREMAP_DONTUNMAP)) != 0;
+    g_frozen_metas       = metas;
+    g_frozen_entries     = entries;
+    g_frozen_strtab      = strtab;
+    g_frozen_num_entries = num_entries;
+    if (!initialize_frozen_interp_dyn_view()) {
+        ldr_err("invalid frozen interpreter dynamic ABI", NULL);
+        RETURN_BEFORE_TARGET_TLS();
+    }
+
+    /* Initialize embedded data-file VFS (before any opens) */
+    if (vfs_init(mem, mem_foff, entries, strtab, num_entries) < 0) {
+        ldr_err("invalid or unrepresentable VFS manifest", NULL);
+        RETURN_BEFORE_TARGET_TLS();
+    }
+    if (dl_manifest_identity_index_build(
+            &g_dl_manifest_identity_index) < 0) {
+        ldr_err("invalid or unrepresentable runtime identity manifest",
+                NULL);
+        RETURN_BEFORE_TARGET_TLS();
+    }
+    /* Fake rtld storage and captured-VFS membership are now final.  Publish
+     * the unified table before relocation preflight so classification never
+     * repeats the linear override/stub/fake-object scans. */
+    if (build_special_table() < 0) {
+        ldr_err("special-symbol table capacity exhausted", NULL);
+        RETURN_BEFORE_TARGET_TLS();
+    }
+
+    struct dl_manifest_startup_owners startup_owners;
+    int nobj;
+
+    if (dl_manifest_startup_owners_build(
+            entries, metas, num_entries, &startup_owners) < 0) {
+        ldr_err("cannot index startup manifest objects", NULL);
+        RETURN_BEFORE_TARGET_TLS();
+    }
+    if (startup_owners.owner_count == 0) {
+        dl_manifest_startup_owners_release(&startup_owners);
+        ldr_err("no objects to load", NULL);
+        RETURN_BEFORE_TARGET_TLS();
+    }
+    if (startup_owners.owner_count > MAX_TOTAL_OBJS) {
+        dl_manifest_startup_owners_release(&startup_owners);
+        ldr_err("too many objects", NULL);
+        RETURN_BEFORE_TARGET_TLS();
+    }
+    nobj = (int)startup_owners.owner_count;
+
+    /* Use global object table so dlopen'd objects can extend it */
+    struct loaded_obj *objs = g_all_objs;
+    int idx_map[nobj];    /* idx_map[oi] = manifest index */
+    memset(objs, 0, nobj * sizeof(struct loaded_obj));
+
+    /* Preserve the pre-linker's object/TLS numbering for ordinary startup
+     * objects, then append dormant promoted closures. */
+    int oi = 0;
+    for (uint32_t i = 0; i < num_entries; i++) {
+        if (!startup_owners.is_owner[i])
+            continue;
+        if (metas[i].flags & LDR_FLAG_DLOPEN) continue;
+        if (!(metas[i].flags & LDR_FLAG_MAIN_EXE)) continue;
+        objs[oi].name  = dl_manifest_logical_name(entries, strtab, i);
+        objs[oi].flags = metas[i].flags;
+        objs[oi].frozen_manifest_index_plus_one = i + 1;
+        objs[oi].visible = 1;
+        idx_map[oi] = (int)i;
+        oi++;
+    }
+    for (uint32_t i = 0; i < num_entries; i++) {
+        if (!startup_owners.is_owner[i])
+            continue;
+        if (metas[i].flags & LDR_FLAG_DLOPEN) continue;
+        if (metas[i].flags & LDR_FLAG_MAIN_EXE) continue;
+        objs[oi].name  = dl_manifest_logical_name(entries, strtab, i);
+        objs[oi].flags = metas[i].flags;
+        objs[oi].frozen_manifest_index_plus_one = i + 1;
+        objs[oi].visible = 1;
+        idx_map[oi] = (int)i;
+        oi++;
+    }
+    for (uint32_t i = 0; i < num_entries; i++) {
+        if (!startup_owners.is_owner[i])
+            continue;
+        if (!(metas[i].flags & LDR_FLAG_DLOPEN)) continue;
+        objs[oi].name = dl_manifest_logical_name(entries, strtab, i);
+        objs[oi].flags = metas[i].flags;
+        objs[oi].frozen_manifest_index_plus_one = i + 1;
+        objs[oi].visible = 0;
+        objs[oi].deferred_relocation_phase = RELOC_PASS_IFUNC;
+        objs[oi].final_protections_pending = 1;
+        idx_map[oi] = (int)i;
+        oi++;
+    }
+    if (oi != nobj) {
+        dl_manifest_startup_owners_release(&startup_owners);
+        ldr_err("inconsistent startup object classification", NULL);
+        RETURN_BEFORE_TARGET_TLS();
+    }
+    dl_manifest_startup_owners_release(&startup_owners);
+
+    /* 2. Map all ordinary and promoted-dormant objects into memory at their
+     *    pre-assigned addresses.  Each range is reserved independently so
+     *    unpromoted manifest objects retain their later lazy-load ranges. */
+    ldr_dbg("[loader] mapping objects...\n");
+    if (reserve_address_range(metas, idx_map, objs, nobj) < 0) {
+        ldr_err("failed to reserve address range", NULL);
+        RETURN_BEFORE_TARGET_TLS();
+    }
+    for (int i = 0; i < nobj; i++) {
+        int mi = idx_map[i];
+        g_dl_metas[i] = metas[mi];
+        if (map_object(mem, mem_foff, srcfd, source_flags,
+                       &metas[mi], &entries[mi], &objs[i], 1) < 0)
+            RETURN_BEFORE_TARGET_TLS();
+        objs[i].map_start = objs[i].base + page_floor(metas[mi].vaddr_lo);
+        objs[i].map_end   = objs[i].base + metas[mi].vaddr_hi;
+        objs[i].map_contiguous = loaded_obj_mapping_is_contiguous(&objs[i]);
+        int unwind_status = discover_unwind_segments(&objs[i]);
+        if (unwind_status < 0) {
+            ldr_err(unwind_status == UNWIND_SEGMENT_BAD_EH_FRAME
+                        ? "malformed PT_GNU_EH_FRAME in"
+                        : "malformed PT_GNU_SFRAME in",
+                    objs[i].name);
+            RETURN_BEFORE_TARGET_TLS();
+        }
+        if (revalidate_loaded_gnu_properties(&objs[i]) < 0) {
+            ldr_err("malformed or unsupported GNU property in",
+                    objs[i].name);
+            RETURN_BEFORE_TARGET_TLS();
+        }
+        if (objs[i].visible && !object_isa_level_supported(&objs[i])) {
+            ldr_err("CPU ISA level is lower than required by",
+                    objs[i].name);
+            RETURN_BEFORE_TARGET_TLS();
+        }
+        ldr_dbg("  ");
+        ldr_dbg(objs[i].name);
+        ldr_dbg_hex("  base=0x", objs[i].base);
+    }
+    if (!startup_gnu_properties_admitted(
+            objs, nobj, g_kernel_hwcap, g_kernel_hwcap2)) {
+        ldr_msg("dlfreeze: direct-load artifact requires unsupported "
+                "GNU control-flow protection\n");
+        RETURN_BEFORE_TARGET_TLS();
+    }
+
+    /* 3. Parse PT_DYNAMIC for each object */
+    ldr_dbg("[loader] parsing dynamic sections...\n");
+    g_symbol_name_demand_fill = 1;
+    g_symbol_names_sealed = 0;
+    for (int i = 0; i < nobj; i++) {
+        if (parse_dynamic(&objs[i], &metas[idx_map[i]]) < 0) {
+            ldr_err("malformed dynamic metadata in", objs[i].name);
+            RETURN_BEFORE_TARGET_TLS();
+        }
+        if (validate_object_relocations(&objs[i]) < 0) {
+            ldr_err("malformed relocation metadata in", objs[i].name);
+            RETURN_BEFORE_TARGET_TLS();
+        }
+        if (!is_musl_runtime &&
+            loaded_object_requires_native_glibc_gmon(&objs[i])) {
+            ldr_err("glibc gmon profiling requires the native loader for",
+                    objs[i].name);
+            RETURN_BEFORE_TARGET_TLS();
+        }
+    }
+    if (install_public_debug_rendezvous(objs, nobj) < 0) {
+        ldr_msg("dlfreeze: direct-load artifact has no canonical DT_DEBUG "
+                "rendezvous slot\n");
+        RETURN_BEFORE_TARGET_TLS();
+    }
+    /* Establish musl's object identity structurally before resolving
+     * DT_NEEDED edges: historical reserved SONAMEs all alias this one
+     * object, regardless of its deployment basename. */
+    if (is_musl_runtime &&
+        !initialize_musl_target_contract(objs, nobj)) {
+        ldr_msg("dlfreeze: direct-load artifact failed target musl "
+                "private-layout validation\n");
+        RETURN_BEFORE_TARGET_TLS();
+    }
+    if (dl_initialize_startup_lookup_scopes(objs, nobj) < 0) {
+        ldr_err("malformed startup dependency graph", NULL);
+        RETURN_BEFORE_TARGET_TLS();
+    }
+    if (preflight_indirect_access_bindings(objs, nobj, objs, nobj) < 0)
+        RETURN_BEFORE_TARGET_TLS();
+
+    if (!is_musl_runtime &&
+        initialize_glibc_thread_contract(objs, nobj) < 0) {
+        ldr_msg("dlfreeze: direct-load artifact failed target glibc "
+                "thread-layout validation\n");
+        RETURN_BEFORE_TARGET_TLS();
+    }
+    if (!is_musl_runtime) {
+        /* The preflight table is built before private target layout can be
+         * inspected.  Rebuild it once that contract is final so a proven
+         * architecture/layout-specific entry may replace its generic-safe
+         * counterpart before any relocation publishes the address. */
+        g_special_tab_ready = 0;
+        if (build_special_table() < 0) {
+            ldr_err("special-symbol table capacity exhausted", NULL);
+            RETURN_BEFORE_TARGET_TLS();
+        }
+    }
+    if (!is_musl_runtime &&
+        admit_lazy_plt(objs, nobj, objs, nobj) < 0) {
+        ldr_msg("dlfreeze: direct-load artifact has an unsupported GNU "
+                "lazy-PLT layout\n");
+        RETURN_BEFORE_TARGET_TLS();
+    }
+    if (!is_musl_runtime) {
+        /* Mutate synthetic private rtld state only after the exact target
+         * descriptors, relocations, and code consumers have all agreed. */
+        fixup_rtld_for_glibc(g_glibc_off);
+        g_glibc_rtld_fixed = 1;
+    }
+
+    if (prelinked) {
+        enum prelinked_runtime_authority_status authority_status =
+            prepare_prelinked_runtime_authority(
+                objs, nobj, metas, idx_map, entries, num_entries,
+                runtime_fixups, runtime_fixup_count,
+                &runtime_fixup_snapshot, &admitted_runtime_fixups,
+                &runtime_phase_plan);
+
+        if (authority_status ==
+                PRELINKED_RUNTIME_AUTHORITY_SNAPSHOT_FAILED) {
+            ldr_err("cannot snapshot pre-linked runtime fixups", NULL);
+            RETURN_BEFORE_TARGET_TLS();
+        }
+        if (authority_status == PRELINKED_RUNTIME_AUTHORITY_INVALID) {
+            ldr_err("non-canonical pre-linked runtime fixup metadata", NULL);
+            RETURN_BEFORE_TARGET_TLS();
+        }
+    }
+    {
+        int preflight_status = prelinked
+            ? preflight_prelinked_runtime_fixup_destinations(
+                  objs, nobj, metas, idx_map, num_entries,
+                  admitted_runtime_fixups, runtime_fixup_count,
+                  &runtime_phase_plan, NULL)
+            : 1;
+
+        if (preflight_status > 0)
+            preflight_status = preflight_resolver_relocation_destinations(
+                objs, nobj, objs, nobj, NULL);
+        if (preflight_status < 0) {
+            loader_readonly_snapshot_release(&runtime_fixup_snapshot);
+            ldr_err("resolver relocation preflight failed", NULL);
+            RETURN_BEFORE_TARGET_TLS();
+        }
+    }
+    if (!is_musl_runtime &&
+        initialize_target_tunable_service(
+            mem, mem_foff, srcfd, source_flags, metas, entries, strtab,
+            num_entries) < 0) {
+        loader_readonly_snapshot_release(&runtime_fixup_snapshot);
+        ldr_err("target interpreter lacks safe tunable defaults", NULL);
+        RETURN_BEFORE_TARGET_TLS();
+    }
+    if (initialize_target_libc_helpers(objs, nobj) < 0) {
+        loader_readonly_snapshot_release(&runtime_fixup_snapshot);
+        ldr_err("target libc lacks required direct-loader operations", NULL);
+        RETURN_BEFORE_TARGET_TLS();
+    }
+#if defined(__x86_64__)
+    if (!is_musl_runtime && !g_capture.active) {
+        int cpu_probe = initialize_target_x86_cpu_features(handoff_fd);
+
+        if (cpu_probe < 0) {
+            /* Only a pre-clone refusal or a positively identified PREP/120
+             * child exit proves that the target wrapper did not run.  Every
+             * other post-clone anomaly is terminal even for a clean payload:
+             * COW contains memory, but is not a syscall sandbox. */
+            if (cpu_probe != TARGET_X86_CPU_PROBE_UNAVAILABLE)
+                notify_terminal_refusal(handoff_fd);
+            loader_readonly_snapshot_release(&runtime_fixup_snapshot);
+            if (cpu_probe == TARGET_X86_CPU_PROBE_UNAVAILABLE)
+                ldr_msg("dlfreeze: target x86 CPU probe is unavailable "
+                        "before target invocation\n");
+            else if (cpu_probe == TARGET_X86_CPU_PROBE_CONTAINMENT_LOST)
+                ldr_msg("dlfreeze: target x86 CPU probe containment could "
+                        "not be re-established\n");
+            else
+                ldr_msg("dlfreeze: target x86 CPU probe failed safely in "
+                        "its contained child\n");
+            RETURN_BEFORE_TARGET_TLS();
+        }
+        if (!x86_prepare_target_cet_request()) {
+            loader_readonly_snapshot_release(&runtime_fixup_snapshot);
+            ldr_msg("dlfreeze: target x86 CET policy requires its native "
+                    "interpreter\n");
+            RETURN_BEFORE_TARGET_TLS();
+        }
+    }
+#endif
+
+    /* sigaction is the last bootstrap-libc operation whose ABI is more than
+     * a raw Linux syscall.  Restore the caller's dispositions while the
+     * bootstrap TP is still installed; target TLS must never be presented
+     * to bootstrap signal/errno code. */
+    if (restore_crash_handlers(&startup_crash_handlers) < 0) {
+        loader_readonly_snapshot_release(&runtime_fixup_snapshot);
+        ldr_msg("dlfreeze: cannot restore temporary debug signal handlers\n");
+        return -1;
+    }
+#undef RETURN_BEFORE_TARGET_TLS
+
+    {
+        struct startup_plan plan = {
+            .nobj = nobj,
+            .prelinked = prelinked,
+            .fixups = admitted_runtime_fixups,
+            .fixup_count = runtime_fixup_count,
+            .phases = &runtime_phase_plan,
+            .fixup_snapshot = &runtime_fixup_snapshot,
+            .handoff_fd = handoff_fd,
+            .initial_sp = initial_sp,
+            .argc = argc,
+            .argv = argv,
+            .envp = envp,
+        };
+
+        if (g_capture.active)
+            startup_capture_finish(&plan);
+        return start_prepared_program(&plan);
+    }
 }
 
 void loader_set_observed_facts(const struct dlfrz_musl_facts *musl,

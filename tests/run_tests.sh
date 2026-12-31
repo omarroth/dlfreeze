@@ -4141,7 +4141,7 @@ C
     cat > "$mini_src/loader.c" <<'C'
 /* The property gate does not require the production loader body. */
 C
-    cp src/lazy_trampoline.S "$mini_src/lazy_trampoline.S"
+    cp src/lazy_trampoline.S src/loader_state.ld "$mini_src/"
     note_src="$root/isa-needed.S"
     note_obj="$root/isa-needed.o"
     cat > "$note_src" <<'ASM'
@@ -5252,6 +5252,8 @@ C
 # ===================================================================
 test_glibc_cache_tunables_refusal() {
     echo "--- glibc cache tunables refusal ---"
+    # Changes to the frozen file show only where startup reads all of it.
+    local -x DLFREEZE_NO_STARTUP_IMAGE=1
     local minor
     local src="$BUILD/cache_tunables_target.c"
     local bin="$BUILD/cache_tunables_target"
@@ -6302,6 +6304,8 @@ C
 # VFS entry point after all traced files, symlinks, and directories disappear.
 test_captured_file_request_identity_direct() {
     echo "--- captured-file request identity direct-load ---"
+    # Changes to the frozen file show only where startup reads all of it.
+    local -x DLFREEZE_NO_STARTUP_IMAGE=1
     local build_abs root src bin out log bad_manifest actual
     local size footer manifest count entry_flags special_index="" i
     local freeze_rc=0 rc=0
@@ -7833,6 +7837,8 @@ C
 # ===================================================================
 test_direct_cpu_probe_seccomp_fallback() {
     echo "--- contained CPU probe seccomp fallback ---"
+    # Changes to the frozen file show only where startup reads all of it.
+    local -x DLFREEZE_NO_STARTUP_IMAGE=1
     local target_src="$BUILD/cpu_probe_seccomp_target.c"
     local launcher_src="$BUILD/cpu_probe_seccomp_launcher.c"
     local target="$BUILD/cpu_probe_seccomp_target"
@@ -9565,6 +9571,8 @@ test_glibc_2_31_cpu_features() {
 # dlopen, whether it is read from disk, captured, or mapped early for its TLS.
 test_direct_isa_level_refusal() {
     echo "--- direct x86-64 ISA level refusal ---"
+    # Changes to the frozen file show only where startup reads all of it.
+    local -x DLFREEZE_NO_STARTUP_IMAGE=1
     local root="$BUILD/isa_level" name="x86-64 ISA level refusal"
     local native="" actual="" rc=0 freeze_rc=0 lib dir
     local tag=dlfreeze-isa-level
@@ -13338,6 +13346,8 @@ test_direct_loader_callback_order() {
 # ===================================================================
 test_external_program_headers_direct() {
     echo "--- external program-header tables ---"
+    # Changes to the frozen file show only where startup reads all of it.
+    local -x DLFREEZE_NO_STARTUP_IMAGE=1
     local root="$BUILD/external-program-headers"
     local root_abs mutator gate lib sparse truncated renamed renamed_to
     local bad bin main out runtime_out main_out renamed_out log libc_banner
@@ -14244,6 +14254,8 @@ C
 # ===================================================================
 test_direct_metadata_validation() {
     echo "--- direct object metadata validation ---"
+    # Changes to the frozen file show only where startup reads all of it.
+    local -x DLFREEZE_NO_STARTUP_IMAGE=1
     local src="$BUILD/direct_metadata.c" bin="$BUILD/direct_metadata"
     local out="$BUILD/direct_metadata.frozen"
     local prelinked="$BUILD/direct_metadata_prelinked.frozen"
@@ -14720,6 +14732,8 @@ C
 # reorderings must fail before TLS setup or target execution.
 test_prelinked_runtime_fixup_canonical() {
     echo "--- prelinked runtime-fixup canonical form ---"
+    # Changes to the frozen file show only where startup reads all of it.
+    local -x DLFREEZE_NO_STARTUP_IMAGE=1
     local root="$BUILD/runtime-fixup-canonical"
     local src="$root/main.c" bin="$root/main" out="$root/main.frozen"
     local log="$root/freeze.log" gate="$root/runtime_fixup_gate"
@@ -14852,6 +14866,8 @@ C
 # ===================================================================
 test_aux_phdr_bounds_direct() {
     echo "--- direct auxiliary program-header bounds ---"
+    # Changes to the frozen file show only where startup reads all of it.
+    local -x DLFREEZE_NO_STARTUP_IMAGE=1
     local helper="$BUILD/direct_phdr_gate"
     local src="$BUILD/direct_phdr_target.c" bin="$BUILD/direct_phdr_target"
     local out="$BUILD/direct_phdr_target.frozen"
@@ -15032,6 +15048,8 @@ test_local_exec_tls_direct() {
 
 test_static_tls_alignment_direct() {
     echo "--- static TLS alignment direct-load ---"
+    # Changes to the frozen file show only where startup reads all of it.
+    local -x DLFREEZE_NO_STARTUP_IMAGE=1
     local src="$BUILD/static_tls_align.c" bin="$BUILD/static_tls_align"
     local out="$BUILD/static_tls_align.frozen"
     local bad="$BUILD/static_tls_align_bad.frozen"
@@ -18665,6 +18683,8 @@ test_vfs_backing_fallback() {
 # ===================================================================
 test_captured_file_timestamp_metadata() {
     echo "--- captured-file timestamp and descriptor metadata ---"
+    # Changes to the frozen file show only where startup reads all of it.
+    local -x DLFREEZE_NO_STARTUP_IMAGE=1
     local build_abs root src stamp_src mutate_src bin stamp mutator data
     local out bad_nsec bad_kind log expected actual rc=0 freeze_rc=0
 
@@ -20614,6 +20634,8 @@ test_python3_advanced() {
 # ===================================================================
 test_direct_dlopen_embedded() {
     echo "--- direct dlopen (embedded) ---"
+    # Changes to the frozen file show only where startup reads all of it.
+    local -x DLFREEZE_NO_STARTUP_IMAGE=1
     local shlib_src="$BUILD/emb_lib.c"  shlib="$BUILD/libemb.so"
     local prog_src="$BUILD/use_emb.c"   prog="$BUILD/use_emb"
     local out="$BUILD/use_emb.frozen" log="$BUILD/use_emb.log"
@@ -27925,6 +27947,8 @@ ASM
 # the runtime loader rejects the lazy/eager alias before entering target code.
 test_gnu_startup_lazy_layout_alias_rejection() {
     echo "--- GNU lazy-PLT relocation-alias rejection ---"
+    # Changes to the frozen file show only where startup reads all of it.
+    local -x DLFREEZE_NO_STARTUP_IMAGE=1
     local root="$BUILD/gnu_startup_lazy_alias"
     local src="$root/main.c" bin="$root/main"
     local out="$root/main.frozen" bad="$root/main.bad.frozen"
@@ -28773,6 +28797,8 @@ C
 # native-lazy contract and quietly published as an extraction artifact.
 test_gnu_lazy_admission_malformed_metadata() {
     echo "--- GNU lazy-admission malformed metadata ---"
+    # Changes to the frozen file show only where startup reads all of it.
+    local -x DLFREEZE_NO_STARTUP_IMAGE=1
     local root="$BUILD/gnu_lazy_admission_malformed"
     local src="$root/main.c" bin="$root/main" bad="$root/main.bad"
     local gate="$root/gate" out="$root/main.frozen" log="$root/main.log"
@@ -32645,6 +32671,8 @@ C
 # published as a direct artifact which is already known to fail at runtime.
 test_malformed_prelink_metadata() {
     echo "--- malformed prelink input validation ---"
+    # Changes to the frozen file show only where startup reads all of it.
+    local -x DLFREEZE_NO_STARTUP_IMAGE=1
     local root="$BUILD/malformed_prelink_metadata"
     local src="$root/main.c" base="$root/main" gate="$root/gate"
     local semantic_gate="$root/dynamic_semantics_gate"
@@ -32978,6 +33006,8 @@ C
 # ===================================================================
 test_malformed_dynamic_bounds_direct() {
     echo "--- malformed dynamic bounds direct-load ---"
+    # Changes to the frozen file show only where startup reads all of it.
+    local -x DLFREEZE_NO_STARTUP_IMAGE=1
     local src="$BUILD/malformed_dynamic.c" bin="$BUILD/malformed_dynamic"
     local out="$BUILD/malformed_dynamic.frozen"
     local bad_dyn="$BUILD/malformed_dynamic_bad_dyn.frozen"
@@ -34216,6 +34246,8 @@ expect_unlisted_runtime_direct() { # LABEL OUTPUT EXPECTED BINARY
 
 test_musl_layout_gate() {
     echo "--- musl private runtime layout gate ---"
+    # Changes to the frozen file show only where startup reads all of it.
+    local -x DLFREEZE_NO_STARTUP_IMAGE=1
     local helper="$BUILD/musl_layout_gate"
     local decoder_helper
     local src="$BUILD/musl_layout_target.c"
@@ -34651,6 +34683,8 @@ test_initial_thread_setup() {
 # ===================================================================
 test_glibc_layout_gate() {
     echo "--- glibc private rtld layout gate ---"
+    # Changes to the frozen file show only where startup reads all of it.
+    local -x DLFREEZE_NO_STARTUP_IMAGE=1
     local helper="$BUILD/glibc_layout_gate"
     local decoder_helper="$BUILD/glibc_tls_dtor_decoder_gate"
     local aarch64_rseq_helper="$BUILD/glibc_aarch64_rseq_gate"
@@ -35313,6 +35347,122 @@ C
 echo "======== dlfreeze test suite ========"
 echo "build dir: $BUILD"
 
+# ===================================================================
+# A frozen program normally starts from memory prepared while freezing.  It
+# must behave like a program started in full, and start in full whenever the
+# prepared memory is absent or damaged.
+# ===================================================================
+test_startup_image_direct() {
+    echo "--- prepared startup image ---"
+    local root="$BUILD/startup_image" name="startup image"
+    local native="" actual="" second="" rc=0 freeze_rc=0 at kind where size
+
+    rm -rf "$root"; mkdir -p "$root"
+    cat > "$root/library.c" <<'C'
+__thread int image_library_tls = 5;
+const char image_library_text[16] = "from-library";
+static int base = 10;
+static int *pointer = &base;
+__attribute__((constructor)) static void add(void) { (*pointer)++; }
+int image_library_value(int value) { return *pointer * value; }
+C
+    if ! gcc -shared -fPIC -O2 -o "$root/libimage.so" "$root/library.c" ||
+       ! gcc -O2 -Wall -Wextra -o "$root/main" tests/startup_image.c \
+            -L"$root" -limage -Wl,-rpath,"$(realpath "$root")" \
+            -ldl -pthread; then
+        fail "$name" "fixture compile failed"
+        return
+    fi
+    capture_output native env IMAGE_TEST=one "$root/main" a "b c" || rc=$?
+    if [ "$rc" -ne 7 ]; then
+        fail "$name" "native fixture failed: exit=$rc $native"
+        return
+    fi
+    native=$(grep -v '^#' <<<"$native")
+
+    freeze_require_direct "$name" "$root/log" "$root/out" "$root/main" ||
+        freeze_rc=$?
+    if [ "$freeze_rc" -eq 77 ]; then
+        skip "$name" "$DIRECT_FREEZE_REASON"
+        rm -rf "$root"
+        return
+    elif [ "$freeze_rc" -ne 0 ]; then
+        rm -rf "$root"
+        return
+    fi
+    if ! grep -Fq 'fast start : yes' "$root/log"; then
+        fail "$name" "no image: $(grep -F 'fast start' "$root/log")"
+        rm -rf "$root"
+        return
+    fi
+
+    rc=0
+    capture_output actual env IMAGE_TEST=one "$root/out" a "b c" || rc=$?
+    if [ "$rc" -eq 7 ] && grep -qx '#image 1' <<<"$actual" &&
+       [ "$(grep -v '^#' <<<"$actual")" = "$native" ]; then
+        pass "$name used"
+    else
+        fail "$name used" "exit=$rc output=$actual native=$native"
+    fi
+    capture_output second env IMAGE_TEST=one "$root/out" a "b c" || true
+    if [ -n "$(grep '^#guard' <<<"$actual")" ] &&
+       [ "$(grep '^#guard' <<<"$actual")" != \
+         "$(grep '^#guard' <<<"$second")" ]; then
+        pass "$name leaves secrets to each process"
+    else
+        fail "$name leaves secrets to each process" "$actual / $second"
+    fi
+
+    # The last occurrence is the image; the bootstrap also names the magic.
+    at=$(LC_ALL=C grep -abo DLFRZIMG "$root/out" | tail -1 | cut -d: -f1)
+    size=$(stat -c %s "$root/out")
+    for kind in seed table; do
+        [ "$kind" = table ] && where=$((at + 160)) || where=$((at + 48))
+        cp "$root/out" "$root/bad"
+        printf '\377\376\375' | dd of="$root/bad" bs=1 seek="$where" \
+            conv=notrunc status=none
+        actual=""; rc=0
+        capture_output actual env IMAGE_TEST=one "$root/bad" a "b c" || rc=$?
+        if [ "$where" -lt "$size" ] && [ "$rc" -eq 7 ] &&
+           grep -qx '#image 0' <<<"$actual" &&
+           [ "$(grep -v '^#' <<<"$actual")" = "$native" ]; then
+            pass "$name with a damaged $kind is not used"
+        else
+            fail "$name with a damaged $kind is not used" \
+                "exit=$rc output=$actual"
+        fi
+    done
+
+    actual=""; rc=0
+    if run_freeze env DLFREEZE_NO_STARTUP_IMAGE=1 "$DLFREEZE" \
+            -o "$root/plain" "$root/main" >"$root/log" 2>&1 &&
+       ! grep -Fq 'fast start' "$root/log"; then
+        capture_output actual env IMAGE_TEST=one "$root/plain" a "b c" ||
+            rc=$?
+    fi
+    if [ "$rc" -eq 7 ] && grep -qx '#image 0' <<<"$actual" &&
+       [ "$(grep -v '^#' <<<"$actual")" = "$native" ]; then
+        pass "$name omitted on request"
+    else
+        fail "$name omitted on request" "exit=$rc output=$actual"
+    fi
+
+    actual=""; rc=0
+    if run_freeze "$DLFREEZE" -a -o "$root/command" -- "$root/main" a \
+            >"$root/log" 2>&1; then
+        capture_output actual env IMAGE_TEST=one "$root/command" "b c" ||
+            rc=$?
+    fi
+    if [ "$rc" -eq 7 ] && grep -qx '#image 1' <<<"$actual" &&
+       [ "$(grep -v '^#' <<<"$actual")" = "$native" ]; then
+        pass "$name with a frozen command line"
+    else
+        fail "$name with a frozen command line" \
+            "exit=$rc output=$actual $(tail -3 "$root/log")"
+    fi
+    rm -rf "$root"
+}
+
 TEST_FUNCTIONS=(
 test_application_agnostic_source_gate
 test_build_stamp_stability
@@ -35585,6 +35735,7 @@ test_default_version_interposition_direct
 test_special_version_admission_direct
 test_versioned_copy_relocation_direct
 test_interpreter_copy_object_direct
+test_startup_image_direct
 )
 
 test_start_selector="${TEST_START_AT:-}"

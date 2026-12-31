@@ -188,6 +188,74 @@ struct dlfrz_loader_info {
     /* Set only when the packer had to observe this artifact's libc. */
     struct dlfrz_musl_facts musl_facts;
     struct dlfrz_glibc_facts glibc_facts;
+    /* Startup image, or the offset at which to write one when capturing. */
+    uint64_t image_offset;
+    uint32_t image_capture;
+    uint32_t image_reserved;
+    uint8_t  image_seed[16];
+};
+
+/*
+ * Startup image: the loader's state, saved at pack time just before the
+ * first step which depends on the running process.
+ *
+ * The packer runs the finished artifact in capture mode.  The loader prepares
+ * the program as usual, then writes this block to standard output instead of
+ * starting it.  The packer appends the block to the artifact, and later runs
+ * map the saved state rather than compute it again.  An artifact without the
+ * block, or a process which does not fit it, prepares the program in full.
+ *
+ * Offsets are file offsets in the artifact.
+ */
+#define DLFRZ_IMAGE_MAGIC   "DLFRZIMG"
+#define DLFRZ_IMAGE_VERSION 1
+
+/* Allocations which the prepared state refers to live here, between the
+ * payload and the first pre-assigned library address. */
+#define DLFRZ_IMAGE_ARENA_START UINT64_C(0x1e0000000)
+#define DLFRZ_IMAGE_ARENA_END   UINT64_C(0x200000000)
+
+#define DLFRZ_IMAGE_REGION_BTI  (1U << 0) /* guard branch targets if able */
+
+#define DLFRZ_IMAGE_REGION_CPU  (1U << 1) /* only to examine another CPU  */
+
+/* Memory to map.  A zero file_offset means anonymous. */
+struct dlfrz_image_region {
+    uint64_t start;
+    uint64_t size;
+    uint64_t file_offset;
+    uint32_t protection;
+    uint32_t flags;
+};
+
+/* Call FUNCTION and store its result plus ADDEND at SLOT. */
+struct dlfrz_image_resolver {
+    uint64_t slot;
+    uint64_t function;
+    uint64_t addend;
+};
+
+struct dlfrz_image_header {
+    char     magic[8];
+    uint32_t version;
+    uint32_t object_count;
+    uint64_t file_offset;      /* of this header                        */
+    uint64_t file_size;        /* of the complete image                 */
+    uint64_t table_size;       /* header, tables and strings            */
+    uint64_t checksum;         /* of those bytes, this word being zero  */
+    uint8_t  seed[16];         /* identifies the artifact               */
+    uint64_t payload_vaddr;
+    uint64_t payload_foff;
+    uint64_t page_size;
+    uint32_t required_isa;     /* x86 ISA level bits                    */
+    uint32_t legacy_cet;       /* cannot start where CET is active      */
+    /* Tables, in this order after the header. */
+    uint32_t region_count;
+    uint32_t state_count;
+    uint32_t resolver_count;
+    uint32_t cache_path_size;  /* C strings, terminators included       */
+    uint32_t preload_path_size;
+    uint32_t reserved;
 };
 
 /*

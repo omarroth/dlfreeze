@@ -32,6 +32,22 @@ int loader_run(const uint8_t *mem, uint64_t mem_foff, int srcfd,
     return -1;
 }
 
+void loader_capture_image(int fd, uint64_t file_offset,
+                          const uint8_t seed[16], size_t strtab_size)
+{
+    (void)fd; (void)file_offset; (void)seed; (void)strtab_size;
+}
+
+int loader_start_image(const struct dlfrz_image_header *header,
+                       uint64_t available, const uint8_t seed[16],
+                       const uint8_t *mem, uint64_t mem_foff, int fd,
+                       int argc, char **argv, char **envp)
+{
+    (void)header; (void)available; (void)seed; (void)mem; (void)mem_foff;
+    (void)fd; (void)argc; (void)argv; (void)envp;
+    return -1;
+}
+
 int dlfrz_runtime_probe(const struct dlfrz_runtime_image *images,
                         size_t count, struct dlfrz_observed_facts *facts)
 {
