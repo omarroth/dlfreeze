@@ -642,7 +642,9 @@ static void observe_glro(void)
 
     facts.glro_find_object = DLFRZ_GLIBC_FACT_ABSENT;
     find_object = dlsym(RTLD_DEFAULT, "_dl_find_object");
-    if (find_object) {
+    /* RHEL 9's 2.34 has ld.so export its part of this function instead. */
+    if (find_object &&
+        !dlsym(RTLD_DEFAULT, "__dl_find_object_internal")) {
         facts.glro_find_object = find_field(
             (word)planted_find_object, sizeof(word), find_object_altered);
         REQUIRE(facts.glro_find_object != DLFRZ_GLIBC_FACT_ABSENT);

@@ -331,13 +331,23 @@ static void run_observer(const int files[OBSERVER_FILES], int output)
     char *argv[3] = { interp_path, observer_path, NULL };
     char *envp[1] = { NULL };
     struct rlimit processor = { 10, 10 };
+    /* The usual limit.  It decides the size of the stacks which libc keeps
+     * for later threads, and with it whether they get one of their own. */
+    struct rlimit stack = { 8U << 20, 0 };
+    struct rlimit inherited;
     int quiet = open("/dev/null", O_RDWR);
     int moved[OBSERVER_FILES];
 
     if (quiet < 0 || setsid() < 0 || chdir("/") < 0 ||
         prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0) < 0 ||
         prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
-        setrlimit(RLIMIT_CPU, &processor) < 0)
+        setrlimit(RLIMIT_CPU, &processor) < 0 ||
+        getrlimit(RLIMIT_STACK, &inherited) < 0)
+        _exit(127);
+    stack.rlim_max = inherited.rlim_max;
+    if (stack.rlim_cur > stack.rlim_max)
+        stack.rlim_cur = stack.rlim_max;
+    if (setrlimit(RLIMIT_STACK, &stack) < 0)
         _exit(127);
     /* Clear of the descriptors which are about to be replaced. */
     output = fcntl(output, F_DUPFD, 10);

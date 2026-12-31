@@ -34552,7 +34552,7 @@ C
 test_observed_glibc_gate() {
     echo "--- glibc facts learned by observation ---"
     local label="glibc facts learned by observation"
-    local gate="$BUILD/glibc_observer_gate" interp libc minor rc=0
+    local gate="$BUILD/glibc_observer_gate" interp libc minor limit rc=0
     local -a build_flags=(-Wall -Wextra -Werror -D_GNU_SOURCE -Iinclude)
 
     if [ ! -r "$BUILD/observer_blobs.o" ]; then
@@ -34576,6 +34576,17 @@ test_observed_glibc_gate() {
         return
     fi
     run_with_timeout_seconds 120 "$gate" "$interp" "$libc" || rc=$?
+    # The caller's stack limit sizes every thread's stack.
+    if [ "$rc" -eq 0 ] || [ "$rc" -eq 77 ]; then
+        for limit in 1024 16384 65536; do
+            (ulimit -S -s "$limit" 2>/dev/null || exit 0
+             run_with_timeout_seconds 120 "$gate" "$interp" "$libc" \
+                >/dev/null) || {
+                [ $? -eq "$rc" ] ||
+                    fail "$label" "a stack limit of $limit changes the result"
+            }
+        done
+    fi
     case "$rc" in
         0) pass "$label equal the decoded ones" ;;
         77) pass "$label (decoding does not recognize this build)" ;;
