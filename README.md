@@ -124,6 +124,10 @@ preparing it again, and does only what depends on the machine and the process,
 such as thread storage, stack protection, CPU-specific function choice and
 constructors.
 
+Libraries which `-t` saw the program open are rehearsed too: the symbols they
+resolve to are recorded, and used at run time if the program opens them with
+the same libraries already loaded in the same order.
+
 The two copies must be identical, so nothing which varies between processes can
 be saved. The program prepares itself in full, as before, when it was packed
 without the saved memory, when that memory is damaged or its page size differs,

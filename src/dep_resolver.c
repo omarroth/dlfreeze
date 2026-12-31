@@ -2362,9 +2362,10 @@ static char *gnu_system_path_parse(char *log)
             path += sizeof(before) - 1;
             while (end > path && (end[-1] == '\t' || end[-1] == ' '))
                 end--;
+            *end = '\0';
             /* No default directory needs a dynamic string token. */
-            if (path[0] == '/' && !memchr(path, '$', (size_t)(end - path)))
-                return strndup(path, (size_t)(end - path));
+            if (path[0] == '/' && !strchr(path, '$'))
+                return strdup(path);
         }
         line = next;
     }
@@ -2588,8 +2589,9 @@ static char *find_library(const char *name,
                 if (lookup_result) *lookup_result = search_result;
                 if (diagnostics && !closure_is_optional)
                     fprintf(stderr,
-                            "dlfreeze: %s is in neither the GNU runtime "
-                            "cache nor the default directories\n", name);
+                            "dlfreeze: %s is absent from the GNU runtime "
+                            "cache and from the default directories\n",
+                            name);
                 return NULL;
             }
         }
