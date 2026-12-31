@@ -102,12 +102,22 @@ __attribute__((noreturn)) static void leave(int status)
             fail(__LINE__);                                                  \
     } while (0)
 
+/* What a failed observation saw instead, for the same developer. */
+static int seen, seen_error;
+
+static void put_number(char *last, int number)
+{
+    for (int i = 0; i < 5; i++, number /= 10)
+        *last-- = (char)('0' + number % 10);
+}
+
 __attribute__((noreturn)) static void fail(int line)
 {
-    char text[] = "glibc observer: line 00000\n";
+    char text[] = "glibc observer: line 00000 saw 00000 error 00000\n";
 
-    for (size_t i = sizeof(text) - 3; line != 0; i--, line /= 10)
-        text[i] = (char)('0' + line % 10);
+    put_number(text + 25, line);
+    put_number(text + 35, seen);
+    put_number(text + 47, seen_error);
     syscall(SYS_write, 2, text, sizeof(text) - 1);
     leave(1);
 }
@@ -875,10 +885,11 @@ static int stacks_executable(uint32_t offset)
         /* Too large to be served by an earlier thread's stack. */
         if (pthread_attr_init(&attributes.host) != 0 ||
             pthread_attr_setstacksize(&attributes.host,
-                                      4 * PROBE_STACK_SIZE) != 0 ||
-            pthread_create(&thread, &attributes.host, execute_stack,
-                           NULL) != 0 ||
-            pthread_join(thread, NULL) != 0)
+                                      4 * PROBE_STACK_SIZE) != 0)
+            leave(1);
+        shared[3] = (word)pthread_create(&thread, &attributes.host,
+                                         execute_stack, NULL);
+        if (shared[3] != 0 || pthread_join(thread, NULL) != 0)
             leave(1);
         leave(0);
     }
@@ -895,12 +906,18 @@ static void observe_stack_flags(void)
         uint32_t value = read_u32(gl + i);
 
         /* PF_R | PF_W, or in later releases PROT_READ | PROT_WRITE. */
-        if ((value != 6 && value != 3) || !stacks_executable(i))
+        if (value != 6 && value != 3)
             continue;
+        if (!stacks_executable(i)) {
+            if (shared[3] != 0)
+                seen_error = (int)shared[3];
+            continue;
+        }
         facts.gl_stack_flags = i;
         facts.stack_flags = value;
         found++;
     }
+    seen = found;
     REQUIRE(found == 1);
 }
 
