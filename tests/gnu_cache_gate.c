@@ -907,11 +907,16 @@ static int synthetic_cache_gate(void)
             unlink(path);
             return 32;
         }
+        /* A cache in the wrong order gets glibc's answer: its first probe
+         * is entry 0 here, and "10" is sought only before that entry. */
         ordered_size = make_ordered_cache(image, sizeof(image), 0, 1);
         if (ordered_size == 0 ||
             replace_path(path, image, ordered_size) < 0 ||
             dl_gnu_cache_lookup_path(
-                path, "libdlfreeze_order.so.9", candidate) != -1) {
+                path, "libdlfreeze_order.so.9", candidate) != 1 ||
+            strcmp(candidate, "/ordered/first.so") != 0 ||
+            dl_gnu_cache_lookup_path(
+                path, "libdlfreeze_order.so.10", candidate) != 0) {
             unlink(path);
             return 33;
         }

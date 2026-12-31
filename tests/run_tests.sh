@@ -32102,6 +32102,8 @@ C
                 "exit=$native_rc output=$actual"
         else
             freeze_rc=0
+            # A prepared entry names the storage itself and needs no DTV.
+            DLFREEZE_NO_STARTUP_IMAGE=1 \
             freeze_require_direct "glibc-startup-dtv-capacity-direct" \
                 "$startup_log" "$startup_out" "$startup_bin" || \
                 freeze_rc=$?
@@ -35508,6 +35510,67 @@ C
     rm -rf "$root"
 }
 
+# glibc finds a library in its default directories even if ldconfig did not
+# list it, as happens to a name which only a symbolic link has.
+test_glibc_default_directory_dependency() {
+    echo "--- library found only in a default directory ---"
+    local root="$BUILD/default_directory" name="default directory dependency"
+    local soname="libdlfrzdefault$$.so.1" directory="" installed="" rc=0
+    local interp actual="" freeze_rc=0
+
+    rm -rf "$root"; mkdir -p "$root"
+    printf 'int default_value(void) { return 31; }\n' >"$root/library.c"
+    printf '%s\n' 'extern int default_value(void);' \
+        'int main(void) { return default_value(); }' >"$root/main.c"
+    if ! gcc -shared -fPIC -O2 -Wl,-soname,"$soname" \
+            -o "$root/$soname" "$root/library.c" ||
+       ! gcc -O2 -o "$root/main" "$root/main.c" "$root/$soname"; then
+        fail "$name" "fixture compile failed"
+        return
+    fi
+    interp=$(readelf -lW "$root/main" |
+        sed -n 's/.*program interpreter: \(.*\)\]/\1/p')
+    # The library is not there yet, so listing also fails.
+    directory=$({ LD_DEBUG=libs LD_PRELOAD=libdlfrz-absent.so "$interp" \
+            --list "$root/main" 2>&1 >/dev/null || true; } |
+        sed -n 's/.* search path=\([^\t ]*\)[\t ]*(system search path)$/\1/p' |
+        head -1 | tr ':' '\n' | tail -1)
+    if [ -z "$directory" ]; then
+        skip "$name" "the C library reports no default directories"
+        rm -rf "$root"
+        return
+    fi
+    # Only a disposable test system may have a file added to it.
+    if [ -z "${CI:-}" ] || [ ! -w "$directory" ]; then
+        skip "$name" "needs CI and a writable $directory"
+        rm -rf "$root"
+        return
+    fi
+    installed="$directory/$soname"
+    cp "$root/$soname" "$installed"
+    "$root/main" || rc=$?
+    if [ "$rc" -ne 31 ]; then
+        rm -f "$installed"
+        fail "$name" "native fixture failed: exit=$rc"
+        return
+    fi
+    freeze_require_direct "$name" "$root/log" "$root/out" "$root/main" ||
+        freeze_rc=$?
+    rm -f "$installed"
+    if [ "$freeze_rc" -eq 77 ]; then
+        skip "$name" "$DIRECT_FREEZE_REASON"
+    elif [ "$freeze_rc" -eq 0 ]; then
+        rc=0
+        capture_output actual "$root/out" || rc=$?
+        if [ "$rc" -eq 31 ]; then
+            pass "$name"
+        else
+            fail "$name" "exit=$rc output=$actual"
+        fi
+    fi
+    rm -rf "$root"
+}
+
 TEST_FUNCTIONS=(
 test_application_agnostic_source_gate
 test_build_stamp_stability
@@ -35781,6 +35844,7 @@ test_special_version_admission_direct
 test_versioned_copy_relocation_direct
 test_interpreter_copy_object_direct
 test_startup_image_direct
+test_glibc_default_directory_dependency
 )
 
 test_start_selector="${TEST_START_AT:-}"

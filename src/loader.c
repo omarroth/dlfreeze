@@ -19138,23 +19138,23 @@ static int vfs_unregister_dir_handle_locked(struct vfs_dir_handle *handle)
 }
 
 /* The memory of the last closed directory, kept for the next one. */
-static uintptr_t g_vfs_spare_dir_handle;
+static volatile uintptr_t g_vfs_spare_dir_handle;
 
 static void vfs_free_dir_handle(struct vfs_dir_handle *handle)
 {
-    uintptr_t expected = 0;
-
-    if (!__atomic_compare_exchange_n(&g_vfs_spare_dir_handle, &expected,
-                                     (uintptr_t)handle, 0,
-                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+    if (runtime_atomic_compare_exchange_pointer(
+            &g_vfs_spare_dir_handle, 0, (uintptr_t)handle) != 0)
         (void)VFS_SYSCALL(SYS_munmap, handle, sizeof(*handle));
 }
 
 static struct vfs_dir_handle *vfs_alloc_dir_handle(void)
 {
-    void *mapping = (void *)__atomic_exchange_n(
-        &g_vfs_spare_dir_handle, (uintptr_t)0, __ATOMIC_ACQUIRE);
+    uintptr_t spare = runtime_atomic_load_pointer(&g_vfs_spare_dir_handle);
+    void *mapping = NULL;
 
+    if (spare && runtime_atomic_compare_exchange_pointer(
+                     &g_vfs_spare_dir_handle, spare, 0) == spare)
+        mapping = (void *)spare;
     if (!mapping)
         mapping = (void *)(uintptr_t)VFS_SYSCALL(
             SYS_mmap, NULL, sizeof(struct vfs_dir_handle),
@@ -46884,33 +46884,42 @@ static int dl_gnu_cache_key_compare(const char *left, const char *right,
     return 0;
 }
 
-/* Find the first entry which can name a library, as glibc does: ldconfig
- * sorts entries by name, last name first.  Entry 0 with *sorted_out clear
- * means that a name on the way cannot be compared. */
-static uint32_t dl_gnu_cache_first_entry(
+/* Find the first entry for a library with the very probes of glibc, so that
+ * the answer is the native one whatever the cache holds.  Return 1 with the
+ * index, 0 if there is none, and -1 if a probed name is malformed. */
+static int dl_gnu_cache_first_entry(
     const uint8_t *cache_base, size_t strings_start, size_t strings_end,
     const struct dl_gnu_cache_entry *entries, uint32_t count,
-    const char *needed, int *sorted_out)
+    const char *needed, uint32_t *index_out)
 {
-    uint32_t low = 0;
-    uint32_t high = count;
+    int64_t left = 0;
+    int64_t right = (int64_t)count - 1;
 
-    *sorted_out = 0;
-    while (low < high) {
-        uint32_t middle = low + (high - low) / 2;
+    while (left <= right) {
+        int64_t middle = (left + right) / 2;
         const char *key = dl_gnu_cache_string(
             cache_base, strings_start, strings_end, entries[middle].key);
         int order;
 
-        if (!key || dl_gnu_cache_key_compare(key, needed, &order) < 0)
-            return 0;
-        if (order > 0)
-            low = middle + 1;
-        else
-            high = middle;
+        if (!key || dl_gnu_cache_key_compare(needed, key, &order) < 0)
+            return -1;
+        if (order < 0) {
+            left = middle + 1;
+        } else if (order > 0) {
+            right = middle - 1;
+        } else {
+            while (middle > 0 &&
+                   (key = dl_gnu_cache_string(
+                        cache_base, strings_start, strings_end,
+                        entries[middle - 1].key)) != NULL &&
+                   dl_gnu_cache_key_compare(needed, key, &order) == 0 &&
+                   order == 0)
+                middle--;
+            *index_out = (uint32_t)middle;
+            return 1;
+        }
     }
-    *sorted_out = 1;
-    return low;
+    return 0;
 }
 
 /* Old cache string offsets are relative to the byte immediately following
@@ -47533,7 +47542,6 @@ static int dl_gnu_cache_lookup_path(const char *cache_path,
     const uint32_t *hwcap_indices = NULL;
     const char *best = NULL;
     const char *generic = NULL;
-    const char *previous_key = NULL;
     const uint8_t *file;
     size_t file_size;
     size_t cache_base_offset = 0;
@@ -47547,7 +47555,7 @@ static int dl_gnu_cache_lookup_path(const char *cache_path,
     int kernel_osversion_known;
     int unsupported_legacy_hwcap = 0;
     int target_tunables = 0;
-    int sorted;
+    uint32_t first;
     int result = -1;
 
     if (!cache_path || !needed || !needed[0] || !candidate ||
@@ -47644,31 +47652,27 @@ static int dl_gnu_cache_lookup_path(const char *cache_path,
     kernel_osversion_known = g_glibc_minor <= 35 &&
         dl_kernel_osversion(&kernel_osversion) == 0;
 
-    for (uint32_t i = dl_gnu_cache_first_entry(
-             cache_base, strings_start, strings_end, entries,
-             header->nlibs, needed, &sorted);
-         i < header->nlibs; i++) {
+    result = dl_gnu_cache_first_entry(
+        cache_base, strings_start, strings_end, entries, header->nlibs,
+        needed, &first);
+    if (result < 0)
+        goto malformed;
+    if (result == 0)
+        goto out;
+    for (uint32_t i = first; i < header->nlibs; i++) {
         const char *key = dl_gnu_cache_string(
             cache_base, strings_start, strings_end, entries[i].key);
         const char *value = dl_gnu_cache_string(
             cache_base, strings_start, strings_end, entries[i].value);
         uint32_t priority;
-        int position;
+        int order;
 
-        if (!key || !value || !key[0] || value[0] != '/')
+        if (!key || dl_gnu_cache_key_compare(needed, key, &order) < 0)
             goto malformed;
-        if (previous_key) {
-            int order;
-
-            if (dl_gnu_cache_key_compare(previous_key, key, &order) < 0 ||
-                order < 0)
-                goto malformed;
-        }
-        previous_key = key;
-        if (sorted &&
-            (dl_gnu_cache_key_compare(key, needed, &position) < 0 ||
-             position != 0))
+        if (order != 0)
             break;
+        if (!key[0] || !value || value[0] != '/')
+            goto malformed;
         if ((uint32_t)entries[i].flags != DL_GNU_CACHE_DEFAULT_ID ||
             strcmp(key, needed) != 0)
             continue;
@@ -56031,8 +56035,14 @@ static int startup_image_fits(const struct dlfrz_image_header *header,
         return 0;
     if (header->legacy_cet &&
         (x86_supported_cet_features() &
-         DLFRZ_GNU_PROPERTY_X86_FEATURE_1_SHSTK) != 0)
-        return 0;
+         DLFRZ_GNU_PROPERTY_X86_FEATURE_1_SHSTK) != 0) {
+        /* Such a glibc uses shadow stacks only where the kernel answers
+         * its ARCH_CET_STATUS request, which no released kernel does. */
+        uint64_t status[3] = {0};
+
+        if (arch_raw_syscall2(SYS_arch_prctl, 0x3001, (long)status) == 0)
+            return 0;
+    }
 #endif
     return !cache_path ||
            (!unsupported_glibc_direct_loader_environment(envp) &&

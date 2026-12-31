@@ -68,6 +68,9 @@ struct dep_list {
     size_t musl_system_path_size;
     int musl_system_path_initialized;
     int musl_system_path_status;
+    char  *gnu_system_path; /* default directories, as the target reports */
+    int gnu_system_path_initialized;
+    char  *main_path;    /* the target executable */
     char  *main_origin;  /* directory containing the target executable */
     char  *main_rpath;   /* GNU main-object DT_RPATH inherited by preloads */
     int       target_ei_class;  /* required ELF class for dependencies */

@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <sys/auxv.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <libgen.h>
 
 #ifndef DF_1_NODEFLIB
@@ -2342,6 +2343,97 @@ static char *resolve_from_musl_system_path(
                        result_out, logical_path_out, snapshot_out);
 }
 
+/* Find "search path=DIRECTORIES<tabs>(system search path)" in the log. */
+static char *gnu_system_path_parse(char *log)
+{
+    static const char before[] = " search path=";
+    static const char after[] = "(system search path)";
+
+    for (char *line = log; line && *line;) {
+        char *next = strchr(line, '\n');
+        char *path;
+        char *end;
+
+        if (next)
+            *next++ = '\0';
+        path = strstr(line, before);
+        end = path ? strstr(path, after) : NULL;
+        if (end) {
+            path += sizeof(before) - 1;
+            while (end > path && (end[-1] == '\t' || end[-1] == ' '))
+                end--;
+            /* No default directory needs a dynamic string token. */
+            if (path[0] == '/' && !memchr(path, '$', (size_t)(end - path)))
+                return strndup(path, (size_t)(end - path));
+        }
+        line = next;
+    }
+    return NULL;
+}
+
+/* glibc's default directories are neither in its cache nor in any ELF field,
+ * but its loader logs them while it looks for a library which does not exist.
+ * Listing dependencies runs no code of the program.  Return whether the
+ * question has been asked; gnu_system_path is set if it was answered. */
+static int gnu_system_path_initialize(struct dep_list *deps)
+{
+    enum { LOG_CAPACITY = 1 << 20, SECONDS = 20 };
+    char *const argv[] = {
+        deps->interp_path, (char *)"--list", deps->main_path, NULL
+    };
+    char *const envp[] = {
+        (char *)"LD_DEBUG=libs",
+        (char *)"LD_PRELOAD=libdlfreeze-no-such-library.so",
+        (char *)"LC_ALL=C", NULL
+    };
+    char *log;
+    size_t length = 0;
+    int output[2];
+    int status;
+    pid_t child;
+
+    if (deps->gnu_system_path_initialized)
+        return 1;
+    deps->gnu_system_path_initialized = 1;
+    if (!deps->interp_path || !deps->main_path ||
+        pipe2(output, O_CLOEXEC) < 0)
+        return 1;
+    child = fork();
+    if (child == 0) {
+        int quiet = open("/dev/null", O_RDWR);
+
+        if (quiet < 0 || dup2(quiet, 0) < 0 || dup2(quiet, 1) < 0 ||
+            dup2(output[1], 2) < 0)
+            _exit(127);
+        alarm(SECONDS);
+        execve(deps->interp_path, argv, envp);
+        _exit(127);
+    }
+    close(output[1]);
+    log = child > 0 ? malloc(LOG_CAPACITY) : NULL;
+    while (log && length < LOG_CAPACITY - 1) {
+        ssize_t count = read(output[0], log + length,
+                             LOG_CAPACITY - 1 - length);
+
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0)
+            break;
+        length += (size_t)count;
+    }
+    /* A child which still writes now fails instead of waiting. */
+    close(output[0]);
+    if (child > 0)
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR)
+            ;
+    if (log) {
+        log[length] = '\0';
+        deps->gnu_system_path = gnu_system_path_parse(log);
+        free(log);
+    }
+    return 1;
+}
+
 static char *find_library(const char *name,
                           const char *rpath, const char *runpath,
                           const char *origin,
@@ -2466,9 +2558,7 @@ static char *find_library(const char *name,
         return resolve_from_musl_system_path(name, deps, lookup_result,
                                              logical_path_out, snapshot_out);
 
-    /* The GNU cache is meaningful only for that loader family.  A cache miss
-     * would fall through to glibc's private compiled directory table; no
-     * stable ELF/cache field describes that table, so do not guess it. */
+    /* The GNU cache is meaningful only for that loader family. */
     if (deps->runtime_family == DEP_RUNTIME_GNU) {
         int cache_status;
 
@@ -2487,6 +2577,22 @@ static char *find_library(const char *name,
         }
         p = resolve_from_gnu_cache(name, deps, &cache_status,
                                    logical_path_out, snapshot_out);
+        /* Next come the directories compiled into the target's loader. */
+        if (!p && cache_status == GNU_CACHE_MISS &&
+            gnu_system_path_initialize(deps) &&
+            deps->gnu_system_path) {
+            p = search_dirs(name, deps->gnu_system_path, "/", deps,
+                            SEARCH_GNU_ELF, &search_result,
+                            logical_path_out, snapshot_out);
+            if (!p) {
+                if (lookup_result) *lookup_result = search_result;
+                if (diagnostics && !closure_is_optional)
+                    fprintf(stderr,
+                            "dlfreeze: %s is in neither the GNU runtime "
+                            "cache nor the default directories\n", name);
+                return NULL;
+            }
+        }
         if (p) {
             if (lookup_result)
                 *lookup_result = LIBRARY_LOOKUP_FOUND;
@@ -2526,9 +2632,9 @@ static char *find_library(const char *name,
                     name);
         else if (cache_status == GNU_CACHE_MISS)
             fprintf(stderr,
-                    "dlfreeze: %s is absent from the GNU runtime cache; "
-                    "compiled default directories cannot be inferred "
-                    "safely\n",
+                    "dlfreeze: %s is absent from the GNU runtime cache, "
+                    "and the target's loader does not report its default "
+                    "directories\n",
                     name);
         else
             fprintf(stderr,
@@ -3299,7 +3405,8 @@ int dep_resolve(const char *exe_path, struct dep_list *deps)
     }
 
     deps->main_origin = strdup(origin);
-    if (!deps->main_origin) {
+    deps->main_path = strdup(real);
+    if (!deps->main_origin || !deps->main_path) {
         elf_info_free(&info);
         free(origin);
         free(real);
@@ -4873,6 +4980,8 @@ void dep_list_free(struct dep_list *deps)
     free(deps->interp_soname);
     free(deps->gnu_platform);
     free(deps->gnu_cache_path);
+    free(deps->gnu_system_path);
+    free(deps->main_path);
     gnu_cache_index_free(deps->gnu_cache_index);
     free(deps->gnu_cache_image);
     free(deps->musl_system_path);
