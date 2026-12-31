@@ -55399,6 +55399,9 @@ enum startup_page_kind {
 
 /* A separate mapping has to be worth this many pages. */
 #define STARTUP_RUN_PAGES 16U
+/* The loader's own read-only tables take up space in the artifact rather than
+ * a mapping at every start. */
+#define STARTUP_TABLE_RUN_PAGES 64U
 
 struct startup_image_builder {
     struct dlfrz_image_region *regions;
@@ -55480,6 +55483,10 @@ static void startup_describe_memory(struct startup_image_builder *builder,
 {
     const size_t page_size = builder->page_size;
     const size_t count = (end - start) / page_size;
+    const int own_tables = !obj && !(protection & PROT_WRITE) &&
+        startup_arena_contains((const void *)start);
+    const size_t run_pages =
+        own_tables ? STARTUP_TABLE_RUN_PAGES : STARTUP_RUN_PAGES;
     uint8_t *kinds = startup_scratch(count);
     uint32_t flags = 0;
 
@@ -55505,9 +55512,8 @@ static void startup_describe_memory(struct startup_image_builder *builder,
 
         while (run < count && kinds[run] == kinds[i])
             run++;
-        if (run - i < STARTUP_RUN_PAGES && run - i != count &&
-            kinds[i] != STARTUP_PAGE_SAVED &&
-            ((i > 0 && kinds[i - 1] == STARTUP_PAGE_SAVED) ||
+        if (run - i < run_pages && kinds[i] != STARTUP_PAGE_SAVED &&
+            (own_tables || (i > 0 && kinds[i - 1] == STARTUP_PAGE_SAVED) ||
              (run < count && kinds[run] == STARTUP_PAGE_SAVED)))
             memset(kinds + i, STARTUP_PAGE_SAVED, run - i);
         i = run;
@@ -56111,32 +56117,6 @@ static const struct dlopen_prediction_pages *startup_share_pages(
     return pages;
 }
 
-/* Fill what was unmapped again since the arena grew past START, so that few
- * mappings cover the read-only tables between.  An empty page would get a
- * mapping of its own. */
-static void startup_fill_holes(uintptr_t start)
-{
-    const size_t page_size = (size_t)g_page_size;
-
-    for (uintptr_t page = start; page < g_capture.arena_next;
-         page += page_size) {
-        uint8_t *mapping = mmap((void *)page, page_size,
-                                PROT_READ | PROT_WRITE,
-                                MAP_PRIVATE | MAP_ANONYMOUS |
-                                    MAP_FIXED_NOREPLACE, -1, 0);
-
-        if (mapping == MAP_FAILED)
-            continue;
-        if (mapping != (uint8_t *)page) {
-            (void)munmap(mapping, page_size);
-            continue;
-        }
-        mapping[0] = 1;
-        if (mprotect(mapping, page_size, PROT_READ) < 0)
-            startup_capture_fail("cannot protect memory");
-    }
-}
-
 /* Open every library which was seen being opened, note what its symbols
  * resolve to, and take it back without running any of its code. */
 static void startup_predict_dlopen(int nobj)
@@ -56148,7 +56128,6 @@ static void startup_predict_dlopen(int nobj)
     struct dlopen_prediction *first = NULL;
     const int demand_fill = g_symbol_name_demand_fill;
     const int names_sealed = g_symbol_names_sealed;
-    const uintptr_t arena_start = g_capture.arena_next;
     const struct loaded_obj **descriptions;
     uint8_t *kept;
 
@@ -56264,7 +56243,6 @@ static void startup_predict_dlopen(int nobj)
         memcpy(copy, g_capture.descriptions[mi], sizeof(*copy));
         descriptions[mi] = copy;
     }
-    startup_fill_holes(arena_start);
     if (first) {
         kept = mmap(NULL, tables.used, PROT_READ | PROT_WRITE,
                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -56358,6 +56336,23 @@ static uint32_t startup_required_isa(int nobj)
     return needed;
 }
 
+/* Fill what was unmapped again in the arena with empty pages, so that few
+ * mappings cover the read-only tables between. */
+static void startup_fill_holes(void)
+{
+    const size_t page_size = (size_t)g_page_size;
+
+    for (uintptr_t page = (uintptr_t)DLFRZ_IMAGE_ARENA_START;
+         page < g_capture.arena_next; page += page_size) {
+        void *mapping = mmap((void *)page, page_size, PROT_READ,
+                             MAP_PRIVATE | MAP_ANONYMOUS |
+                                 MAP_FIXED_NOREPLACE, -1, 0);
+
+        if (mapping != MAP_FAILED && mapping != (void *)page)
+            (void)munmap(mapping, page_size);
+    }
+}
+
 /* Finish everything which any process running this program would repeat, and
  * write the result out. */
 static void startup_capture_finish(const struct startup_plan *plan)
@@ -56420,6 +56415,7 @@ static void startup_capture_finish(const struct startup_plan *plan)
     startup_bind_static_tls(nobj);
     startup_predict_dlopen(nobj);
     startup_forget_process();
+    startup_fill_holes();
     capture = g_capture;
     memset(&g_capture, 0, sizeof(g_capture));
 
@@ -56651,6 +56647,22 @@ static volatile uint32_t *startup_fork_cookie(const void *file_page)
     return cookie;
 }
 
+#ifndef MADV_NOHUGEPAGE
+#define MADV_NOHUGEPAGE 15
+#endif
+
+/* A prepared process uses few pages of the loader's large tables.  Keep the
+ * first write to them from allocating and clearing a huge page. */
+static void startup_use_small_pages(void)
+{
+    uint64_t start = (uint64_t)(uintptr_t)dlfrz_loader_bss_start;
+    uint64_t end = page_floor((uint64_t)(uintptr_t)dlfrz_loader_bss_end);
+
+    if (u64_align_up_checked(start, g_page_size, &start) && start < end)
+        (void)arch_raw_syscall3(SYS_madvise, (long)start,
+                                (long)(end - start), MADV_NOHUGEPAGE);
+}
+
 int loader_start_image(const struct dlfrz_image_header *header,
                        uint64_t available, const uint8_t seed[16],
                        const uint8_t *mem, uint64_t mem_foff, int fd,
@@ -56693,6 +56705,7 @@ int loader_start_image(const struct dlfrz_image_header *header,
                             cache_path, preload_path, envp))
         return -1;
 
+    startup_use_small_pages();
     for (; mapped < header->region_count; mapped++)
         if (!(regions[mapped].flags & DLFRZ_IMAGE_REGION_CPU) &&
             startup_map_region(&regions[mapped], fd, hwcap2) < 0)

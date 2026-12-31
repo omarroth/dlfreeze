@@ -5541,7 +5541,8 @@ static __attribute__((noinline)) void bs_start_image(
 
     /* The random seed in the header shows that this is the running artifact
      * and not, say, a compressor's packed form of it. */
-    fd = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
+    fd = (int)syscall(SYS_openat, AT_FDCWD, "/proc/self/exe",
+                      O_RDONLY | O_LARGEFILE | O_CLOEXEC, 0);
     if (fd < 0)
         return;
     if (full_pread(fd, &stored, sizeof(stored), offset) == 0 &&
