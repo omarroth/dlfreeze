@@ -35385,7 +35385,7 @@ static int *pointers[] = {
 };
 static int (*volatile shared)(void) = image_shared_value;
 static int (*volatile library)(int) = image_library_value;
-#if defined(__GLIBC__)
+#if defined(__GLIBC__) && !defined(NO_RESOLVER)
 static int chosen(void) { return 20000; }
 static int (*choose(void))(void) { return chosen; }
 int image_chosen(void) __attribute__((ifunc("choose")));
@@ -35415,7 +35415,11 @@ int image_plugin_call(void)
 }
 C
     if ! gcc -shared -fPIC -O2 -o "$root/libimage.so" "$root/library.c" ||
-       ! gcc -shared -fPIC -O2 -o "$root/libimagedep.so" "$root/dep.c" ||
+       ! { gcc -shared -fPIC -O2 -o "$root/libimagedep.so" "$root/dep.c" \
+                2>/dev/null ||
+           # Not every compiler can make resolvers for its target.
+           gcc -shared -fPIC -O2 -DNO_RESOLVER -o "$root/libimagedep.so" \
+                "$root/dep.c"; } ||
        ! gcc -shared -fPIC -O2 -o "$root/libimageother.so" \
             "$root/other.c" ||
        ! gcc -shared -fPIC -O2 -o "$root/libimageplugin.so" \
