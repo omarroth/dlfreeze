@@ -971,8 +971,13 @@ export DLFREEZE_REQUIRE_DIRECT
 DLFREEZE_REQUIRE_DIRECT_FULL_SUITE_ONLY=1
 export DLFREEZE_REQUIRE_DIRECT_FULL_SUITE_ONLY
 echo "full-suite direct coverage required: $DLFREEZE_REQUIRE_DIRECT"
-if run_suite bash tests/run_tests.sh build; then
+suite_rc=0
+run_suite bash tests/run_tests.sh build || suite_rc=$?
+if [ "$suite_rc" -eq 0 ]; then
     echo "Test suite: all passed"
+elif [ "$suite_rc" -eq 124 ] || [ "$suite_rc" -eq 137 ]; then
+    echo "ERROR: test suite stopped at its limit of $TEST_SUITE_TIMEOUT seconds (exit $suite_rc)"
+    exit 1
 else
     echo "ERROR: test suite failed"
     exit 1
