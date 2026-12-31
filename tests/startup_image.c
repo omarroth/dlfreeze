@@ -15,6 +15,7 @@
 
 extern int image_library_value(int);
 extern __thread int image_library_tls;
+extern int image_library_add(int);
 extern const char image_library_text[16]; /* a copy relocation without PIC */
 
 static __thread int own_tls = 41;
@@ -23,6 +24,7 @@ static const char *constructor_name;
 static int relocated_value = 3;
 static int *relocated = &relocated_value;
 
+#if defined(__GLIBC__)
 static void __attribute__((constructor))
 construct(int argc, char **argv, char **envp)
 {
@@ -30,12 +32,20 @@ construct(int argc, char **argv, char **envp)
     constructor_name = argc > 1 ? argv[1] : "none";
     (void)envp;
 }
+#else
+/* Other C libraries need not pass a constructor any arguments. */
+static void __attribute__((constructor)) construct(void)
+{
+    constructed = 1;
+    constructor_name = "constructed";
+}
+#endif
 
 static void *thread_main(void *argument)
 {
     own_tls++;
     image_library_tls += 2;
-    *(int *)argument = own_tls * 1000 + image_library_tls;
+    *(int *)argument = own_tls * 1000 + image_library_add(10);
     return NULL;
 }
 
@@ -66,6 +76,22 @@ static int from_image(void)
     if (maps)
         fclose(maps);
     return found;
+}
+
+/* What a library opened later binds to depends on what was opened before. */
+static int open_libraries(void)
+{
+    int (*call)(void);
+    void *handle;
+
+    if (getenv("IMAGE_OTHER") &&
+        !dlopen("libimageother.so", RTLD_NOW | RTLD_GLOBAL))
+        return -1;
+    handle = dlopen("libimageplugin.so", RTLD_NOW);
+    if (!handle)
+        return -1;
+    *(void **)&call = dlsym(handle, "image_plugin_call");
+    return call ? call() : -1;
 }
 
 int main(int argc, char **argv)
@@ -106,6 +132,8 @@ int main(int argc, char **argv)
         return 3;
     printf("child %d self %d\n", WEXITSTATUS(status),
            dlsym(RTLD_DEFAULT, "image_library_value") != NULL);
+    if (getenv("IMAGE_OPEN"))
+        printf("opened %d\n", open_libraries());
     printf("#image %d\n#guard %lx\n", from_image(),
            (unsigned long)stack_guard());
     return 7;

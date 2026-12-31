@@ -35365,8 +35365,28 @@ static int base = 10;
 static int *pointer = &base;
 __attribute__((constructor)) static void add(void) { (*pointer)++; }
 int image_library_value(int value) { return *pointer * value; }
+int image_library_add(int value) { return image_library_tls += value; }
+C
+    echo 'int image_shared_value(void) { return 100; }' >"$root/dep.c"
+    echo 'int image_shared_value(void) { return 200; }' >"$root/other.c"
+    cat > "$root/plugin.c" <<'C'
+extern __thread int image_library_tls;
+extern int image_shared_value(void);
+extern int image_library_value(int);
+extern int image_absent(void) __attribute__((weak));
+int image_plugin_call(void)
+{
+    return image_shared_value() + image_library_value(1) +
+        image_library_tls * 1000 + (image_absent ? 1 : 0);
+}
 C
     if ! gcc -shared -fPIC -O2 -o "$root/libimage.so" "$root/library.c" ||
+       ! gcc -shared -fPIC -O2 -o "$root/libimagedep.so" "$root/dep.c" ||
+       ! gcc -shared -fPIC -O2 -o "$root/libimageother.so" \
+            "$root/other.c" ||
+       ! gcc -shared -fPIC -O2 -o "$root/libimageplugin.so" \
+            "$root/plugin.c" -L"$root" -limagedep -limage \
+            -Wl,-rpath,"$(realpath "$root")" ||
        ! gcc -O2 -Wall -Wextra -o "$root/main" tests/startup_image.c \
             -L"$root" -limage -Wl,-rpath,"$(realpath "$root")" \
             -ldl -pthread; then
@@ -35414,7 +35434,8 @@ C
     fi
 
     # The last occurrence is the image; the bootstrap also names the magic.
-    at=$(LC_ALL=C grep -abo DLFRZIMG "$root/out" | tail -1 | cut -d: -f1)
+    at=$(strings -a -t d "$root/out" | awk '$2 ~ /^DLFRZIMG/ { at = $1 }
+        END { print at + 0 }')
     size=$(stat -c %s "$root/out")
     for kind in seed table; do
         [ "$kind" = table ] && where=$((at + 160)) || where=$((at + 48))
@@ -35460,6 +35481,30 @@ C
         fail "$name with a frozen command line" \
             "exit=$rc output=$actual $(tail -3 "$root/log")"
     fi
+
+    # Freeze with every library seen being opened, then open them both with
+    # the scope the packer assumed and with one that changes the answers.
+    if ! run_freeze env IMAGE_OPEN=1 IMAGE_OTHER=1 "$DLFREEZE" -t \
+            -o "$root/opens" "$root/main" >"$root/log" 2>&1 ||
+       ! grep -Fq 'fast start : yes' "$root/log"; then
+        fail "$name with libraries opened later" "$(tail -5 "$root/log")"
+        rm -rf "$root"
+        return
+    fi
+    for kind in IMAGE_NONE=1 IMAGE_OTHER=1; do
+        actual=""; native=""; rc=0
+        capture_output native env IMAGE_OPEN=1 "$kind" "$root/main" || true
+        capture_output actual env IMAGE_OPEN=1 "$kind" "$root/opens" || rc=$?
+        if [ "$rc" -eq 7 ] && grep -qx '#image 1' <<<"$actual" &&
+           grep -Eq '^opened [1-9]' <<<"$actual" &&
+           [ "$(grep -v '^#' <<<"$actual")" = \
+             "$(grep -v '^#' <<<"$native")" ]; then
+            pass "$name with libraries opened later ($kind)"
+        else
+            fail "$name with libraries opened later ($kind)" \
+                "exit=$rc output=$actual native=$native"
+        fi
+    done
     rm -rf "$root"
 }
 

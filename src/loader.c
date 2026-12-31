@@ -16050,6 +16050,10 @@ static void *runtime_tls_get_addr(uintptr_t tp, unsigned long modid,
     return runtime_tls_get_addr_slow(tp, modid, ti_offset);
 }
 
+/* A module number which says that the offset counts from the thread pointer:
+ * the storage of a library present from the start is there in every thread. */
+#define TLS_MODULE_STATIC ULONG_MAX
+
 static void *stub_tls_get_addr(struct tls_index *ti)
 {
     uintptr_t tp;
@@ -16062,6 +16066,8 @@ static void *stub_tls_get_addr(struct tls_index *ti)
     tp = arch_get_tp();
     modid = ti->ti_module;
     offset = ti->ti_offset;
+    if (modid == TLS_MODULE_STATIC)
+        return (void *)(tp + offset);
     if (runtime_tls_get_addr_fast(tp, modid, offset, &result))
         return result;
     return runtime_tls_get_addr_slow(tp, modid, offset);
@@ -16127,6 +16133,8 @@ static void *stub_tls_get_addr_glibc_dtv8(struct tls_index *ti)
     uintptr_t tls_base;
     uint64_t generation;
 
+    if (ti->ti_module == TLS_MODULE_STATIC)
+        return (void *)(arch_get_tp() + ti->ti_offset);
     dtv = (uintptr_t *)arch_read_tp_offset(8);
     generation = glibc_dtv_generation_current();
     if (dtv[0] != generation)
@@ -17047,7 +17055,35 @@ struct dl_tls_publication_plan {
  * publication are deferred until every DT_NEEDED edge and relocation has
  * succeeded, so a late missing dependency cannot run an earlier object's
  * constructor. */
+/* What an embedded library's symbols resolve to when it is opened, worked out
+ * while packing.  The answers depend only on which objects the lookup visits
+ * and in what order, so they hold wherever that order is the same. */
+struct dlopen_prediction_object {
+    uint32_t manifest_index_plus_one;
+    uint32_t symbol_count;
+    const uint32_t *symbols;       /* DLOPEN_PREDICTION_*, by symbol index */
+};
+struct dlopen_prediction {
+    const struct dlopen_prediction *next;
+    uint32_t root_manifest_index_plus_one;
+    uint16_t order_count;
+    uint16_t object_count;
+    const uint32_t *order;         /* dlopen_prediction_identity() */
+    const struct dlopen_prediction_object *objects;
+};
+/* A symbol's answer is the place of its provider in the lookup order plus
+ * one, then the index of the definition there.  Zero means none is known. */
+#define DLOPEN_PREDICTION_INDEX_BITS 20U
+#define DLOPEN_PREDICTION_INDEX_MASK \
+    ((UINT32_C(1) << DLOPEN_PREDICTION_INDEX_BITS) - 1U)
+#define DLOPEN_PREDICTION_PLACE_MAX \
+    (UINT32_MAX >> DLOPEN_PREDICTION_INDEX_BITS)
+static const struct dlopen_prediction *g_dlopen_predictions;
+static int g_startup_object_count;
+
 struct dl_load_transaction {
+    /* Set only while its lookup order is the one in prediction_order. */
+    const struct dlopen_prediction *prediction;
     int active;
     int irreversible_effects_possible;
     int publish_global;
@@ -17087,6 +17123,7 @@ struct dl_load_transaction {
 };
 
 static struct dl_load_transaction g_dl_transaction;
+static uint16_t g_dl_prediction_order[MAX_TOTAL_OBJS];
 
 /* ==== Embedded data-file VFS ========================================== */
 /*
@@ -19100,12 +19137,28 @@ static int vfs_unregister_dir_handle_locked(struct vfs_dir_handle *handle)
     return 0;
 }
 
+/* The memory of the last closed directory, kept for the next one. */
+static uintptr_t g_vfs_spare_dir_handle;
+
+static void vfs_free_dir_handle(struct vfs_dir_handle *handle)
+{
+    uintptr_t expected = 0;
+
+    if (!__atomic_compare_exchange_n(&g_vfs_spare_dir_handle, &expected,
+                                     (uintptr_t)handle, 0,
+                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        (void)VFS_SYSCALL(SYS_munmap, handle, sizeof(*handle));
+}
+
 static struct vfs_dir_handle *vfs_alloc_dir_handle(void)
 {
-    void *mapping = (void *)(uintptr_t)VFS_SYSCALL(
-        SYS_mmap, NULL, sizeof(struct vfs_dir_handle),
-        PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *mapping = (void *)__atomic_exchange_n(
+        &g_vfs_spare_dir_handle, (uintptr_t)0, __ATOMIC_ACQUIRE);
 
+    if (!mapping)
+        mapping = (void *)(uintptr_t)VFS_SYSCALL(
+            SYS_mmap, NULL, sizeof(struct vfs_dir_handle),
+            PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapping == MAP_FAILED)
         return NULL;
     memset(mapping, 0, sizeof(struct vfs_dir_handle));
@@ -19945,7 +19998,7 @@ static void *vfs_opendir(const char *path)
         if (h->vfs_path_len >= PATH_MAX) {
             if (fd >= 0)
                 (void)VFS_SYSCALL(SYS_close, fd);
-            VFS_SYSCALL(SYS_munmap, h, sizeof(*h));
+            vfs_free_dir_handle(h);
             set_loader_errno(ENAMETOOLONG);
             return NULL;
         }
@@ -19969,7 +20022,7 @@ static void *vfs_opendir(const char *path)
 
         (void)VFS_SYSCALL(SYS_close, fd);
         if (saved_errno != ESTALE) {
-            (void)VFS_SYSCALL(SYS_munmap, h, sizeof(*h));
+            vfs_free_dir_handle(h);
             vfs_dirfd_unlock(lock_token);
             set_loader_errno(saved_errno);
             return NULL;
@@ -20509,7 +20562,7 @@ static int vfs_closedir(void *dirp)
         forget_vfs_dirfd_locked(h->fd_compat);
     }
     vfs_free_dir_positions_locked(h);
-    VFS_SYSCALL(SYS_munmap, h, sizeof(*h));
+    vfs_free_dir_handle(h);
     vfs_dir_handle_hint_remove_bucket_locked(handle_hint_bucket);
     vfs_dirfd_unlock(lock_token);
     if (result < 0)
@@ -24348,6 +24401,9 @@ enum {
 /* Comparing one name costs far less than hashing it. */
 #define LOADED_SYMBOL_NAME_COMPARE_SHIFT 3U
 #define LOADED_SYMBOL_NAME_WORK_OVERHEAD 8U
+/* Few names of an object opened after startup are ever looked up, so do more
+ * work on them singly than its small string table alone would allow. */
+#define LOADED_SYMBOL_NAME_LATE_WORK (16U << 10)
 
 static const struct loaded_symbol_name_key *loaded_symbol_name_keys(
     const struct loaded_obj *obj)
@@ -24380,7 +24436,8 @@ static int admit_loaded_symbol_names(struct loaded_obj *obj)
     uint32_t previous_version = UINT32_MAX;
 
     if ((!g_symbol_name_demand_fill && !g_symbol_names_sealed) ||
-        obj->dynsym_count < LOADED_SYMBOL_NAMES_DEFER_MIN ||
+        (!g_symbol_names_sealed &&
+         obj->dynsym_count < LOADED_SYMBOL_NAMES_DEFER_MIN) ||
         !obj->dynstr || obj->dynstr_size == 0 ||
         obj->dynstr[obj->dynstr_size - 1U] != '\0' ||
         obj->dynsym_admitted_count != obj->dynsym_count ||
@@ -24449,6 +24506,9 @@ static int admit_loaded_symbol_names(struct loaded_obj *obj)
     obj->versym_readonly = obj->versym ? 1 : 0;
     obj->symbol_name_work = 0;
     obj->symbol_name_work_limit = obj->dynstr_size;
+    if (g_symbol_names_sealed &&
+        obj->symbol_name_work_limit < LOADED_SYMBOL_NAME_LATE_WORK)
+        obj->symbol_name_work_limit = LOADED_SYMBOL_NAME_LATE_WORK;
     obj->symbol_name_state = LOADED_SYMBOL_NAMES_DEFERRED;
     return 0;
 }
@@ -27211,6 +27271,89 @@ static int dl_transient_relocation_scope_root(
         return 1;
     }
     return 0;
+}
+
+/* Return the predicted definition of one symbol of an object which is being
+ * opened.  Such a symbol is none which the loader itself provides. */
+static const ElfW(Sym) *dlopen_predicted_definition(
+    const struct loaded_obj *requester, uint32_t sym_index,
+    const struct loaded_obj *objs, struct loaded_obj **owner_out)
+{
+    const struct dlopen_prediction *prediction = g_dl_transaction.prediction;
+    struct loaded_obj *owner;
+    uint32_t answer;
+    uint32_t place;
+    uint32_t index;
+
+    if (!prediction || objs != g_all_objs ||
+        requester < &g_all_objs[g_dl_transaction.start_nobj] ||
+        requester >= &g_all_objs[g_nobj])
+        return NULL;
+    for (uint16_t i = 0; i < prediction->object_count; i++) {
+        const struct dlopen_prediction_object *object =
+            &prediction->objects[i];
+
+        if (object->manifest_index_plus_one !=
+                requester->frozen_manifest_index_plus_one)
+            continue;
+        if (sym_index >= object->symbol_count)
+            return NULL;
+        answer = object->symbols[sym_index];
+        place = answer >> DLOPEN_PREDICTION_INDEX_BITS;
+        index = answer & DLOPEN_PREDICTION_INDEX_MASK;
+        if (place == 0 || place > prediction->order_count)
+            return NULL;
+        owner = &g_all_objs[g_dl_prediction_order[place - 1]];
+        if (!owner->dynsym || index >= owner->dynsym_count)
+            return NULL;
+        *owner_out = owner;
+        return &owner->dynsym[index];
+    }
+    return NULL;
+}
+
+/* The startup objects of one artifact always have the same table index. */
+static uint32_t dlopen_prediction_identity(uint16_t object_index)
+{
+    if (object_index < g_startup_object_count)
+        return UINT32_C(0x80000000) | object_index;
+    return g_all_objs[object_index].frozen_manifest_index_plus_one;
+}
+
+/* Find the prediction for the complete graph of the active transaction. */
+static void dlopen_prediction_select(void)
+{
+    const struct dlopen_prediction *prediction = g_dlopen_predictions;
+    uint32_t root;
+    uint16_t count;
+
+    g_dl_transaction.prediction = NULL;
+    if (!prediction || !g_dl_transaction.scope_root_valid ||
+        g_dl_transaction.scope_root < g_dl_transaction.start_nobj)
+        return;
+    root = g_all_objs[g_dl_transaction.scope_root]
+        .frozen_manifest_index_plus_one;
+    if (root == 0)
+        return;
+    while (prediction && prediction->root_manifest_index_plus_one != root)
+        prediction = prediction->next;
+    if (!prediction ||
+        dl_compute_root_lookup_order(g_dl_transaction.scope_root, g_nobj,
+                                     g_dl_prediction_order, &count) < 0 ||
+        count != prediction->order_count)
+        return;
+    for (uint16_t i = 0; i < count; i++)
+        if (prediction->order[i] == 0 ||
+            prediction->order[i] !=
+                dlopen_prediction_identity(g_dl_prediction_order[i]))
+            return;
+    /* The order is that of one root, so every object must look there. */
+    for (int i = g_dl_transaction.start_nobj; i < g_nobj; i++)
+        if (!g_all_objs[i].relocation_scope_root_valid ||
+            g_all_objs[i].relocation_scope_root !=
+                g_dl_transaction.scope_root)
+            return;
+    g_dl_transaction.prediction = prediction;
 }
 
 static const ElfW(Sym) *lookup_relocation_definition_uncached(
@@ -34471,6 +34614,10 @@ static uint64_t lookup_relocation_special_query(
     if (!requester || !requester->dynsym || sym_index == 0 ||
         sym_index >= requester->dynsym_count)
         return 0;
+    if (!skip_requester &&
+        dlopen_predicted_definition(requester, sym_index, objs,
+                                    &definition_owner))
+        return 0;
     reference = loaded_dynsym(requester, sym_index);
     if (!reference)
         return 0;
@@ -35104,7 +35251,10 @@ static const ElfW(Sym) *lookup_relocation_definition(
 
     if (owner_out)
         *owner_out = NULL;
-    if (relocation_definition_cache_lookup(
+    if ((!skip_requester &&
+         (definition = dlopen_predicted_definition(
+              requester, sym_index, objs, &owner)) != NULL) ||
+        relocation_definition_cache_lookup(
             requester, sym_index, objs, nobj, skip_requester,
             &owner, &definition)) {
         if (owner_out)
@@ -35619,6 +35769,21 @@ static int relocation_symbol_ifunc_classification_with_value(
 #ifdef DLFREEZE_SYMBOL_LOOKUP_COMPLEXITY_GATE
     g_relocation_ifunc_classification_calls++;
 #endif
+    definition = dlopen_predicted_definition(requester, sym_index, objs,
+                                             &owner);
+    if (definition) {
+        is_ifunc = ELFW(ST_TYPE)(definition->st_info) == STT_GNU_IFUNC;
+        stable = is_ifunc || !ordinary_value_out ||
+            (resolve_defined_symbol_address(
+                 owner, definition, &ordinary_value, NULL) &&
+             !relocation_definition_requires_native_glibc_gmon(
+                 requester, sym_index, objs, nobj, owner));
+        if (stable && ordinary_value_out)
+            *ordinary_value_out = ordinary_value;
+        if (stable_out)
+            *stable_out = stable;
+        return is_ifunc;
+    }
 
     if (relocation_definition_cache_ifunc_lookup(
             requester, sym_index, objs, nobj, &is_ifunc,
@@ -37860,7 +38025,8 @@ static int make_file_range_writable(uint64_t base, const ElfW(Phdr) *ph)
                     PROT_READ | PROT_WRITE);
 }
 
-static int zero_segment_bss_tail(uint64_t base, const ElfW(Phdr) *ph)
+static int zero_segment_bss_tail(uint64_t base, const ElfW(Phdr) *ph,
+                                 int writable)
 {
     uint64_t zero_off;
     uint64_t zero_end;
@@ -37888,9 +38054,10 @@ static int zero_segment_bss_tail(uint64_t base, const ElfW(Phdr) *ph)
         page = page_floor(raw_zero);
 
         if (page_end <= page || page_end - page > SIZE_MAX ||
-            mprotect((void *)(uintptr_t)page,
-                     (size_t)(page_end - page),
-                     PROT_READ | PROT_WRITE) < 0)
+            (!writable &&
+             mprotect((void *)(uintptr_t)page,
+                      (size_t)(page_end - page),
+                      PROT_READ | PROT_WRITE) < 0))
             return -1;
         memset((void *)(uintptr_t)raw_zero, 0,
                (size_t)(zero_end - zero_off));
@@ -38132,6 +38299,7 @@ static int map_object(const uint8_t *mem, uint64_t mem_foff, int srcfd,
         uint64_t populated_file_bytes = 0;
         int final_protection_already = 0;
         int final_protection;
+        int writable = 0;
 
         if (ph->p_type != PT_LOAD || ph->p_memsz == 0) continue;
         final_protection =
@@ -38229,9 +38397,20 @@ static int map_object(const uint8_t *mem, uint64_t mem_foff, int srcfd,
                 }
             }
         }
-        if (populated_file_bytes < ph->p_filesz) {
+        if (populated_file_bytes < ph->p_filesz ||
+            ph->p_memsz != ph->p_filesz)
             final_protection_already = 0;
-            if (!anonymous_copy_mode &&
+        /* A segment which stays writable can have its protection now, once,
+         * instead of around each of the steps below. */
+        if (!final_protection_already && !anonymous_copy_mode &&
+            final_protection == (PROT_READ | PROT_WRITE)) {
+            if (set_segment_protection(base, ph, final_protection) < 0)
+                goto fail;
+            writable = 1;
+            final_protection_already = 1;
+        }
+        if (populated_file_bytes < ph->p_filesz) {
+            if (!anonymous_copy_mode && !writable &&
                 make_file_range_writable(base, ph) < 0)
                 goto fail;
             memcpy((void *)(uintptr_t)(base + ph->p_vaddr +
@@ -38243,7 +38422,8 @@ static int map_object(const uint8_t *mem, uint64_t mem_foff, int srcfd,
          * .bss pages are already zero from the anonymous reservation.  A
          * purely anonymous producer has not overlaid that tail with file
          * bytes, so it must remain untouched. */
-        if (!anonymous_copy_mode && zero_segment_bss_tail(base, ph) < 0)
+        if (!anonymous_copy_mode &&
+            zero_segment_bss_tail(base, ph, writable) < 0)
             goto fail;
         /* Disjoint PT_LOAD page ranges were admitted above, so finalizing
          * each segment cannot interfere with a later population.  A wholly
@@ -38252,8 +38432,6 @@ static int map_object(const uint8_t *mem, uint64_t mem_foff, int srcfd,
          * was moved into an R-only target.  Avoid a redundant mprotect for
          * those common read-only segments; copied bytes, BSS tails, and
          * executable/writable mremap targets retain the full transition. */
-        if (ph->p_memsz != ph->p_filesz)
-            final_protection_already = 0;
         if (!final_protection_already &&
             !(anonymous_copy_mode && ph->p_filesz != 0 &&
               final_protection == (PROT_READ | PROT_WRITE)) &&
@@ -46706,6 +46884,35 @@ static int dl_gnu_cache_key_compare(const char *left, const char *right,
     return 0;
 }
 
+/* Find the first entry which can name a library, as glibc does: ldconfig
+ * sorts entries by name, last name first.  Entry 0 with *sorted_out clear
+ * means that a name on the way cannot be compared. */
+static uint32_t dl_gnu_cache_first_entry(
+    const uint8_t *cache_base, size_t strings_start, size_t strings_end,
+    const struct dl_gnu_cache_entry *entries, uint32_t count,
+    const char *needed, int *sorted_out)
+{
+    uint32_t low = 0;
+    uint32_t high = count;
+
+    *sorted_out = 0;
+    while (low < high) {
+        uint32_t middle = low + (high - low) / 2;
+        const char *key = dl_gnu_cache_string(
+            cache_base, strings_start, strings_end, entries[middle].key);
+        int order;
+
+        if (!key || dl_gnu_cache_key_compare(key, needed, &order) < 0)
+            return 0;
+        if (order > 0)
+            low = middle + 1;
+        else
+            high = middle;
+    }
+    *sorted_out = 1;
+    return low;
+}
+
 /* Old cache string offsets are relative to the byte immediately following
  * the entry array.  Validate every record, including unrelated ABI entries,
  * before selecting the first exact-ABI match. */
@@ -47340,6 +47547,7 @@ static int dl_gnu_cache_lookup_path(const char *cache_path,
     int kernel_osversion_known;
     int unsupported_legacy_hwcap = 0;
     int target_tunables = 0;
+    int sorted;
     int result = -1;
 
     if (!cache_path || !needed || !needed[0] || !candidate ||
@@ -47436,12 +47644,16 @@ static int dl_gnu_cache_lookup_path(const char *cache_path,
     kernel_osversion_known = g_glibc_minor <= 35 &&
         dl_kernel_osversion(&kernel_osversion) == 0;
 
-    for (uint32_t i = 0; i < header->nlibs; i++) {
+    for (uint32_t i = dl_gnu_cache_first_entry(
+             cache_base, strings_start, strings_end, entries,
+             header->nlibs, needed, &sorted);
+         i < header->nlibs; i++) {
         const char *key = dl_gnu_cache_string(
             cache_base, strings_start, strings_end, entries[i].key);
         const char *value = dl_gnu_cache_string(
             cache_base, strings_start, strings_end, entries[i].value);
         uint32_t priority;
+        int position;
 
         if (!key || !value || !key[0] || value[0] != '/')
             goto malformed;
@@ -47453,6 +47665,10 @@ static int dl_gnu_cache_lookup_path(const char *cache_path,
                 goto malformed;
         }
         previous_key = key;
+        if (sorted &&
+            (dl_gnu_cache_key_compare(key, needed, &position) < 0 ||
+             position != 0))
+            break;
         if ((uint32_t)entries[i].flags != DL_GNU_CACHE_DEFAULT_ID ||
             strcmp(key, needed) != 0)
             continue;
@@ -49772,6 +49988,7 @@ static int dl_transaction_commit(void)
                      ": cannot establish lookup scope");
         return -1;
     }
+    dlopen_prediction_select();
     count = g_dl_transaction.pending_init_count;
     start_nobj = g_dl_transaction.start_nobj;
     scope_root = &g_all_objs[g_dl_transaction.scope_root];
@@ -54476,7 +54693,7 @@ static int start_prepared_program(const struct startup_plan *plan)
      * loader failures may safely publish errno through its TLS accessor. */
     g_target_errno_ready = 1;
 
-    if (install_vfs_libc_gateways(objs, nobj) < 0) {
+    if (!plan->restored && install_vfs_libc_gateways(objs, nobj) < 0) {
         ldr_err("target libc cannot route private opens through captured VFS",
                 NULL);
         _exit(127);
@@ -55321,6 +55538,272 @@ static void startup_save_tunables(void)
     (void)munmap(saved, size);
 }
 
+/* Where threads keep one glibc library's storage never changes, so let the
+ * entries which __tls_get_addr reads name the place instead of a module whose
+ * storage has to be looked up. */
+static void startup_bind_static_tls(int nobj)
+{
+#if defined(__x86_64__)
+    if (g_is_musl_runtime || g_glibc_tcb_dtv_off != 8)
+        return;
+    for (int i = 0; i < nobj; i++) {
+        struct loaded_obj *obj = &g_all_objs[i];
+
+        for (enum loaded_rela_table table = LOADED_RELA_DYNAMIC;
+             table < LOADED_RELA_TABLE_COUNT; table++) {
+            size_t count = loaded_rela_table_count(obj, table);
+
+            for (size_t j = 0; j < count; j++) {
+                struct tls_index entry;
+                ElfW(Rela) relocation;
+                void *slot;
+
+                if (!loaded_rela_read(obj, table, j, &relocation))
+                    startup_capture_fail("relocations");
+                if (ELFW(R_TYPE)(relocation.r_info) != ARCH_RELOC_DTPMOD ||
+                    !loaded_obj_vaddr_pointer(obj, relocation.r_offset,
+                                              sizeof(entry), PF_W, &slot))
+                    continue;
+                memcpy(&entry, slot, sizeof(entry));
+                for (int k = 0; k < nobj; k++) {
+                    const struct loaded_obj *owner = &g_all_objs[k];
+
+                    if (owner->tls.memsz == 0 ||
+                        owner->tls.modid != entry.ti_module ||
+                        entry.ti_offset >= owner->tls.memsz)
+                        continue;
+                    entry.ti_module = TLS_MODULE_STATIC;
+                    entry.ti_offset += (unsigned long)owner->tls.tpoff;
+                    memcpy(slot, &entry, sizeof(entry));
+                    break;
+                }
+            }
+        }
+    }
+#else
+    (void)nobj;
+#endif
+}
+
+/* Tables under construction.  They are made between the short-lived mappings
+ * of the rehearsal, so collect them elsewhere and keep one compact copy. */
+struct startup_table_builder {
+    uint8_t *base;
+    size_t used;
+    size_t capacity;
+};
+
+static void *startup_table_add(struct startup_table_builder *tables,
+                               size_t count, size_t size)
+{
+    size_t bytes;
+    void *result;
+
+    if (__builtin_mul_overflow(count, size, &bytes) ||
+        bytes > tables->capacity - tables->used)
+        return NULL;
+    result = tables->base + tables->used;
+    tables->used += (bytes + 7) & ~(size_t)7;
+    if (tables->used > tables->capacity)
+        return NULL;
+    return result;
+}
+
+/* Record what one object which was just mapped would bind to. */
+static const uint32_t *startup_predict_symbols(
+    struct startup_table_builder *tables,
+    struct loaded_obj *obj, const uint16_t *order, uint16_t order_count,
+    uint32_t *count_out)
+{
+    uint32_t limit = 0;
+    uint32_t *symbols = NULL;
+
+    for (int pass = 0; pass < 2; pass++) {
+        for (enum loaded_rela_table table = LOADED_RELA_DYNAMIC;
+             table < LOADED_RELA_TABLE_COUNT; table++) {
+            size_t count = loaded_rela_table_count(obj, table);
+
+            for (size_t i = 0; i < count; i++) {
+                const ElfW(Sym) *definition;
+                struct loaded_obj *owner = NULL;
+                ElfW(Rela) relocation;
+                int cacheable = 0;
+                uint32_t index;
+                size_t defined;
+
+                if (!loaded_rela_read(obj, table, i, &relocation))
+                    return NULL;
+                index = ELFW(R_SYM)(relocation.r_info);
+                if (index == 0 || index >= obj->dynsym_count)
+                    continue;
+                if (pass == 0) {
+                    if (index >= limit)
+                        limit = index + 1;
+                    continue;
+                }
+                if (symbols[index] != 0 ||
+                    lookup_relocation_special(obj, index, g_all_objs,
+                                              g_nobj, 0) != 0)
+                    continue;
+                definition = lookup_relocation_definition_uncached(
+                    obj, index, g_all_objs, g_nobj, 0, &owner, &cacheable);
+                if (!definition || !owner || !cacheable)
+                    continue;
+                defined = (size_t)(definition - owner->dynsym);
+                if (defined > DLOPEN_PREDICTION_INDEX_MASK)
+                    continue;
+                for (uint16_t place = 0; place < order_count &&
+                         place < DLOPEN_PREDICTION_PLACE_MAX; place++)
+                    if (&g_all_objs[order[place]] == owner) {
+                        symbols[index] =
+                            ((uint32_t)place + 1U)
+                                << DLOPEN_PREDICTION_INDEX_BITS |
+                            (uint32_t)defined;
+                        break;
+                    }
+            }
+        }
+        if (pass == 0) {
+            *count_out = limit;
+            if (limit == 0)
+                return NULL;
+            symbols = startup_table_add(tables, limit, sizeof(*symbols));
+            if (!symbols)
+                return NULL;
+        }
+    }
+    return symbols;
+}
+
+/* Open every library which was seen being opened, note what its symbols
+ * resolve to, and take it back without running any of its code. */
+static void startup_predict_dlopen(int nobj)
+{
+    /* Enough for thousands of libraries; the rest just look symbols up. */
+    const uintptr_t arena_limit = DLFRZ_IMAGE_ARENA_START +
+        (DLFRZ_IMAGE_ARENA_END - DLFRZ_IMAGE_ARENA_START) / 2;
+    struct startup_table_builder tables = { .capacity = 64U << 20 };
+    struct dlopen_prediction *first = NULL;
+    uint8_t *kept;
+
+    if (g_frozen_num_entries == 0)
+        return;
+    tables.base = startup_scratch(tables.capacity);
+    g_startup_object_count = nobj;
+    for (uint32_t mi = 0; mi < g_frozen_num_entries &&
+             g_capture.arena_next < arena_limit; mi++) {
+        const struct dl_rpath_scope *own = NULL;
+        const struct dl_rpath_scope *child = NULL;
+        struct dlopen_prediction_object *objects = NULL;
+        struct dlopen_prediction *prediction = NULL;
+        const struct loaded_obj *main_object;
+        const struct loaded_obj *root;
+        uint32_t *identities = NULL;
+        uint16_t order_count = 0;
+        size_t scope_count = 0;
+        int added;
+        int known;
+
+        if (!(g_frozen_metas[mi].flags & LDR_FLAG_DLOPEN) ||
+            (g_frozen_metas[mi].flags & (LDR_FLAG_INTERP | LDR_FLAG_DATA)))
+            continue;
+        dl_transaction_begin(0, 1);
+        main_object = dl_main_object();
+        known = main_object &&
+            (g_is_musl_runtime
+                 ? dl_build_musl_loader_scopes(
+                       main_object, g_dl_transaction.rpath_scopes, MAX_TOTAL_OBJS,
+                       &scope_count, &own, &child)
+                 : dl_build_gnu_loader_scopes(
+                       main_object, g_dl_transaction.rpath_scopes, MAX_TOTAL_OBJS,
+                       &scope_count, &own, &child)) == 0;
+        g_dl_transaction.rpath_scope_count = scope_count;
+        known = known && (root = load_embedded_object(mi, child)) != NULL &&
+            root - g_all_objs >= nobj &&
+            dl_transaction_discover_dependencies() == 0 &&
+            dl_transaction_finalize_lookup_scope() == 0 &&
+            dl_compute_root_lookup_order(
+                g_dl_transaction.scope_root, g_nobj,
+                g_dl_prediction_order, &order_count) == 0;
+        for (uint16_t i = 0; known && i < order_count; i++)
+            known = g_dl_prediction_order[i] < g_nobj &&
+                symbol_lookup_metadata_declared_immutable(
+                    &g_all_objs[g_dl_prediction_order[i]]) &&
+                dlopen_prediction_identity(g_dl_prediction_order[i]) != 0;
+        added = g_nobj - nobj;
+        if (known && added > 0) {
+            const size_t before = tables.used;
+
+            prediction = startup_table_add(&tables, 1, sizeof(*prediction));
+            objects = startup_table_add(&tables, (size_t)added,
+                                        sizeof(*objects));
+            identities = startup_table_add(&tables, order_count,
+                                           sizeof(*identities));
+            if (!prediction || !objects || !identities) {
+                /* Leave out what does not fit. */
+                memset(tables.base + before, 0, tables.capacity - before);
+                tables.used = before;
+                dl_transaction_rollback();
+                break;
+            }
+            for (uint16_t i = 0; i < order_count; i++)
+                identities[i] =
+                    dlopen_prediction_identity(g_dl_prediction_order[i]);
+            clear_resolution_caches();
+            for (int i = 0; i < added; i++) {
+                objects[i].manifest_index_plus_one =
+                    g_all_objs[nobj + i].frozen_manifest_index_plus_one;
+                objects[i].symbols = startup_predict_symbols(
+                    &tables, &g_all_objs[nobj + i], g_dl_prediction_order,
+                    order_count, &objects[i].symbol_count);
+                if (!objects[i].symbols)
+                    objects[i].symbol_count = 0;
+            }
+            prediction->root_manifest_index_plus_one = mi + 1;
+            prediction->order_count = order_count;
+            prediction->object_count = (uint16_t)added;
+            prediction->order = identities;
+            prediction->objects = objects;
+            prediction->next = first;
+            first = prediction;
+        }
+        dl_transaction_rollback();
+    }
+    if (first) {
+        kept = mmap(NULL, tables.used, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (kept == MAP_FAILED)
+            startup_capture_fail("out of memory");
+        memcpy(kept, tables.base, tables.used);
+#define STARTUP_KEPT(pointer) \
+    ((void *)(kept + ((const uint8_t *)(pointer) - tables.base)))
+        g_dlopen_predictions = STARTUP_KEPT(first);
+        while (first) {
+            struct dlopen_prediction *copy = STARTUP_KEPT(first);
+            struct dlopen_prediction_object *objects =
+                STARTUP_KEPT(first->objects);
+
+            for (uint16_t i = 0; i < first->object_count; i++)
+                if (objects[i].symbols)
+                    objects[i].symbols = STARTUP_KEPT(objects[i].symbols);
+            copy->objects = objects;
+            copy->order = STARTUP_KEPT(first->order);
+            if (first->next)
+                copy->next = STARTUP_KEPT(first->next);
+            first = (struct dlopen_prediction *)(uintptr_t)first->next;
+        }
+#undef STARTUP_KEPT
+        if (mprotect(kept, tables.used, PROT_READ) < 0)
+            startup_capture_fail("cannot protect memory");
+    }
+    (void)arch_raw_syscall2(SYS_munmap, (long)tables.base,
+                            (long)tables.capacity);
+    dl_clear_error();
+    /* Object numbers used in the rehearsal will name other objects. */
+    clear_resolution_caches();
+    memset(g_dl_prediction_order, 0, sizeof(g_dl_prediction_order));
+}
+
 /* Forget what describes this process rather than the program. */
 static void startup_forget_process(void)
 {
@@ -55414,6 +55897,10 @@ static void startup_capture_finish(const struct startup_plan *plan)
         if (!g_all_objs[i].final_protections_pending)
             publish_dynamic_addresses(&g_all_objs[i]);
 
+    if (install_vfs_libc_gateways(g_all_objs, nobj) < 0)
+        startup_capture_fail("libc entry points");
+    startup_bind_static_tls(nobj);
+    startup_predict_dlopen(nobj);
     startup_forget_process();
     capture = g_capture;
     memset(&g_capture, 0, sizeof(g_capture));
