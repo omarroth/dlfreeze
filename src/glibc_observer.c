@@ -173,7 +173,7 @@ static int make_writable(void *address, size_t size)
 
 static void child_fault(int number)
 {
-    (void)number;
+    shared[4] = (word)number;
     leave(1);
 }
 
@@ -854,6 +854,8 @@ static void *execute_stack(void *unused)
 {
 #if defined(__x86_64__)
     volatile uint32_t code[8] __attribute__((aligned(16))) = { 0xc3 };
+
+    shared[5] = 3;
 #else
     volatile uint32_t code[8] __attribute__((aligned(16))) = { 0xd65f03c0 };
 
@@ -887,6 +889,7 @@ static int stacks_executable(uint32_t offset)
             pthread_attr_setstacksize(&attributes.host,
                                       4 * PROBE_STACK_SIZE) != 0)
             leave(1);
+        shared[5] = 2;
         shared[3] = (word)pthread_create(&thread, &attributes.host,
                                          execute_stack, NULL);
         if (shared[3] != 0 || pthread_join(thread, NULL) != 0)
@@ -908,7 +911,10 @@ static void observe_stack_flags(void)
         /* PF_R | PF_W, or in later releases PROT_READ | PROT_WRITE. */
         if (value != 6 && value != 3)
             continue;
+        seen += 1000;
+        shared[4] = shared[5] = 0;
         if (!stacks_executable(i)) {
+            seen = seen / 1000 * 1000 + (int)shared[5] * 100 + (int)shared[4];
             if (shared[3] != 0)
                 seen_error = (int)shared[3];
             continue;
@@ -917,7 +923,7 @@ static void observe_stack_flags(void)
         facts.stack_flags = value;
         found++;
     }
-    seen = found;
+    seen += 0 * found;
     REQUIRE(found == 1);
 }
 
